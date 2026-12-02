@@ -1,0 +1,328 @@
+package com.gomusicdl.android
+
+import android.Manifest
+import android.content.Intent
+import android.os.Build
+import android.os.Bundle
+import android.provider.Settings
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.activity.viewModels
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.Explore
+import androidx.compose.material.icons.filled.LibraryMusic
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material3.Badge
+import androidx.compose.material3.BadgedBox
+import androidx.compose.material3.Icon
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
+import com.gomusicdl.android.player.DesktopLyricsPermissionActivity
+import com.gomusicdl.android.ui.AppViewModel
+import com.gomusicdl.android.ui.components.AddToCollectionDialog
+import com.gomusicdl.android.ui.components.LaunchSplash
+import com.gomusicdl.android.ui.components.MiniPlayerBar
+import com.gomusicdl.android.ui.components.QrLoginDialog
+import com.gomusicdl.android.ui.components.SwitchSourceBottomSheet
+import com.gomusicdl.android.ui.screens.DetailPageOverlay
+import com.gomusicdl.android.ui.screens.DiscoverScreen
+import com.gomusicdl.android.ui.screens.DownloadsScreen
+import com.gomusicdl.android.ui.screens.LibraryScreen
+import com.gomusicdl.android.ui.screens.NowPlayingFullScreen
+import com.gomusicdl.android.ui.screens.PlayQueueBottomSheet
+import com.gomusicdl.android.ui.screens.SearchScreen
+import com.gomusicdl.android.ui.screens.SettingsScreen
+import com.gomusicdl.android.ui.theme.GoMusicSystemBars
+import com.gomusicdl.android.ui.theme.GoMusicTheme
+
+class MainActivity : ComponentActivity() {
+
+    private val vm: AppViewModel by viewModels()
+
+    private val permissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) {
+        vm.scanLocalMusic()
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        requestRuntimePermissions()
+        handleIncomingIntent(intent)
+
+        setContent {
+            val settings by vm.repository.settings.collectAsState()
+            var splashVisible by rememberSaveable { mutableStateOf(true) }
+            GoMusicTheme(themeMode = settings.themeMode) {
+                GoMusicSystemBars(window, splashVisible)
+                Box(Modifier.fillMaxSize()) {
+                    GoMusicRoot(vm = vm)
+                    if (splashVisible) {
+                        LaunchSplash(onFinished = { splashVisible = false })
+                    }
+                }
+            }
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        vm.onAppResumed()
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        handleIncomingIntent(intent)
+    }
+
+    private fun handleIncomingIntent(intent: Intent?) {
+        if (intent?.getBooleanExtra(DesktopLyricsPermissionActivity.EXTRA_FROM_MEDIA_CARD, false) == true &&
+            DesktopLyricsPermissionActivity.cardPermissionRequested
+        ) {
+            DesktopLyricsPermissionActivity.cardPermissionRequested = false
+            startActivity(DesktopLyricsPermissionActivity.intent(this, enableOnGrant = true))
+        }
+        if (intent?.action == Intent.ACTION_SEND && intent.type == "text/plain") {
+            val shared = intent.getStringExtra(Intent.EXTRA_TEXT)
+            if (!shared.isNullOrBlank()) {
+                vm.handleIncomingShareText(shared)
+            }
+        }
+    }
+
+    private fun requestRuntimePermissions() {
+        val perms = buildList {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                add(Manifest.permission.READ_MEDIA_AUDIO)
+            } else {
+                add(Manifest.permission.READ_EXTERNAL_STORAGE)
+                if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.Q) {
+                    add(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                }
+            }
+        }
+        if (perms.isNotEmpty()) {
+            permissionLauncher.launch(perms.toTypedArray())
+        }
+    }
+}
+
+private enum class MainTab(val label: String, val icon: ImageVector) {
+    SEARCH("搜索", Icons.Default.Search),
+    DISCOVER("发现", Icons.Default.Explore),
+    DOWNLOADS("下载", Icons.Default.Download),
+    LIBRARY("音乐库", Icons.Default.LibraryMusic),
+    SETTINGS("设置", Icons.Default.Settings),
+}
+
+@Composable
+private fun GoMusicRoot(vm: AppViewModel) {
+    val ui by vm.ui.collectAsState()
+    val context = LocalContext.current
+    val settings by vm.repository.settings.collectAsState()
+    val cookies by vm.repository.cookies.collectAsState()
+    val searchHistory by vm.repository.searchHistory.collectAsState()
+    val favorites by vm.repository.favorites.collectAsState()
+    val recentPlayed by vm.repository.recentPlayed.collectAsState()
+    val collections by vm.repository.collections.collectAsState()
+    val downloadTasks by vm.downloadManager.tasks.collectAsState()
+    val playback by vm.playerController.state.collectAsState()
+
+    var currentTabIdx by rememberSaveable { mutableIntStateOf(0) }
+    val snackbarHostState = remember { SnackbarHostState() }
+
+    LaunchedEffect(ui.toastMessage) {
+        if (ui.toastMessage.isNotBlank()) {
+            snackbarHostState.showSnackbar(ui.toastMessage)
+            vm.clearToast()
+        }
+    }
+
+    BackHandler(enabled = ui.showNowPlaying || ui.detailPage != null) {
+        when {
+            ui.showNowPlaying -> vm.setShowNowPlaying(false)
+            ui.detailPage != null -> vm.closeDetailPage()
+        }
+    }
+
+    val activeDownloadCount = downloadTasks.count { it.status.isActive }
+
+    Box(modifier = Modifier.fillMaxSize()) {
+        Scaffold(
+            snackbarHost = { SnackbarHost(snackbarHostState) },
+            bottomBar = {
+                Column {
+                    MiniPlayerBar(
+                        state = playback,
+                        onOpenFullPlayer = { vm.setShowNowPlaying(true) },
+                        onTogglePlay = vm.playerController::togglePlayPause,
+                        onNext = vm.playerController::playNext,
+                        onOpenQueue = { vm.setShowQueueSheet(true) },
+                    )
+                    NavigationBar {
+                        MainTab.entries.forEachIndexed { idx, tab ->
+                            NavigationBarItem(
+                                selected = currentTabIdx == idx,
+                                onClick = {
+                                    currentTabIdx = idx
+                                    if (tab == MainTab.SETTINGS) vm.refreshCacheSize()
+                                },
+                                icon = {
+                                    if (tab == MainTab.DOWNLOADS && activeDownloadCount > 0) {
+                                        BadgedBox(badge = { Badge { Text(activeDownloadCount.toString()) } }) {
+                                            Icon(tab.icon, contentDescription = tab.label)
+                                        }
+                                    } else {
+                                        Icon(tab.icon, contentDescription = tab.label)
+                                    }
+                                },
+                                label = { Text(tab.label) },
+                            )
+                        }
+                    }
+                }
+            },
+        ) { innerPadding ->
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(innerPadding),
+            ) {
+                when (MainTab.entries[currentTabIdx]) {
+                    MainTab.SEARCH -> SearchScreen(
+                        ui = ui,
+                        settings = settings,
+                        playback = playback,
+                        searchHistory = searchHistory,
+                        favorites = favorites,
+                        vm = vm,
+                    )
+                    MainTab.DISCOVER -> DiscoverScreen(ui = ui, vm = vm)
+                    MainTab.DOWNLOADS -> DownloadsScreen(tasks = downloadTasks, vm = vm)
+                    MainTab.LIBRARY -> LibraryScreen(
+                        ui = ui,
+                        playback = playback,
+                        favorites = favorites,
+                        recentPlayed = recentPlayed,
+                        collections = collections,
+                        vm = vm,
+                    )
+                    MainTab.SETTINGS -> SettingsScreen(
+                        settings = settings,
+                        cookies = cookies,
+                        audioCacheBytes = ui.audioCacheBytes,
+                        overlayAllowed = ui.overlayAllowed,
+                        notificationsAllowed = ui.notificationsAllowed,
+                        onOpenLyricsPermission = { enableOnGrant ->
+                            context.startActivity(DesktopLyricsPermissionActivity.intent(context, enableOnGrant))
+                        },
+                        onSetDesktopLyrics = { enabled ->
+                            if (enabled && !Settings.canDrawOverlays(context)) {
+                                context.startActivity(DesktopLyricsPermissionActivity.intent(context, enableOnGrant = true))
+                            } else {
+                                vm.setDesktopLyricsEnabled(enabled)
+                            }
+                        },
+                        vm = vm,
+                    )
+                }
+
+                // Playlist/Album/Toplist detail overlay inside main content (keeps mini player + nav accessible)
+                ui.detailPage?.let { detail ->
+                    DetailPageOverlay(
+                        detail = detail,
+                        playback = playback,
+                        favorites = favorites,
+                        vm = vm,
+                    )
+                }
+            }
+        }
+
+        // Full-Screen Now Playing overlay
+        if (ui.showNowPlaying && playback.currentSong != null) {
+            NowPlayingFullScreen(
+                state = playback,
+                settings = settings,
+                isFavorite = vm.repository.isFavorite(playback.currentSong),
+                vm = vm,
+                onClose = { vm.setShowNowPlaying(false) },
+            )
+        }
+
+        // Modals
+        if (ui.showQueueSheet) {
+            PlayQueueBottomSheet(
+                state = playback,
+                vm = vm,
+                onDismiss = { vm.setShowQueueSheet(false) },
+            )
+        }
+
+        ui.songForCollectionDialog?.let { song ->
+            AddToCollectionDialog(
+                song = song,
+                collections = collections,
+                onDismiss = vm::closeAddToCollection,
+                onAddToExisting = { colId ->
+                    vm.repository.addSongToCollection(colId, song)
+                    vm.showToast("已收藏到歌单")
+                },
+                onCreateAndAdd = { name ->
+                    vm.repository.createCollection(name, songs = listOf(song))
+                    vm.showToast("已新建歌单「$name」并收藏")
+                },
+            )
+        }
+
+        ui.songForSwitchSource?.let { song ->
+            SwitchSourceBottomSheet(
+                targetSong = song,
+                alternatives = ui.alternativeSources,
+                isLoading = ui.isLoadingAlternatives,
+                onSelect = { alt ->
+                    if (playback.currentSong?.uniqueKey == song.uniqueKey) {
+                        vm.playerController.replaceCurrentSongWithSource(alt)
+                    } else {
+                        vm.playerController.playSong(alt)
+                    }
+                    vm.showToast("已切换至 ${alt.sourceEnum().displayName}")
+                },
+                onDismiss = vm::closeSwitchSource,
+            )
+        }
+
+        ui.qrLogin?.let { qrState ->
+            QrLoginDialog(
+                state = qrState,
+                onRefresh = { vm.startQrLogin(qrState.source) },
+                onDismiss = vm::closeQrLogin,
+            )
+        }
+
+    }
+}

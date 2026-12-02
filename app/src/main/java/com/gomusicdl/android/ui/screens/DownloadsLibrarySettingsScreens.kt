@@ -1,0 +1,835 @@
+package com.gomusicdl.android.ui.screens
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Cancel
+import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.CloudUpload
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.DeleteSweep
+import androidx.compose.material.icons.filled.ErrorOutline
+import androidx.compose.material.icons.filled.Favorite
+import androidx.compose.material.icons.filled.Folder
+import androidx.compose.material.icons.filled.History
+import androidx.compose.material.icons.filled.Key
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.QrCode2
+import androidx.compose.material.icons.filled.QueueMusic
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Slider
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.gomusicdl.android.model.AppSettings
+import com.gomusicdl.android.model.AudioQuality
+import com.gomusicdl.android.model.DownloadDirMode
+import com.gomusicdl.android.model.DownloadStatus
+import com.gomusicdl.android.model.DownloadTask
+import com.gomusicdl.android.model.LocalCollection
+import com.gomusicdl.android.model.MusicSource
+import com.gomusicdl.android.model.Song
+import com.gomusicdl.android.model.ThemeMode
+import java.util.Locale
+import com.gomusicdl.android.player.DesktopLyricsService
+import com.gomusicdl.android.player.PlaybackUiState
+import com.gomusicdl.android.ui.AppViewModel
+import com.gomusicdl.android.ui.MainUiState
+import com.gomusicdl.android.ui.components.CoverArt
+import com.gomusicdl.android.ui.components.SongRow
+import com.gomusicdl.android.ui.components.SourcePill
+import com.gomusicdl.android.ui.components.TagPill
+
+@Composable
+fun DownloadsScreen(
+    tasks: List<DownloadTask>,
+    vm: AppViewModel,
+) {
+    val activeCount = tasks.count { it.status.isActive }
+    val failedCount = tasks.count { it.status == DownloadStatus.FAILED || it.status == DownloadStatus.CANCELLED }
+    val doneCount = tasks.count { it.status.isPlayable }
+
+    Column(modifier = Modifier.fillMaxSize()) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text("下载管理", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+                Text(
+                    text = if (tasks.isEmpty()) "支持后台流式下载、内嵌封面与歌词、断点历史保留"
+                    else "进行中 $activeCount · 已完成 $doneCount · 失败/取消 $failedCount",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            if (failedCount > 0) {
+                TextButton(onClick = { vm.downloadManager.retryAllFailed() }) {
+                    Icon(Icons.Default.Refresh, null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(3.dp))
+                    Text("重试失败", fontSize = 12.sp)
+                }
+            }
+            if (tasks.any { !it.status.isActive }) {
+                TextButton(onClick = { vm.downloadManager.clearFinished() }) {
+                    Icon(Icons.Default.DeleteSweep, null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("清理记录", fontSize = 12.sp)
+                }
+            }
+        }
+        HorizontalDivider(thickness = 0.5.dp)
+
+        if (tasks.isEmpty()) {
+            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                Text("暂无下载任务，在搜索或歌单页点击下载即可添加", color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            return
+        }
+
+        LazyColumn(
+            contentPadding = PaddingValues(12.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+            modifier = Modifier.fillMaxSize(),
+        ) {
+            items(tasks, key = { it.id }) { task ->
+                DownloadTaskCard(task = task, vm = vm)
+            }
+        }
+    }
+}
+
+@Composable
+private fun DownloadTaskCard(task: DownloadTask, vm: AppViewModel) {
+    val active = task.status.isActive
+    Card(shape = RoundedCornerShape(14.dp), modifier = Modifier.fillMaxWidth()) {
+        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                CoverArt(url = task.song.cover, modifier = Modifier.size(44.dp), cornerRadius = 8)
+                Spacer(Modifier.width(10.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(task.song.name, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                        SourcePill(task.song.source)
+                        if (task.ext.isNotBlank()) TagPill(task.ext.uppercase(), MaterialTheme.colorScheme.secondary)
+                        Text(task.song.artist, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
+                    }
+                }
+                when {
+                    task.status.isPlayable -> {
+                        IconButton(onClick = {
+                            if (task.savedUri.isNotBlank()) {
+                                val localSong = task.song.copy(isLocal = true, localUri = task.savedUri, ext = task.ext)
+                                vm.playerController.playSong(localSong, listOf(localSong))
+                            }
+                        }) {
+                            Icon(Icons.Default.PlayArrow, contentDescription = "播放本地文件", tint = MaterialTheme.colorScheme.primary)
+                        }
+                        IconButton(onClick = { vm.downloadManager.removeTask(task.id) }) {
+                            Icon(Icons.Default.Delete, contentDescription = "移除记录", tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(18.dp))
+                        }
+                    }
+                    task.status == DownloadStatus.FAILED || task.status == DownloadStatus.CANCELLED -> {
+                        IconButton(onClick = { vm.downloadManager.retry(task.id) }) {
+                            Icon(Icons.Default.Refresh, contentDescription = "重试")
+                        }
+                        IconButton(onClick = { vm.downloadManager.removeTask(task.id) }) {
+                            Icon(Icons.Default.Delete, contentDescription = "移除记录", tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(18.dp))
+                        }
+                    }
+                    else -> {
+                        IconButton(onClick = { vm.downloadManager.cancel(task.id) }) {
+                            Icon(Icons.Default.Cancel, contentDescription = "取消")
+                        }
+                    }
+                }
+            }
+
+            if (active) {
+                LinearProgressIndicator(
+                    progress = { task.progress.coerceIn(0f, 1f) },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                val icon = when {
+                    task.status == DownloadStatus.COMPLETED || task.status == DownloadStatus.SKIPPED -> Icons.Default.CheckCircle
+                    task.status == DownloadStatus.FAILED -> Icons.Default.ErrorOutline
+                    else -> null
+                }
+                if (icon != null) {
+                    Icon(
+                        icon,
+                        null,
+                        tint = if (task.status == DownloadStatus.FAILED) MaterialTheme.colorScheme.error else Color(0xFF16A34A),
+                        modifier = Modifier.size(15.dp),
+                    )
+                    Spacer(Modifier.width(4.dp))
+                }
+                Text(
+                    text = "${task.status.label} · ${task.message}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (task.status == DownloadStatus.FAILED) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 2,
+                )
+            }
+            if (task.warning.isNotBlank()) {
+                Text("提示：${task.warning}", style = MaterialTheme.typography.labelSmall, color = Color(0xFFD97706))
+            }
+        }
+    }
+}
+
+@Composable
+fun LibraryScreen(
+    ui: MainUiState,
+    playback: PlaybackUiState,
+    favorites: List<Song>,
+    recentPlayed: List<Song>,
+    collections: List<LocalCollection>,
+    vm: AppViewModel,
+) {
+    var showCreateDialog by remember { mutableStateOf(false) }
+    var newColName by remember { mutableStateOf("") }
+
+    if (showCreateDialog) {
+        AlertDialog(
+            onDismissRequest = { showCreateDialog = false },
+            title = { Text("新建本地歌单") },
+            text = {
+                OutlinedTextField(
+                    value = newColName,
+                    onValueChange = { newColName = it },
+                    label = { Text("歌单名称") },
+                    singleLine = true,
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    if (newColName.isNotBlank()) {
+                        vm.repository.createCollection(newColName.trim())
+                        newColName = ""
+                        showCreateDialog = false
+                    }
+                }) { Text("创建") }
+            },
+            dismissButton = { TextButton(onClick = { showCreateDialog = false }) { Text("取消") } },
+        )
+    }
+
+    LazyColumn(
+        contentPadding = PaddingValues(14.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+        modifier = Modifier.fillMaxSize(),
+    ) {
+        item {
+            Text("我的音乐库", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+        }
+
+        // Quick cards: Favorites & Recent & Local
+        item {
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+                Card(
+                    onClick = { vm.openVirtualList("我喜欢的音乐", favorites) },
+                    modifier = Modifier.weight(1f),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f)),
+                ) {
+                    Column(modifier = Modifier.padding(14.dp)) {
+                        Icon(Icons.Default.Favorite, null, tint = MaterialTheme.colorScheme.tertiary)
+                        Spacer(Modifier.height(8.dp))
+                        Text("我喜欢的音乐", fontWeight = FontWeight.Bold)
+                        Text("${favorites.size} 首", style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+                Card(
+                    onClick = { vm.openVirtualList("最近播放", recentPlayed) },
+                    modifier = Modifier.weight(1f),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.65f)),
+                ) {
+                    Column(modifier = Modifier.padding(14.dp)) {
+                        Icon(Icons.Default.History, null, tint = MaterialTheme.colorScheme.secondary)
+                        Spacer(Modifier.height(8.dp))
+                        Text("最近播放", fontWeight = FontWeight.Bold)
+                        Text("${recentPlayed.size} 首", style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+            }
+        }
+
+        // Local Collections
+        item {
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                Text("自建歌单 (${collections.size})", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                Spacer(Modifier.weight(1f))
+                TextButton(onClick = { showCreateDialog = true }) {
+                    Icon(Icons.Default.Add, null, modifier = Modifier.size(18.dp))
+                    Text("新建歌单")
+                }
+            }
+        }
+        if (collections.isEmpty()) {
+            item {
+                Text("还没有自建歌单，可新建或在歌单详情页点击右上角一键导入", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        } else {
+            items(collections, key = { it.id }) { col ->
+                Card(
+                    onClick = { vm.openLocalCollection(col) },
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        CoverArt(url = col.cover, modifier = Modifier.size(48.dp))
+                        Spacer(Modifier.width(12.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(col.name, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text("${col.trackCount} 首曲目", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        IconButton(onClick = { vm.repository.deleteCollection(col.id) }) {
+                            Icon(Icons.Default.Delete, contentDescription = "删除歌单", tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    }
+                }
+            }
+        }
+
+        // Local Device Audio
+        item {
+            Spacer(Modifier.height(6.dp))
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                Icon(Icons.Default.Folder, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(20.dp))
+                Spacer(Modifier.width(6.dp))
+                Text("本地音频 (${ui.localSongs.size})", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                Spacer(Modifier.weight(1f))
+                if (ui.isScanningLocal) {
+                    CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                } else {
+                    TextButton(onClick = vm::scanLocalMusic) {
+                        Icon(Icons.Default.Refresh, null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("重新扫描")
+                    }
+                }
+            }
+        }
+
+        if (ui.localSongs.isEmpty()) {
+            item {
+                Text("未扫描到本地音频文件（授予音频读取权限或下载歌曲后刷新即可看到）", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        } else {
+            items(ui.localSongs, key = { it.uniqueKey }) { song ->
+                SongRow(
+                    song = song,
+                    isPlayingCurrent = playback.currentSong?.uniqueKey == song.uniqueKey,
+                    onClick = { vm.playerController.playSong(song, ui.localSongs) },
+                    onDownload = {},
+                    onPlayNext = { vm.playerController.addToQueueNext(song) },
+                    onToggleFavorite = { vm.repository.toggleFavorite(song) },
+                    onAddToCollection = { vm.openAddToCollection(song) },
+                )
+            }
+        }
+    }
+}
+
+@Composable
+fun SettingsScreen(
+    settings: AppSettings,
+    cookies: Map<String, String>,
+    audioCacheBytes: Long,
+    overlayAllowed: Boolean,
+    notificationsAllowed: Boolean,
+    onOpenLyricsPermission: (Boolean) -> Unit,
+    onSetDesktopLyrics: (Boolean) -> Unit,
+    vm: AppViewModel,
+) {
+    var cookieEditSource by remember { mutableStateOf<MusicSource?>(null) }
+    var cookieInput by remember { mutableStateOf("") }
+
+    cookieEditSource?.let { src ->
+        AlertDialog(
+            onDismissRequest = { cookieEditSource = null },
+            title = { Text("${src.displayName} Cookie 设置") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (src.cookieHint.isNotBlank()) {
+                        Text(src.cookieHint, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    OutlinedTextField(
+                        value = cookieInput,
+                        onValueChange = { cookieInput = it },
+                        label = { Text("粘贴完整 Cookie") },
+                        minLines = 3,
+                        maxLines = 6,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    vm.saveCookie(src.id, cookieInput)
+                    cookieEditSource = null
+                }) { Text("保存") }
+            },
+            dismissButton = {
+                Row {
+                    if (!cookies[src.id].isNullOrBlank()) {
+                        TextButton(onClick = {
+                            vm.saveCookie(src.id, "")
+                            cookieEditSource = null
+                        }) { Text("清除", color = MaterialTheme.colorScheme.error) }
+                    }
+                    TextButton(onClick = { cookieEditSource = null }) { Text("取消") }
+                }
+            },
+        )
+    }
+
+    LazyColumn(
+        contentPadding = PaddingValues(14.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp),
+        modifier = Modifier.fillMaxSize(),
+    ) {
+        item {
+            Text("账号与设置", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+        }
+        item {
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(20.dp),
+                colors = androidx.compose.material3.CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer),
+            ) {
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("桌面歌词权限", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                    Text("悬浮窗：${if (overlayAllowed) "已允许" else "未允许"} · 通知：${if (notificationsAllowed) "已允许" else "未允许（可选）"}",
+                        style = MaterialTheme.typography.bodyMedium)
+                    Text("只需开启悬浮窗，就能在通知栏媒体卡片上用「词」控制桌面歌词。",
+                        style = MaterialTheme.typography.bodySmall)
+                    if (!overlayAllowed) {
+                        Button(onClick = { onOpenLyricsPermission(true) }) { Text("设置悬浮窗权限") }
+                    } else {
+                        OutlinedButton(onClick = { onOpenLyricsPermission(false) }) { Text("权限与帮助") }
+                    }
+                }
+            }
+        }
+
+        // 1. Account & QR Login Center
+        item {
+            Card(shape = RoundedCornerShape(14.dp), modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("多平台账号与扫码登录", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                    Text("登录账号可解锁无损/母带音质及同步平台个人歌单。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    MusicSource.onlineSources.forEach { src ->
+                        val loggedIn = !cookies[src.id].isNullOrBlank()
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            SourcePill(src.id)
+                            Spacer(Modifier.width(8.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(src.displayName, fontWeight = FontWeight.Medium, fontSize = 14.sp)
+                                Text(
+                                    text = if (loggedIn) "已配置 Cookie" else "未登录（免登录可用基础曲库）",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (loggedIn) Color(0xFF16A34A) else MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            if (src.supportsQrLogin) {
+                                TextButton(onClick = { vm.startQrLogin(src) }) {
+                                    Icon(Icons.Default.QrCode2, null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(3.dp))
+                                    Text("扫码", fontSize = 12.sp)
+                                }
+                            }
+                            TextButton(onClick = {
+                                cookieInput = cookies[src.id].orEmpty()
+                                cookieEditSource = src
+                            }) {
+                                Icon(Icons.Default.Key, null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(3.dp))
+                                Text("Cookie", fontSize = 12.sp)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Audio Quality & Playback
+        item {
+            Card(shape = RoundedCornerShape(14.dp), modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("音质与下载设置", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                    Text("默认音质偏好", style = MaterialTheme.typography.labelLarge)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        val firstRow = listOf(AudioQuality.AUTO, AudioQuality.MASTER, AudioQuality.HIRES, AudioQuality.LOSSLESS)
+                        firstRow.forEach { q ->
+                            FilterChip(
+                                selected = settings.defaultQuality == q,
+                                onClick = { vm.updateSettings { it.copy(defaultQuality = q) } },
+                                label = { Text(q.label.take(4), fontSize = 11.sp) },
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        val secondRow = listOf(AudioQuality.HIGH, AudioQuality.HIGHER, AudioQuality.STANDARD, AudioQuality.LOW)
+                        secondRow.forEach { q ->
+                            FilterChip(
+                                selected = settings.defaultQuality == q,
+                                onClick = { vm.updateSettings { it.copy(defaultQuality = q) } },
+                                label = { Text(q.label.take(4), fontSize = 11.sp) },
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                    }
+
+                    OutlinedTextField(
+                        value = settings.filenameTemplate,
+                        onValueChange = { v -> vm.updateSettings { it.copy(filenameTemplate = v) } },
+                        label = { Text("下载文件命名模板") },
+                        supportingText = { Text("可用变量：{artist} {name} {album} {source}") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+
+                    Text("保存目录", style = MaterialTheme.typography.labelLarge)
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        DownloadDirMode.entries.forEach { mode ->
+                            FilterChip(
+                                selected = settings.downloadDirMode == mode,
+                                onClick = { vm.updateSettings { it.copy(downloadDirMode = mode) } },
+                                label = { Text(mode.label, fontSize = 12.sp) },
+                            )
+                        }
+                    }
+
+                    SettingSwitchRow(
+                        title = "内嵌高清专辑封面与歌曲标签",
+                        subtitle = "原生写入 MP3 (ID3v2) / FLAC (Vorbis+封面) / M4A 标签与内嵌歌词",
+                        checked = settings.embedMetadata,
+                        onCheckedChange = { c -> vm.updateSettings { it.copy(embedMetadata = c) } },
+                    )
+                    SettingSwitchRow(
+                        title = "同名音频已存在时自动跳过",
+                        subtitle = "批量下载歌单时避免重复下载本地已有文件",
+                        checked = settings.skipExistingFiles,
+                        onCheckedChange = { c -> vm.updateSettings { it.copy(skipExistingFiles = c) } },
+                    )
+                    SettingSwitchRow(
+                        title = "自动跨平台换源",
+                        subtitle = "当当前平台无版权或仅限试听时，自动从其他可用平台匹配完整音频",
+                        checked = settings.autoSwitchSource,
+                        onCheckedChange = { c -> vm.updateSettings { it.copy(autoSwitchSource = c) } },
+                    )
+                    SettingSwitchRow(
+                        title = "下载时同步导出 .lrc 歌词文件",
+                        subtitle = "自动获取逐字/双语歌词并导出标准 LRC 文件",
+                        checked = settings.exportLyricsLrc,
+                        onCheckedChange = { c -> vm.updateSettings { it.copy(exportLyricsLrc = c) } },
+                    )
+                    SettingSwitchRow(
+                        title = "过滤短音频 (<45秒)",
+                        subtitle = "搜索结果中隐藏铃声或试听片段",
+                        checked = settings.filterShortTracks,
+                        onCheckedChange = { c -> vm.updateSettings { it.copy(filterShortTracks = c) } },
+                    )
+                    SettingSwitchRow(
+                        title = "过滤特定版本关键词",
+                        subtitle = "屏蔽 Live / Remix / DJ / 伴奏等非原版结果",
+                        checked = settings.filterVersionKeywords,
+                        onCheckedChange = { c -> vm.updateSettings { it.copy(filterVersionKeywords = c) } },
+                    )
+                    if (settings.filterVersionKeywords) {
+                        OutlinedTextField(
+                            value = settings.versionFilterKeywords,
+                            onValueChange = { v -> vm.updateSettings { it.copy(versionFilterKeywords = v) } },
+                            label = { Text("过滤关键词（逗号分隔）") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+
+                    Text("同时下载任务数：${settings.maxConcurrentDownloads}", style = MaterialTheme.typography.bodyMedium)
+                    Slider(
+                        value = settings.maxConcurrentDownloads.toFloat(),
+                        onValueChange = { v -> vm.updateSettings { it.copy(maxConcurrentDownloads = v.toInt().coerceIn(1, 5)) } },
+                        valueRange = 1f..5f,
+                        steps = 3,
+                    )
+                }
+            }
+        }
+
+        // 3. Appearance & Desktop Floating Lyrics
+        item {
+            Card(shape = RoundedCornerShape(14.dp), modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("桌面歌词样式",  style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                    SettingSwitchRow(
+                        title = "开启手机桌面悬浮歌词",
+                        subtitle = "轻点悬浮歌词可展开控制栏，也可在媒体卡片上点「词」",
+                        checked = settings.desktopLyricsEnabled,
+                        onCheckedChange = onSetDesktopLyrics,
+                    )
+                    if (settings.desktopLyricsEnabled) {
+                        SettingSwitchRow(
+                            title = "锁定桌面歌词位置",
+                            subtitle = "开启后触摸穿透；下拉通知栏，点媒体卡片上的「词」解锁",
+                            checked = settings.desktopLyricsLocked,
+                            onCheckedChange = { c -> vm.updateSettings { it.copy(desktopLyricsLocked = c) } },
+                        )
+                    }
+                    SettingSwitchRow(
+                        title = "显示双语翻译 / 下一句预览",
+                        subtitle = "桌面歌词第二行自动显示翻译或下一句歌词",
+                        checked = settings.desktopLyricsShowTranslation,
+                        onCheckedChange = { c -> vm.updateSettings { it.copy(desktopLyricsShowTranslation = c) } },
+                    )
+                    Text("桌面歌词字号：${settings.desktopLyricsFontSizeSp} sp", style = MaterialTheme.typography.bodyMedium)
+                    Slider(
+                        value = settings.desktopLyricsFontSizeSp.toFloat(),
+                        onValueChange = { v -> vm.updateSettings { it.copy(desktopLyricsFontSizeSp = v.toInt().coerceIn(14, 32)) } },
+                        valueRange = 14f..32f,
+                    )
+                    Text("桌面歌词高亮配色", style = MaterialTheme.typography.bodyMedium)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        DesktopLyricsService.PRESET_COLORS.forEach { (name, colorHex) ->
+                            val selected = settings.desktopLyricsColor == colorHex
+                            val swatch = Color(colorHex)
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                modifier = Modifier.clickable {
+                                    vm.updateSettings { it.copy(desktopLyricsColor = colorHex) }
+                                },
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(30.dp)
+                                        .clip(CircleShape)
+                                        .background(swatch)
+                                        .border(
+                                            width = if (selected) 3.dp else 1.dp,
+                                            color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant,
+                                            shape = CircleShape,
+                                        ),
+                                )
+                                Spacer(Modifier.height(3.dp))
+                                Text(
+                                    text = name.take(2),
+                                    fontSize = 10.sp,
+                                    color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        }
+                    }
+                    OutlinedButton(onClick = {
+                        vm.updateSettings { it.copy(desktopLyricsYOffset = 180, desktopLyricsLocked = false) }
+                        vm.showToast("已重置桌面歌词位置并解锁")
+                    }) {
+                        Text("重置桌面歌词位置")
+                    }
+                }
+            }
+        }
+
+        item {
+            Card(shape = RoundedCornerShape(14.dp), modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("外观与应用内歌词", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        ThemeMode.entries.forEach { mode ->
+                            FilterChip(
+                                selected = settings.themeMode == mode,
+                                onClick = { vm.updateSettings { it.copy(themeMode = mode) } },
+                                label = { Text(mode.label) },
+                            )
+                        }
+                    }
+                    Text("应用内歌词字号：${settings.lyricFontSizeSp} sp", style = MaterialTheme.typography.bodyMedium)
+                    Slider(
+                        value = settings.lyricFontSizeSp.toFloat(),
+                        onValueChange = { v -> vm.updateSettings { it.copy(lyricFontSizeSp = v.toInt()) } },
+                        valueRange = 14f..26f,
+                    )
+                }
+            }
+        }
+
+        // 4. WebDAV Sync
+        item {
+            Card(shape = RoundedCornerShape(14.dp), modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Default.CloudUpload, null, tint = MaterialTheme.colorScheme.primary)
+                        Spacer(Modifier.width(8.dp))
+                        Text("WebDAV 云端同步", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                    }
+                    SettingSwitchRow(
+                        title = "下载完成后自动同步至 WebDAV",
+                        subtitle = "兼容坚果云 / Alist / Nextcloud / NAS",
+                        checked = settings.webDav.enabled,
+                        onCheckedChange = { c -> vm.updateSettings { it.copy(webDav = it.webDav.copy(enabled = c)) } },
+                    )
+                    OutlinedTextField(
+                        value = settings.webDav.url,
+                        onValueChange = { v -> vm.updateSettings { it.copy(webDav = it.webDav.copy(url = v)) } },
+                        label = { Text("WebDAV 地址 (如 https://dav.example.com/dav)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedTextField(
+                            value = settings.webDav.username,
+                            onValueChange = { v -> vm.updateSettings { it.copy(webDav = it.webDav.copy(username = v)) } },
+                            label = { Text("用户名") },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f),
+                        )
+                        OutlinedTextField(
+                            value = settings.webDav.password,
+                            onValueChange = { v -> vm.updateSettings { it.copy(webDav = it.webDav.copy(password = v)) } },
+                            label = { Text("密码") },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                    OutlinedTextField(
+                        value = settings.webDav.remoteDir,
+                        onValueChange = { v -> vm.updateSettings { it.copy(webDav = it.webDav.copy(remoteDir = v)) } },
+                        label = { Text("远端目录") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedButton(onClick = vm::testWebDav) {
+                        Text("测试 WebDAV 连接")
+                    }
+                }
+            }
+        }
+
+        // 4.5 Audio Cache (Play-and-Save)
+        item {
+            val cacheMb = String.format(Locale.ROOT, "%.1f MB", audioCacheBytes / (1024.0 * 1024.0))
+            Card(shape = RoundedCornerShape(14.dp), modifier = Modifier.fillMaxWidth()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("边听边存磁盘缓存", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                        Text(
+                            text = "已缓存 $cacheMb（上限 256 MB，完整听过的曲目点击下载将秒存免流量）",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    OutlinedButton(onClick = vm::clearAudioCache) {
+                        Text("清理")
+                    }
+                }
+            }
+        }
+
+        // 5. About
+        item {
+            Card(shape = RoundedCornerShape(14.dp), modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text("关于 Go Music v${com.gomusicdl.android.BuildConfig.VERSION_NAME}", fontWeight = FontWeight.Bold)
+                    Text("参考 go-music-dl (v1.0.15) 与 music-lib 架构打造的原生 Android 手机版多平台音乐搜索、试听与下载软件。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text("引擎：Kotlin + Jetpack Compose + Media3 边听边存 + 网易云同款桌面悬浮逐字歌词 + 原生封面标签 + 12 平台曲库直连", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SettingSwitchRow(
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable { onCheckedChange(!checked) }
+            .padding(vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(title, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+            Text(subtitle, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        Spacer(Modifier.width(8.dp))
+        Switch(checked = checked, onCheckedChange = onCheckedChange)
+    }
+}

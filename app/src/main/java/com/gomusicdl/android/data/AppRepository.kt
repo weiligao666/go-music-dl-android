@@ -1,0 +1,459 @@
+package com.gomusicdl.android.data
+
+import android.content.Context
+import com.gomusicdl.android.model.AppSettings
+import com.gomusicdl.android.model.AudioQuality
+import com.gomusicdl.android.model.DownloadDirMode
+import com.gomusicdl.android.model.DownloadStatus
+import com.gomusicdl.android.model.DownloadTask
+import com.gomusicdl.android.model.LocalCollection
+import com.gomusicdl.android.model.MusicSource
+import com.gomusicdl.android.model.PlayMode
+import com.gomusicdl.android.model.SavedPlaybackState
+import com.gomusicdl.android.model.Song
+import com.gomusicdl.android.model.ThemeMode
+import com.gomusicdl.android.model.WebDavConfig
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+
+class AppRepository(private val context: Context) {
+
+    private val prefs = context.getSharedPreferences("go_music_dl_prefs", Context.MODE_PRIVATE)
+    private val cookiePrefs = context.getSharedPreferences("go_music_dl_cookies", Context.MODE_PRIVATE)
+    private val dataDir: File by lazy { File(context.filesDir, "library").apply { mkdirs() } }
+
+    private val _settings = MutableStateFlow(loadSettings())
+    val settings: StateFlow<AppSettings> = _settings.asStateFlow()
+
+    private val _cookies = MutableStateFlow(loadAllCookies())
+    val cookies: StateFlow<Map<String, String>> = _cookies.asStateFlow()
+
+    private val _searchHistory = MutableStateFlow(loadSearchHistory())
+    val searchHistory: StateFlow<List<String>> = _searchHistory.asStateFlow()
+
+    private val _favorites = MutableStateFlow(loadSongList("favorites.json"))
+    val favorites: StateFlow<List<Song>> = _favorites.asStateFlow()
+
+    private val _recentPlayed = MutableStateFlow(loadSongList("recent.json"))
+    val recentPlayed: StateFlow<List<Song>> = _recentPlayed.asStateFlow()
+
+    private val _collections = MutableStateFlow(loadCollections())
+    val collections: StateFlow<List<LocalCollection>> = _collections.asStateFlow()
+
+    fun updateSettings(transform: (AppSettings) -> AppSettings) {
+        val updated = transform(_settings.value)
+        _settings.value = updated
+        saveSettings(updated)
+    }
+
+    private fun loadSettings(): AppSettings {
+        val sourcesStr = prefs.getString("selected_sources", null)
+        val sources = if (sourcesStr != null) {
+            sourcesStr.split(',').filter { it.isNotBlank() }.toSet()
+        } else {
+            MusicSource.defaultSearchSources.map { it.id }.toSet()
+        }
+        return AppSettings(
+            defaultQuality = AudioQuality.normalize(prefs.getString("default_quality", "auto")),
+            filenameTemplate = prefs.getString("filename_template", "{artist} - {name}") ?: "{artist} - {name}",
+            exportLyricsLrc = prefs.getBoolean("export_lyrics_lrc", true),
+            embedMetadata = prefs.getBoolean("embed_metadata", true),
+            skipExistingFiles = prefs.getBoolean("skip_existing_files", true),
+            downloadDirMode = DownloadDirMode.fromValue(prefs.getString("download_dir_mode", "music")),
+            autoSwitchSource = prefs.getBoolean("auto_switch_source", true),
+            filterVersionKeywords = prefs.getBoolean("filter_version_keywords", false),
+            versionFilterKeywords = prefs.getString("version_filter_keywords", "Live, Remix, Demo, DJ, 伴奏")
+                ?: "Live, Remix, Demo, DJ, 伴奏",
+            filterShortTracks = prefs.getBoolean("filter_short_tracks", false),
+            maxConcurrentDownloads = prefs.getInt("max_concurrent_downloads", 3).coerceIn(1, 5),
+            lyricFontSizeSp = prefs.getInt("lyric_font_size", 18).coerceIn(14, 28),
+            desktopLyricsEnabled = prefs.getBoolean("desktop_lyrics_enabled", false),
+            desktopLyricsLocked = prefs.getBoolean("desktop_lyrics_locked", false),
+            desktopLyricsFontSizeSp = prefs.getInt("desktop_lyrics_font_size", 20).coerceIn(14, 32),
+            desktopLyricsColor = prefs.getLong("desktop_lyrics_color", 0xFFEF4444L),
+            desktopLyricsShowTranslation = prefs.getBoolean("desktop_lyrics_show_trans", true),
+            desktopLyricsYOffset = prefs.getInt("desktop_lyrics_y_offset", 180),
+            themeMode = ThemeMode.fromValue(prefs.getString("theme_mode", "system")),
+            webDav = WebDavConfig(
+                enabled = prefs.getBoolean("webdav_enabled", false),
+                url = prefs.getString("webdav_url", "").orEmpty(),
+                username = prefs.getString("webdav_user", "").orEmpty(),
+                password = prefs.getString("webdav_pass", "").orEmpty(),
+                remoteDir = prefs.getString("webdav_dir", "music-dl").orEmpty().ifBlank { "music-dl" },
+            ),
+            sodaSignerUrl = prefs.getString("soda_signer_url", "").orEmpty(),
+            sodaSignerToken = prefs.getString("soda_signer_token", "").orEmpty(),
+            selectedSearchSources = sources,
+        )
+    }
+
+    private fun saveSettings(s: AppSettings) {
+        prefs.edit()
+            .putString("default_quality", s.defaultQuality.value)
+            .putString("filename_template", s.filenameTemplate)
+            .putBoolean("export_lyrics_lrc", s.exportLyricsLrc)
+            .putBoolean("embed_metadata", s.embedMetadata)
+            .putBoolean("skip_existing_files", s.skipExistingFiles)
+            .putString("download_dir_mode", s.downloadDirMode.value)
+            .putBoolean("auto_switch_source", s.autoSwitchSource)
+            .putBoolean("filter_version_keywords", s.filterVersionKeywords)
+            .putString("version_filter_keywords", s.versionFilterKeywords)
+            .putBoolean("filter_short_tracks", s.filterShortTracks)
+            .putInt("max_concurrent_downloads", s.maxConcurrentDownloads)
+            .putInt("lyric_font_size", s.lyricFontSizeSp)
+            .putBoolean("desktop_lyrics_enabled", s.desktopLyricsEnabled)
+            .putBoolean("desktop_lyrics_locked", s.desktopLyricsLocked)
+            .putInt("desktop_lyrics_font_size", s.desktopLyricsFontSizeSp)
+            .putLong("desktop_lyrics_color", s.desktopLyricsColor)
+            .putBoolean("desktop_lyrics_show_trans", s.desktopLyricsShowTranslation)
+            .putInt("desktop_lyrics_y_offset", s.desktopLyricsYOffset)
+            .putString("theme_mode", s.themeMode.value)
+            .putBoolean("webdav_enabled", s.webDav.enabled)
+            .putString("webdav_url", s.webDav.url)
+            .putString("webdav_user", s.webDav.username)
+            .putString("webdav_pass", s.webDav.password)
+            .putString("webdav_dir", s.webDav.remoteDir)
+            .putString("soda_signer_url", s.sodaSignerUrl)
+            .putString("soda_signer_token", s.sodaSignerToken)
+            .putString("selected_sources", s.selectedSearchSources.joinToString(","))
+            .apply()
+    }
+
+    private fun loadAllCookies(): Map<String, String> {
+        val map = linkedMapOf<String, String>()
+        MusicSource.onlineSources.forEach { src ->
+            val v = cookiePrefs.getString(src.id, "").orEmpty().trim()
+            if (v.isNotEmpty()) map[src.id] = v
+        }
+        return map
+    }
+
+    fun setCookie(sourceId: String, cookie: String) {
+        val cleaned = cookie.trim()
+        if (cleaned.isEmpty()) {
+            cookiePrefs.edit().remove(sourceId).apply()
+            _cookies.value = _cookies.value - sourceId
+        } else {
+            cookiePrefs.edit().putString(sourceId, cleaned).apply()
+            _cookies.value = _cookies.value + (sourceId to cleaned)
+        }
+    }
+
+    fun addSearchHistory(query: String) {
+        val q = query.trim()
+        if (q.isEmpty()) return
+        val next = (listOf(q) + _searchHistory.value.filterNot { it.equals(q, ignoreCase = true) }).take(20)
+        _searchHistory.value = next
+        val arr = JSONArray()
+        next.forEach { arr.put(it) }
+        prefs.edit().putString("search_history", arr.toString()).apply()
+    }
+
+    fun clearSearchHistory() {
+        _searchHistory.value = emptyList()
+        prefs.edit().remove("search_history").apply()
+    }
+
+    private fun loadSearchHistory(): List<String> {
+        val raw = prefs.getString("search_history", null) ?: return emptyList()
+        return runCatching {
+            val arr = JSONArray(raw)
+            (0 until arr.length()).mapNotNull { arr.optString(it).takeIf { s -> s.isNotBlank() } }
+        }.getOrDefault(emptyList())
+    }
+
+    fun toggleFavorite(song: Song): Boolean {
+        val current = _favorites.value
+        val exists = current.any { it.uniqueKey == song.uniqueKey }
+        val next = if (exists) current.filterNot { it.uniqueKey == song.uniqueKey } else listOf(song) + current
+        _favorites.value = next
+        saveSongList("favorites.json", next)
+        return !exists
+    }
+
+    fun isFavorite(song: Song?): Boolean {
+        if (song == null) return false
+        return _favorites.value.any { it.uniqueKey == song.uniqueKey }
+    }
+
+    fun recordPlayed(song: Song) {
+        val next = (listOf(song) + _recentPlayed.value.filterNot { it.uniqueKey == song.uniqueKey }).take(100)
+        _recentPlayed.value = next
+        saveSongList("recent.json", next)
+    }
+
+    // --- Local Collections (自建歌单) ---
+
+    fun createCollection(name: String, description: String = "", songs: List<Song> = emptyList()): LocalCollection {
+        val id = System.currentTimeMillis()
+        val col = LocalCollection(
+            id = id,
+            name = name.trim().ifEmpty { "新建歌单" },
+            description = description.trim(),
+            cover = songs.firstOrNull()?.cover.orEmpty(),
+            trackCount = songs.size,
+            createdAt = id,
+        )
+        saveSongList("col_$id.json", songs)
+        val next = listOf(col) + _collections.value
+        _collections.value = next
+        saveCollections(next)
+        return col
+    }
+
+    fun deleteCollection(collectionId: Long) {
+        File(dataDir, "col_$collectionId.json").delete()
+        val next = _collections.value.filterNot { it.id == collectionId }
+        _collections.value = next
+        saveCollections(next)
+    }
+
+    fun getCollectionSongs(collectionId: Long): List<Song> = loadSongList("col_$collectionId.json")
+
+    fun addSongToCollection(collectionId: Long, song: Song) {
+        val cur = getCollectionSongs(collectionId)
+        if (cur.any { it.uniqueKey == song.uniqueKey }) return
+        val nextSongs = listOf(song) + cur
+        saveSongList("col_$collectionId.json", nextSongs)
+        updateCollectionMeta(collectionId, nextSongs)
+    }
+
+    fun removeSongFromCollection(collectionId: Long, songKey: String) {
+        val nextSongs = getCollectionSongs(collectionId).filterNot { it.uniqueKey == songKey }
+        saveSongList("col_$collectionId.json", nextSongs)
+        updateCollectionMeta(collectionId, nextSongs)
+    }
+
+    private fun updateCollectionMeta(collectionId: Long, songs: List<Song>) {
+        val next = _collections.value.map { col ->
+            if (col.id == collectionId) {
+                col.copy(
+                    trackCount = songs.size,
+                    cover = col.cover.ifBlank { songs.firstOrNull()?.cover.orEmpty() },
+                )
+            } else col
+        }
+        _collections.value = next
+        saveCollections(next)
+    }
+
+    private fun loadCollections(): List<LocalCollection> {
+        val file = File(dataDir, "collections.json")
+        if (!file.exists()) return emptyList()
+        return runCatching {
+            val arr = JSONArray(file.readText())
+            (0 until arr.length()).mapNotNull { idx ->
+                val obj = arr.optJSONObject(idx) ?: return@mapNotNull null
+                LocalCollection(
+                    id = obj.optLong("id"),
+                    name = obj.optString("name"),
+                    description = obj.optString("description"),
+                    cover = obj.optString("cover"),
+                    trackCount = obj.optInt("trackCount"),
+                    createdAt = obj.optLong("createdAt"),
+                )
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    private fun saveCollections(list: List<LocalCollection>) {
+        val arr = JSONArray()
+        list.forEach { c ->
+            arr.put(
+                JSONObject()
+                    .put("id", c.id)
+                    .put("name", c.name)
+                    .put("description", c.description)
+                    .put("cover", c.cover)
+                    .put("trackCount", c.trackCount)
+                    .put("createdAt", c.createdAt)
+            )
+        }
+        File(dataDir, "collections.json").writeText(arr.toString())
+    }
+
+    private fun loadSongList(filename: String): List<Song> {
+        val file = File(dataDir, filename)
+        if (!file.exists()) return emptyList()
+        return runCatching {
+            val arr = JSONArray(file.readText())
+            (0 until arr.length()).mapNotNull { idx -> arr.optJSONObject(idx)?.let(::jsonToSong) }
+        }.getOrDefault(emptyList())
+    }
+
+    private fun saveSongList(filename: String, songs: List<Song>) {
+        val arr = JSONArray()
+        songs.forEach { arr.put(songToJson(it)) }
+        File(dataDir, filename).writeText(arr.toString())
+    }
+
+    // --- Persistent Download History ---
+
+    fun loadDownloadHistory(): List<DownloadTask> {
+        val file = File(dataDir, "downloads.json")
+        if (!file.exists()) return emptyList()
+        return runCatching {
+            val arr = JSONArray(file.readText())
+            (0 until arr.length()).mapNotNull { idx ->
+                val obj = arr.optJSONObject(idx) ?: return@mapNotNull null
+                val songObj = obj.optJSONObject("song") ?: return@mapNotNull null
+                val rawStatus = runCatching { DownloadStatus.valueOf(obj.optString("status")) }
+                    .getOrDefault(DownloadStatus.CANCELLED)
+                val restoredStatus = if (rawStatus.isActive) DownloadStatus.CANCELLED else rawStatus
+                val restoredMsg = if (rawStatus.isActive) {
+                    "上次下载未完成，可点击重试"
+                } else {
+                    obj.optString("message")
+                }
+                DownloadTask(
+                    id = obj.optString("id"),
+                    song = jsonToSong(songObj),
+                    requestedQuality = obj.optString("requestedQuality", "auto"),
+                    status = restoredStatus,
+                    progress = if (restoredStatus.isPlayable) 1f else 0f,
+                    bytesDownloaded = obj.optLong("bytesDownloaded"),
+                    totalBytes = obj.optLong("totalBytes"),
+                    savedPath = obj.optString("savedPath"),
+                    savedUri = obj.optString("savedUri"),
+                    lyricPath = obj.optString("lyricPath"),
+                    ext = obj.optString("ext"),
+                    message = restoredMsg,
+                    warning = obj.optString("warning"),
+                    createdAt = obj.optLong("createdAt"),
+                )
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    @Synchronized
+    fun saveDownloadHistory(tasks: List<DownloadTask>) {
+        runCatching {
+            val arr = JSONArray()
+            tasks.take(200).forEach { t ->
+                arr.put(
+                    JSONObject()
+                        .put("id", t.id)
+                        .put("song", songToJson(t.song))
+                        .put("requestedQuality", t.requestedQuality)
+                        .put("status", t.status.name)
+                        .put("bytesDownloaded", t.bytesDownloaded)
+                        .put("totalBytes", t.totalBytes)
+                        .put("savedPath", t.savedPath)
+                        .put("savedUri", t.savedUri)
+                        .put("lyricPath", t.lyricPath)
+                        .put("ext", t.ext)
+                        .put("message", t.message)
+                        .put("warning", t.warning)
+                        .put("createdAt", t.createdAt)
+                )
+            }
+            val tmp = File(dataDir, "downloads.json.tmp")
+            val dst = File(dataDir, "downloads.json")
+            tmp.writeText(arr.toString())
+            if (!tmp.renameTo(dst)) {
+                dst.writeText(arr.toString())
+                tmp.delete()
+            }
+        }
+    }
+
+    // --- Persistent Playback Queue & Position Resume ---
+
+    fun loadPlaybackState(): SavedPlaybackState {
+        val file = File(dataDir, "playback_state.json")
+        if (!file.exists()) return SavedPlaybackState()
+        return runCatching {
+            val obj = JSONObject(file.readText())
+            val qArr = obj.optJSONArray("queue") ?: JSONArray()
+            val queue = (0 until qArr.length()).mapNotNull { idx -> qArr.optJSONObject(idx)?.let(::jsonToSong) }
+            val idx = obj.optInt("currentIndex", -1).let { if (it in queue.indices) it else if (queue.isNotEmpty()) 0 else -1 }
+            val pos = obj.optLong("positionMs", 0L).coerceAtLeast(0L)
+            val mode = runCatching { PlayMode.valueOf(obj.optString("playMode", PlayMode.ORDER.name)) }
+                .getOrDefault(PlayMode.ORDER)
+            val speed = obj.optDouble("playbackSpeed", 1.0).toFloat().coerceIn(0.5f, 2.0f)
+            SavedPlaybackState(
+                queue = queue,
+                currentIndex = idx,
+                positionMs = pos,
+                playMode = mode,
+                playbackSpeed = speed,
+            )
+        }.getOrDefault(SavedPlaybackState())
+    }
+
+    @Synchronized
+    fun savePlaybackState(state: SavedPlaybackState) {
+        runCatching {
+            val obj = JSONObject().apply {
+                val arr = JSONArray()
+                state.queue.take(300).forEach { arr.put(songToJson(it)) }
+                put("queue", arr)
+                put("currentIndex", state.currentIndex)
+                put("positionMs", state.positionMs.coerceAtLeast(0L))
+                put("playMode", state.playMode.name)
+                put("playbackSpeed", state.playbackSpeed.toDouble())
+            }
+            val tmp = File(dataDir, "playback_state.json.tmp")
+            val dst = File(dataDir, "playback_state.json")
+            tmp.writeText(obj.toString())
+            if (!tmp.renameTo(dst)) {
+                dst.writeText(obj.toString())
+                tmp.delete()
+            }
+        }
+    }
+
+    companion object {
+        fun songToJson(s: Song): JSONObject = JSONObject().apply {
+            put("id", s.id)
+            put("name", s.name)
+            put("artist", s.artist)
+            put("album", s.album)
+            put("albumId", s.albumId)
+            put("duration", s.duration)
+            put("size", s.size)
+            put("bitrate", s.bitrate)
+            put("source", s.source)
+            put("url", s.url)
+            put("ext", s.ext)
+            put("cover", s.cover)
+            put("link", s.link)
+            put("isVip", s.isVip)
+            put("isLocal", s.isLocal)
+            put("localUri", s.localUri)
+            val extraObj = JSONObject()
+            s.extra.forEach { (k, v) -> extraObj.put(k, v) }
+            put("extra", extraObj)
+        }
+
+        fun jsonToSong(obj: JSONObject): Song {
+            val extraMap = mutableMapOf<String, String>()
+            obj.optJSONObject("extra")?.let { ex ->
+                for (k in ex.keys()) extraMap[k] = ex.optString(k)
+            }
+            return Song(
+                id = obj.optString("id"),
+                name = obj.optString("name"),
+                artist = obj.optString("artist"),
+                album = obj.optString("album"),
+                albumId = obj.optString("albumId"),
+                duration = obj.optInt("duration"),
+                size = obj.optLong("size"),
+                bitrate = obj.optInt("bitrate"),
+                source = obj.optString("source"),
+                url = obj.optString("url"),
+                ext = obj.optString("ext"),
+                cover = obj.optString("cover"),
+                link = obj.optString("link"),
+                extra = extraMap,
+                isVip = obj.optBoolean("isVip"),
+                isLocal = obj.optBoolean("isLocal"),
+                localUri = obj.optString("localUri"),
+            )
+        }
+    }
+}

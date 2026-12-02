@@ -1,0 +1,677 @@
+package com.gomusicdl.android.player
+
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.PixelFormat
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.os.Build
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.provider.Settings
+import android.util.TypedValue
+import android.view.Gravity
+import android.view.MotionEvent
+import android.view.View
+import android.view.ViewConfiguration
+import android.view.WindowManager
+import android.widget.LinearLayout
+import android.widget.TextView
+import androidx.core.app.NotificationCompat
+import com.gomusicdl.android.GoMusicApp
+import com.gomusicdl.android.R
+import com.gomusicdl.android.model.AppSettings
+import com.gomusicdl.android.model.LyricLine
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.launch
+import kotlin.math.abs
+
+/**
+ * NetEase Cloud Music–style system floating desktop lyrics overlay.
+ * Features:
+ * - Floats over home screen & other apps (TYPE_APPLICATION_OVERLAY)
+ * - Smooth pixel-accurate horizontal karaoke sweep with dark stroke outline for high legibility
+ * - Bilingual translation or next-line preview
+ * - Vertical drag positioning with persistence
+ * - One-tap toolbar (Prev / Play-Pause / Next / Font- / Font+ / Color / Lock / Close)
+ * - Touch-passthrough Lock mode with notification-shade one-tap Unlock
+ */
+class DesktopLyricsService : Service() {
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private var collectJob: Job? = null
+
+    private lateinit var windowManager: WindowManager
+    private var rootContainer: LinearLayout? = null
+    private var controlHeader: LinearLayout? = null
+    private var controlBar: LinearLayout? = null
+    private val colorButtons = mutableListOf<Pair<Long, TextView>>()
+    private var selectedColor: Long? = null
+    private var playPauseBtn: TextView? = null
+    private var lyricsCanvasView: FloatingKaraokeView? = null
+    private var layoutParams: WindowManager.LayoutParams? = null
+
+    private var isControlsVisible = false
+    private var isLocked = false
+    private val uiHandler = Handler(Looper.getMainLooper())
+    private val autoHideControlsRunnable = Runnable { setControlsVisible(false) }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        val notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        runCatching { notificationManager.cancel(LOCK_NOTIFICATION_ID) }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            runCatching { notificationManager.deleteNotificationChannel(LOCK_CHANNEL_ID) }
+        }
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val app = GoMusicApp.instance
+        if (intent?.action == ACTION_CLOSE) {
+            setEnabled(this, enabled = false)
+            return START_NOT_STICKY
+        }
+        if (!app.repository.settings.value.desktopLyricsEnabled || !Settings.canDrawOverlays(this)) {
+            setEnabled(this, enabled = false)
+            return START_NOT_STICKY
+        }
+        val unlock = intent?.action == ACTION_UNLOCK
+        if (unlock) app.repository.updateSettings { it.copy(desktopLyricsLocked = false) }
+        if (rootContainer == null && !attachOverlayWindow()) {
+            setEnabled(this, enabled = false)
+            return START_NOT_STICKY
+        }
+        applySettings(app.repository.settings.value)
+        if (unlock || intent?.getBooleanExtra(EXTRA_SHOW_CONTROLS, false) == true) {
+            setControlsVisible(true)
+        }
+        app.playerController.setDesktopLyricsHighFrequency(true)
+
+        if (collectJob == null) {
+            collectJob = scope.launch {
+                combine(app.playerController.state, app.repository.settings) { pb, st -> pb to st }
+                    .collect { (playback, settings) ->
+                        if (!settings.desktopLyricsEnabled) {
+                            stopSelf()
+                            return@collect
+                        }
+                        applySettings(settings)
+                        applyPlayback(playback, settings)
+                    }
+            }
+        }
+        return START_STICKY
+    }
+
+    private fun attachOverlayWindow(): Boolean {
+        val settings = GoMusicApp.instance.repository.settings.value
+        val touchSlop = ViewConfiguration.get(this).scaledTouchSlop
+
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(dp(12), dp(6), dp(12), dp(6))
+        }
+
+        val app = GoMusicApp.instance
+        val header = LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            visibility = View.GONE
+        }
+        header.addView(TextView(this).apply {
+            text = "桌面歌词"
+            setTextColor(0xDDFFFFFF.toInt())
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            setPadding(dp(8), 0, 0, 0)
+        }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        header.addView(createToolbarButton("×", "关闭桌面歌词") { setEnabled(this, enabled = false) },
+            LinearLayout.LayoutParams(dp(48), dp(48)))
+        root.addView(header, LinearLayout.LayoutParams(-1, -2))
+
+        val canvasView = FloatingKaraokeView(this)
+        root.addView(canvasView, LinearLayout.LayoutParams(-1, -2))
+
+        val bar = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+        }
+        val playbackRow = LinearLayout(this).apply { gravity = Gravity.CENTER }
+        val appearanceRow = LinearLayout(this).apply { gravity = Gravity.CENTER }
+
+        val btnLock = createToolbarButton("锁定", "锁定桌面歌词") {
+            app.repository.updateSettings { it.copy(desktopLyricsLocked = true) }
+        }
+        val btnPrev = createToolbarButton("⏮︎", "上一首") { app.playerController.playPrevious() }
+        val btnPlay = createToolbarButton("▶︎", "播放或暂停") { app.playerController.togglePlayPause() }
+        val btnNext = createToolbarButton("⏭︎", "下一首") { app.playerController.playNext() }
+        val btnTranslation = createToolbarButton("双行", "切换歌词双行显示") {
+            app.repository.updateSettings { it.copy(desktopLyricsShowTranslation = !it.desktopLyricsShowTranslation) }
+        }
+        playPauseBtn = btnPlay
+        listOf(btnLock, btnPrev, btnPlay, btnNext, btnTranslation).forEach {
+            playbackRow.addView(it, LinearLayout.LayoutParams(0, dp(48), 1f))
+        }
+
+        PRESET_COLORS.forEach { (name, color) ->
+            val swatch = createToolbarButton("", name) {
+                app.repository.updateSettings { it.copy(desktopLyricsColor = color) }
+            }
+            colorButtons += color to swatch
+            val swatchCell = android.widget.FrameLayout(this)
+            swatchCell.addView(swatch, android.widget.FrameLayout.LayoutParams(dp(26), dp(26), Gravity.CENTER))
+            // Keep the whole cell tappable, including the space between swatches.
+            swatchCell.setOnClickListener { swatch.performClick() }
+            appearanceRow.addView(swatchCell, LinearLayout.LayoutParams(0, dp(48), 1f))
+        }
+        fun resizeLyrics(delta: Int) = app.repository.updateSettings {
+            it.copy(desktopLyricsFontSizeSp = (it.desktopLyricsFontSizeSp + delta).coerceIn(14, 32))
+        }
+        appearanceRow.addView(createToolbarButton("T+", "增大歌词字号") { resizeLyrics(2) },
+            LinearLayout.LayoutParams(0, dp(48), 1f))
+        appearanceRow.addView(createToolbarButton("T−", "缩小歌词字号") { resizeLyrics(-2) },
+            LinearLayout.LayoutParams(0, dp(48), 1f))
+        bar.addView(playbackRow, LinearLayout.LayoutParams(-1, -2))
+        bar.addView(appearanceRow, LinearLayout.LayoutParams(-1, -2))
+        root.addView(bar, LinearLayout.LayoutParams(-1, -2))
+
+        // Touch listener for tap-to-toggle-toolbar & smooth vertical dragging
+        var downRawY = 0f
+        var startY = 0
+        var dragged = false
+        canvasView.setOnTouchListener { _, event ->
+            if (isLocked) return@setOnTouchListener false
+            val lp = layoutParams ?: return@setOnTouchListener false
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downRawY = event.rawY
+                    startY = lp.y
+                    dragged = false
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dy = (event.rawY - downRawY).toInt()
+                    if (!dragged && abs(dy) > touchSlop) {
+                        dragged = true
+                    }
+                    if (dragged) {
+                        val maxY = (resources.displayMetrics.heightPixels - root.height - dp(24)).coerceAtLeast(dp(40))
+                        lp.y = (startY + dy).coerceIn(dp(24), maxY)
+                        runCatching { windowManager.updateViewLayout(root, lp) }
+                    }
+                    true
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    if (dragged) {
+                        GoMusicApp.instance.repository.updateSettings { it.copy(desktopLyricsYOffset = lp.y) }
+                    } else if (event.actionMasked == MotionEvent.ACTION_UP) {
+                        setControlsVisible(!isControlsVisible)
+                    }
+                    true
+                }
+                else -> false
+            }
+        }
+
+        val windowType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+        } else {
+            @Suppress("DEPRECATION")
+            WindowManager.LayoutParams.TYPE_PHONE
+        }
+
+        val initialFlags = computeWindowFlags(settings.desktopLyricsLocked)
+        val params = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            windowType,
+            initialFlags,
+            PixelFormat.TRANSLUCENT,
+        ).apply {
+            gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+            alpha = windowAlpha(settings.desktopLyricsLocked)
+            x = 0
+            y = settings.desktopLyricsYOffset.coerceIn(dp(24), (resources.displayMetrics.heightPixels - dp(120)).coerceAtLeast(dp(80)))
+        }
+
+        rootContainer = root
+        controlBar = bar
+        lyricsCanvasView = canvasView
+        layoutParams = params
+        isLocked = settings.desktopLyricsLocked
+
+        controlHeader = header
+        if (runCatching { windowManager.addView(root, params) }.isFailure) return false
+        updateLockedNotification(settings.desktopLyricsLocked)
+        return true
+    }
+
+    private fun createToolbarButton(label: String, description: String, onClick: () -> Unit): TextView {
+        return TextView(this).apply {
+            text = label
+            contentDescription = description
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            setOnClickListener {
+                onClick()
+                if (isControlsVisible) scheduleAutoHideControls()
+            }
+        }
+    }
+
+    private fun windowAlpha(locked: Boolean): Float =
+        if (locked && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            getSystemService(android.hardware.input.InputManager::class.java).maximumObscuringOpacityForTouch
+        } else 1f
+
+    private fun computeWindowFlags(locked: Boolean): Int {
+        var flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+        if (locked) {
+            flags = flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+        }
+        return flags
+    }
+
+    private fun setControlsVisible(visible: Boolean) {
+        isControlsVisible = visible && !isLocked
+        val visibility = if (isControlsVisible) View.VISIBLE else View.GONE
+        controlHeader?.visibility = visibility
+        controlBar?.visibility = visibility
+        rootContainer?.background = if (isControlsVisible) {
+            GradientDrawable().apply {
+                setColor(0x9920232D.toInt())
+                cornerRadius = dp(16).toFloat()
+            }
+        } else null
+        if (isControlsVisible) {
+            scheduleAutoHideControls()
+        } else {
+            uiHandler.removeCallbacks(autoHideControlsRunnable)
+        }
+    }
+
+    private fun scheduleAutoHideControls() {
+        uiHandler.removeCallbacks(autoHideControlsRunnable)
+        uiHandler.postDelayed(autoHideControlsRunnable, 6500L)
+    }
+
+    private fun applySettings(settings: AppSettings) {
+        val root = rootContainer ?: return
+        val lp = layoutParams ?: return
+        var layoutChanged = false
+
+        if (isLocked != settings.desktopLyricsLocked) {
+            isLocked = settings.desktopLyricsLocked
+            lp.flags = computeWindowFlags(isLocked)
+            lp.alpha = windowAlpha(isLocked)
+            layoutChanged = true
+            if (isLocked) setControlsVisible(false)
+            updateLockedNotification(isLocked)
+        }
+
+        if (abs(lp.y - settings.desktopLyricsYOffset) > dp(2) && !isControlsVisible) {
+            val maxY = (resources.displayMetrics.heightPixels - dp(100)).coerceAtLeast(dp(80))
+            val targetY = settings.desktopLyricsYOffset.coerceIn(dp(24), maxY)
+            if (lp.y != targetY) {
+                lp.y = targetY
+                layoutChanged = true
+            }
+        }
+
+        if (layoutChanged) {
+            runCatching { windowManager.updateViewLayout(root, lp) }
+        }
+
+        if (selectedColor != settings.desktopLyricsColor) {
+            selectedColor = settings.desktopLyricsColor
+            colorButtons.forEach { (color, button) ->
+                val selected = color == settings.desktopLyricsColor
+                button.isSelected = selected
+                button.text = if (selected) "✓" else ""
+                button.setTextColor(if (Color.luminance(color.toInt()) > 0.45) Color.BLACK else Color.WHITE)
+                button.background = GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL
+                    setColor(color.toInt())
+                    if (selected) setStroke(dp(2), Color.WHITE)
+                }
+            }
+        }
+        lyricsCanvasView?.updateAppearance(
+            fontSizeSp = settings.desktopLyricsFontSizeSp,
+            highlightColor = settings.desktopLyricsColor.toInt(),
+            showSecondLine = settings.desktopLyricsShowTranslation,
+        )
+    }
+
+    private fun applyPlayback(playback: PlaybackUiState, settings: AppSettings) {
+        val playbackGlyph = if (playback.isPlaying) "⏸︎" else "▶︎"
+        playPauseBtn?.takeIf { it.text != playbackGlyph }?.apply {
+            text = playbackGlyph
+            contentDescription = if (playback.isPlaying) "暂停" else "播放"
+        }
+
+        val song = playback.currentSong
+        if (song == null) {
+            lyricsCanvasView?.updateLyricState(
+                activeLine = null,
+                fallbackPrimary = "Go Music · 暂无播放曲目",
+                secondaryText = "点击歌词可拖动位置或展开控制栏",
+                positionMs = 0L,
+            )
+            return
+        }
+
+        val lines = playback.lyrics.lines
+        if (lines.isEmpty()) {
+            lyricsCanvasView?.updateLyricState(
+                activeLine = null,
+                fallbackPrimary = song.name,
+                secondaryText = if (settings.desktopLyricsShowTranslation) song.artist.ifBlank { "暂无同步歌词" } else "",
+                positionMs = playback.positionMs,
+            )
+            return
+        }
+
+        val idx = playback.lyrics.activeLineIndex(playback.positionMs)
+        val activeLine = if (idx in lines.indices) lines[idx] else lines.first()
+        val secondary = if (!settings.desktopLyricsShowTranslation) {
+            ""
+        } else if (activeLine.translation.isNotBlank()) {
+            activeLine.translation
+        } else {
+            val nextIdx = if (idx < 0) 1 else idx + 1
+            lines.getOrNull(nextIdx)?.text.orEmpty()
+        }
+
+        lyricsCanvasView?.updateLyricState(
+            activeLine = activeLine,
+            fallbackPrimary = activeLine.text,
+            secondaryText = secondary,
+            positionMs = playback.positionMs,
+        )
+    }
+
+    /**
+     * Lock state lives on the system media card and the overlay toolbar, so no extra ongoing
+     * notification is posted; cancelling here also clears one left by old versions.
+     */
+    private fun updateLockedNotification(locked: Boolean) {
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        runCatching { nm.cancel(LOCK_NOTIFICATION_ID) }
+    }
+
+    override fun onDestroy() {
+        uiHandler.removeCallbacksAndMessages(null)
+        collectJob?.cancel()
+        scope.cancel()
+        GoMusicApp.instance.playerController.setDesktopLyricsHighFrequency(false)
+        updateLockedNotification(false)
+        rootContainer?.let { runCatching { windowManager.removeView(it) } }
+        rootContainer = null
+        controlHeader = null
+        controlBar = null
+        colorButtons.clear()
+        playPauseBtn = null
+        lyricsCanvasView = null
+        layoutParams = null
+        super.onDestroy()
+    }
+
+    private fun dp(v: Int): Int = TypedValue.applyDimension(
+        TypedValue.COMPLEX_UNIT_DIP,
+        v.toFloat(),
+        resources.displayMetrics,
+    ).toInt()
+
+    companion object {
+        private const val LOCK_CHANNEL_ID = "go_music_dl_desktop_lyrics"
+        private const val LOCK_NOTIFICATION_ID = 4109
+        private const val ACTION_UNLOCK = "com.gomusicdl.android.ACTION_UNLOCK_DESKTOP_LYRICS"
+        private const val ACTION_CLOSE = "com.gomusicdl.android.ACTION_CLOSE_DESKTOP_LYRICS"
+        private const val EXTRA_SHOW_CONTROLS = "show_controls"
+
+        val PRESET_COLORS: List<Pair<String, Long>> = listOf(
+            "网易红" to 0xFFEF4444L,
+            "晴空蓝" to 0xFF38BDF8L,
+            "翡翠绿" to 0xFF22C55EL,
+            "琥珀金" to 0xFFFACC15L,
+            "魅惑紫" to 0xFFC084FCL,
+            "纯净白" to 0xFFFFFFFFL,
+        )
+
+        fun setEnabled(context: Context, enabled: Boolean, showControls: Boolean = false): Boolean {
+            if (enabled && !Settings.canDrawOverlays(context)) return false
+            val repository = (context.applicationContext as GoMusicApp).repository
+            repository.updateSettings {
+                it.copy(desktopLyricsEnabled = enabled, desktopLyricsLocked = enabled && it.desktopLyricsLocked)
+            }
+            if (sync(context, enabled, showControls)) return true
+            if (enabled) repository.updateSettings { it.copy(desktopLyricsEnabled = false, desktopLyricsLocked = false) }
+            return false
+        }
+
+        fun sync(context: Context, enabled: Boolean, showControls: Boolean = false): Boolean {
+            val appCtx = context.applicationContext
+            val intent = Intent(appCtx, DesktopLyricsService::class.java).putExtra(EXTRA_SHOW_CONTROLS, showControls)
+            return runCatching {
+                if (enabled) {
+                    Settings.canDrawOverlays(appCtx) && appCtx.startService(intent) != null
+                } else {
+                    appCtx.stopService(intent)
+                    true
+                }
+            }.getOrDefault(false)
+        }
+    }
+}
+
+/**
+ * Custom hardware-accelerated Canvas View rendering NetEase-style stroked karaoke lyrics
+ * with pixel-accurate horizontal sweep and automatic panning for long lines.
+ */
+private class FloatingKaraokeView(context: Context) : View(context) {
+
+    private var activeLine: LyricLine? = null
+    private var primaryText: String = "Go Music"
+    private var secondaryText: String = ""
+    private var positionMs: Long = 0L
+
+    private var fontSizeSp: Int = 20
+    private var highlightColor: Int = 0xFFEF4444.toInt()
+    private var showSecondLine: Boolean = true
+
+    private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeJoin = Paint.Join.ROUND
+        strokeCap = Paint.Cap.ROUND
+        color = 0xCC0B0E14.toInt()
+        typeface = Typeface.DEFAULT_BOLD
+    }
+
+    private val baseFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        color = 0xFFF8FAFC.toInt()
+        typeface = Typeface.DEFAULT_BOLD
+    }
+
+    private val highlightFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        color = highlightColor
+        typeface = Typeface.DEFAULT_BOLD
+    }
+
+    private val subStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeJoin = Paint.Join.ROUND
+        strokeCap = Paint.Cap.ROUND
+        color = 0xBA0B0E14.toInt()
+        typeface = Typeface.DEFAULT
+    }
+
+    private val subFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        color = 0xE6E2E8F0.toInt()
+        typeface = Typeface.DEFAULT
+    }
+
+    init {
+        applySizes()
+    }
+
+    fun updateAppearance(fontSizeSp: Int, highlightColor: Int, showSecondLine: Boolean) {
+        val sizeChanged = this.fontSizeSp != fontSizeSp || this.showSecondLine != showSecondLine
+        this.fontSizeSp = fontSizeSp
+        this.highlightColor = highlightColor
+        this.showSecondLine = showSecondLine
+        highlightFillPaint.color = highlightColor
+        if (sizeChanged) {
+            applySizes()
+            requestLayout()
+        }
+        invalidate()
+    }
+
+    fun updateLyricState(
+        activeLine: LyricLine?,
+        fallbackPrimary: String,
+        secondaryText: String,
+        positionMs: Long,
+    ) {
+        val hadSecond = this.secondaryText.isNotBlank()
+        val hasSecond = secondaryText.isNotBlank()
+        this.activeLine = activeLine
+        this.primaryText = fallbackPrimary
+        this.secondaryText = secondaryText
+        this.positionMs = positionMs
+        if (hadSecond != hasSecond) {
+            requestLayout()
+        }
+        invalidate()
+    }
+
+    private fun applySizes() {
+        val mainPx = sp(fontSizeSp.toFloat())
+        val subPx = sp((fontSizeSp - 5).coerceAtLeast(12).toFloat())
+        val mainStroke = dp(3.5f)
+        val subStroke = dp(2.4f)
+
+        strokePaint.textSize = mainPx
+        strokePaint.strokeWidth = mainStroke
+        baseFillPaint.textSize = mainPx
+        highlightFillPaint.textSize = mainPx
+
+        subStrokePaint.textSize = subPx
+        subStrokePaint.strokeWidth = subStroke
+        subFillPaint.textSize = subPx
+    }
+
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        val w = MeasureSpec.getSize(widthMeasureSpec).coerceAtLeast(resources.displayMetrics.widthPixels - dp(24f).toInt())
+        val mainFm = baseFillPaint.fontMetrics
+        val mainH = (mainFm.descent - mainFm.ascent)
+        val subFm = subFillPaint.fontMetrics
+        val subH = if (showSecondLine && secondaryText.isNotBlank()) (subFm.descent - subFm.ascent) + dp(4f) else 0f
+        val totalH = (mainH + subH + dp(12f)).toInt().coerceAtLeast(dp(40f).toInt())
+        setMeasuredDimension(w, totalH)
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        val text = primaryText.ifBlank { return }
+        val viewW = width.toFloat()
+        val padH = dp(10f)
+        val availW = (viewW - padH * 2f).coerceAtLeast(1f)
+
+        val mainFm = baseFillPaint.fontMetrics
+        val mainBaseline = dp(6f) - mainFm.ascent
+        val textW = baseFillPaint.measureText(text)
+
+        val line = activeLine
+        val hasKaraokeWords = line != null && line.words.isNotEmpty()
+        val sungPx = if (hasKaraokeWords) computeSungWidthPx(line!!, textW) else textW
+
+        // Center horizontally when it fits; otherwise smoothly follow the karaoke cursor
+        val startX = if (textW <= availW) {
+            (viewW - textW) / 2f
+        } else {
+            val targetScroll = (sungPx - availW * 0.55f).coerceIn(0f, textW - availW)
+            padH - targetScroll
+        }
+
+        // 1. Draw crisp dark outline for readability on any wallpaper / app background
+        canvas.drawText(text, startX, mainBaseline, strokePaint)
+
+        // 2. Draw main line (karaoke left/right sweep or solid highlight)
+        if (hasKaraokeWords) {
+            canvas.drawText(text, startX, mainBaseline, baseFillPaint)
+            val clipRight = (startX + sungPx).coerceIn(0f, viewW)
+            if (clipRight > startX) {
+                canvas.save()
+                canvas.clipRect(startX.coerceAtLeast(0f), 0f, clipRight, mainBaseline + mainFm.descent + dp(4f))
+                canvas.drawText(text, startX, mainBaseline, highlightFillPaint)
+                canvas.restore()
+            }
+        } else {
+            canvas.drawText(text, startX, mainBaseline, highlightFillPaint)
+        }
+
+        // 3. Draw translation or next-line preview underneath
+        if (showSecondLine && secondaryText.isNotBlank()) {
+            val subFm = subFillPaint.fontMetrics
+            val subBaseline = mainBaseline + mainFm.descent + dp(4f) - subFm.ascent
+            val subW = subFillPaint.measureText(secondaryText)
+            val subX = if (subW <= availW) (viewW - subW) / 2f else padH
+            canvas.drawText(secondaryText, subX, subBaseline, subStrokePaint)
+            canvas.drawText(secondaryText, subX, subBaseline, subFillPaint)
+        }
+    }
+
+    private fun computeSungWidthPx(line: LyricLine, fullWidth: Float): Float {
+        if (line.words.isEmpty()) return fullWidth
+        var acc = 0f
+        for (w in line.words) {
+            val ww = baseFillPaint.measureText(w.text)
+            when {
+                positionMs >= w.endMs -> acc += ww
+                positionMs <= w.startMs -> break
+                else -> {
+                    val dur = (w.endMs - w.startMs).coerceAtLeast(1L)
+                    val frac = ((positionMs - w.startMs).toFloat() / dur.toFloat()).coerceIn(0f, 1f)
+                    acc += ww * frac
+                    break
+                }
+            }
+        }
+        return acc.coerceIn(0f, fullWidth)
+    }
+
+    private fun dp(v: Float): Float = TypedValue.applyDimension(
+        TypedValue.COMPLEX_UNIT_DIP,
+        v,
+        resources.displayMetrics,
+    )
+
+    private fun sp(v: Float): Float = TypedValue.applyDimension(
+        TypedValue.COMPLEX_UNIT_SP,
+        v,
+        resources.displayMetrics,
+    )
+}

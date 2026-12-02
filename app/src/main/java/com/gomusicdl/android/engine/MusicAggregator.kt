@@ -1,0 +1,420 @@
+package com.gomusicdl.android.engine
+
+import com.gomusicdl.android.model.AppSettings
+import com.gomusicdl.android.model.AudioQuality
+import com.gomusicdl.android.model.MusicSource
+import com.gomusicdl.android.model.ParsedLyrics
+import com.gomusicdl.android.model.Playlist
+import com.gomusicdl.android.model.PlaylistCategory
+import com.gomusicdl.android.model.QRLoginResult
+import com.gomusicdl.android.model.QRLoginSession
+import com.gomusicdl.android.model.ResolvedStream
+import com.gomusicdl.android.model.Song
+import com.gomusicdl.android.model.TopList
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.withContext
+import java.util.Locale
+
+sealed class ParsedLinkResult {
+    data class SingleSong(val song: Song) : ParsedLinkResult()
+    data class TrackCollection(val playlist: Playlist, val songs: List<Song>) : ParsedLinkResult()
+}
+
+class MusicAggregator {
+
+    private val providers: Map<MusicSource, MusicProvider> = mapOf(
+        MusicSource.NETEASE to NeteaseProvider(),
+        MusicSource.QQ to QqProvider(),
+        MusicSource.KUGOU to KugouProvider(),
+        MusicSource.KUWO to KuwoProvider(),
+        MusicSource.MIGU to MiguProvider(),
+        MusicSource.BILIBILI to BilibiliProvider(),
+        MusicSource.SODA to SodaProvider(),
+        MusicSource.FIVESING to FivesingProvider(),
+        MusicSource.QIANQIAN to QianqianProvider(),
+        MusicSource.JAMENDO to JamendoProvider(),
+        MusicSource.JOOX to JooxProvider(),
+        MusicSource.APPLE to AppleProvider(),
+    )
+
+    fun providerFor(source: MusicSource): MusicProvider? = providers[source]
+
+    fun providerFor(sourceId: String): MusicProvider? = MusicSource.fromId(sourceId)?.let { providers[it] }
+
+    fun updateCookies(cookies: Map<String, String>) {
+        providers.forEach { (src, provider) ->
+            provider.updateCookie(cookies[src.id].orEmpty())
+        }
+    }
+
+    fun updateCookie(sourceId: String, cookie: String) {
+        providerFor(sourceId)?.updateCookie(cookie)
+    }
+
+    suspend fun searchSongs(
+        keyword: String,
+        sourceIds: Collection<String>,
+        settings: AppSettings = AppSettings(),
+        limitPerSource: Int = 15,
+        page: Int = 1,
+    ): List<Song> = withContext(Dispatchers.IO) {
+        val sources = sourceIds.mapNotNull { MusicSource.fromId(it) }.filter { it != MusicSource.LOCAL }
+            .ifEmpty { MusicSource.defaultSearchSources }
+        val results = coroutineScope {
+            sources.map { src ->
+                async {
+                    runCatching { providers[src]?.searchSongs(keyword, limitPerSource, page).orEmpty() }
+                        .getOrDefault(emptyList())
+                }
+            }.awaitAll()
+        }
+        val interleaved = mutableListOf<Song>()
+        val maxLen = results.maxOfOrNull { it.size } ?: 0
+        for (i in 0 until maxLen) {
+            for (list in results) {
+                if (i < list.size) interleaved.add(list[i])
+            }
+        }
+        applySearchFilters(interleaved, settings)
+    }
+
+    private fun applySearchFilters(songs: List<Song>, settings: AppSettings): List<Song> {
+        var list = songs
+        if (settings.filterShortTracks) {
+            list = list.filter { it.duration == 0 || it.duration >= 45 }
+        }
+        if (settings.filterVersionKeywords && settings.versionFilterKeywords.isNotBlank()) {
+            val kws = settings.versionFilterKeywords.split(',', '，', ';', '；')
+                .map { it.trim().lowercase(Locale.ROOT) }
+                .filter { it.isNotEmpty() }
+            if (kws.isNotEmpty()) {
+                list = list.filter { song ->
+                    val title = song.name.lowercase(Locale.ROOT)
+                    kws.none { kw -> title.contains(kw) }
+                }
+            }
+        }
+        return list
+    }
+
+    suspend fun searchPlaylists(
+        keyword: String,
+        sourceIds: Collection<String>,
+        limitPerSource: Int = 10,
+        page: Int = 1,
+    ): List<Playlist> = withContext(Dispatchers.IO) {
+        val sources = sourceIds.mapNotNull { MusicSource.fromId(it) }.filter { it.supportsPlaylist }
+            .ifEmpty { MusicSource.defaultSearchSources }
+        coroutineScope {
+            sources.map { src ->
+                async {
+                    runCatching { providers[src]?.searchPlaylists(keyword, limitPerSource, page).orEmpty() }
+                        .getOrDefault(emptyList())
+                }
+            }.awaitAll().flatten()
+        }
+    }
+
+    suspend fun searchAlbums(
+        keyword: String,
+        sourceIds: Collection<String>,
+        limitPerSource: Int = 10,
+        page: Int = 1,
+    ): List<Playlist> = withContext(Dispatchers.IO) {
+        val sources = sourceIds.mapNotNull { MusicSource.fromId(it) }.filter { it.supportsAlbum }
+            .ifEmpty { MusicSource.defaultSearchSources }
+        coroutineScope {
+            sources.map { src ->
+                async {
+                    runCatching { providers[src]?.searchAlbums(keyword, limitPerSource, page).orEmpty() }
+                        .getOrDefault(emptyList())
+                }
+            }.awaitAll().flatten()
+        }
+    }
+
+    suspend fun resolveStream(
+        song: Song,
+        quality: AudioQuality = AudioQuality.AUTO,
+        allowCrossSourceFallback: Boolean = true,
+    ): Pair<Song, ResolvedStream>? = withContext(Dispatchers.IO) {
+        if (song.isLocal && song.localUri.isNotBlank()) {
+            return@withContext song to ResolvedStream(url = song.localUri, ext = song.ext.ifBlank { "mp3" }, bitrate = song.bitrate)
+        }
+        val primary = providerFor(song.source)
+        val primaryStream = runCatching { primary?.resolveStream(song, quality) }.getOrNull()
+        if (primaryStream != null && !primaryStream.isPreview) {
+            return@withContext song to primaryStream
+        }
+        if (allowCrossSourceFallback) {
+            val alt = findCrossSourceMatch(song, quality)
+            if (alt != null) return@withContext alt
+        }
+        if (primaryStream != null) {
+            return@withContext song to primaryStream
+        }
+        null
+    }
+
+    private suspend fun findCrossSourceMatch(
+        target: Song,
+        quality: AudioQuality,
+    ): Pair<Song, ResolvedStream>? {
+        val fallbackOrder = listOf(
+            MusicSource.KUWO,
+            MusicSource.MIGU,
+            MusicSource.NETEASE,
+            MusicSource.KUGOU,
+            MusicSource.QQ,
+            MusicSource.BILIBILI,
+        ).filter { it.id != target.source }
+        val query = "${target.name} ${target.artist}".trim()
+        if (query.isBlank()) return null
+
+        val targetNameNorm = normalizeTitle(target.name)
+        val targetArtistNorm = normalizeTitle(target.artist)
+        for (src in fallbackOrder) {
+            val prov = providers[src] ?: continue
+            val candidates = runCatching { prov.searchSongs(query, limit = 6) }.getOrDefault(emptyList())
+            val best = candidates.firstOrNull { cand ->
+                val cn = normalizeTitle(cand.name)
+                val ca = normalizeTitle(cand.artist)
+                (cn.contains(targetNameNorm) || targetNameNorm.contains(cn)) &&
+                    (targetArtistNorm.isEmpty() || ca.contains(targetArtistNorm) || targetArtistNorm.contains(ca))
+            } ?: candidates.firstOrNull { cand ->
+                val cn = normalizeTitle(cand.name)
+                cn.contains(targetNameNorm) || targetNameNorm.contains(cn)
+            }
+            if (best != null) {
+                val stream = runCatching { prov.resolveStream(best, quality) }.getOrNull()
+                if (stream != null && !stream.isPreview) {
+                    return best to stream
+                }
+            }
+        }
+        return null
+    }
+
+    suspend fun findAlternativeSources(target: Song): List<Song> = withContext(Dispatchers.IO) {
+        val query = "${target.name} ${target.artist}".trim()
+        if (query.isBlank()) return@withContext emptyList()
+        val sources = listOf(
+            MusicSource.NETEASE, MusicSource.QQ, MusicSource.KUGOU,
+            MusicSource.KUWO, MusicSource.MIGU, MusicSource.BILIBILI,
+        ).filter { it.id != target.source }
+        coroutineScope {
+            sources.map { src ->
+                async {
+                    runCatching { providers[src]?.searchSongs(query, 4).orEmpty() }.getOrDefault(emptyList())
+                }
+            }.awaitAll().flatten()
+        }
+    }
+
+    suspend fun getLyrics(song: Song): ParsedLyrics = withContext(Dispatchers.IO) {
+        val primary = runCatching { providerFor(song.source)?.getLyrics(song) }.getOrNull()
+        if (primary != null && !primary.isEmpty) return@withContext primary
+        val query = "${song.name} ${song.artist}".trim()
+        if (query.isBlank()) return@withContext ParsedLyrics()
+        for (src in listOf(MusicSource.NETEASE, MusicSource.KUWO, MusicSource.KUGOU, MusicSource.QQ)) {
+            if (src.id == song.source) continue
+            val prov = providers[src] ?: continue
+            val hit = runCatching { prov.searchSongs(query, 3).firstOrNull() }.getOrNull() ?: continue
+            val lrc = runCatching { prov.getLyrics(hit) }.getOrNull()
+            if (lrc != null && !lrc.isEmpty) return@withContext lrc
+        }
+        ParsedLyrics()
+    }
+
+    suspend fun getPlaylistDetail(sourceId: String, playlistId: String): Pair<Playlist, List<Song>>? =
+        withContext(Dispatchers.IO) {
+            runCatching { providerFor(sourceId)?.getPlaylistDetail(playlistId) }.getOrNull()
+        }
+
+    suspend fun getAlbumDetail(sourceId: String, albumId: String): Pair<Playlist, List<Song>>? =
+        withContext(Dispatchers.IO) {
+            runCatching { providerFor(sourceId)?.getAlbumDetail(albumId) }.getOrNull()
+        }
+
+    suspend fun getTopLists(sourceId: String): List<TopList> = withContext(Dispatchers.IO) {
+        runCatching { providerFor(sourceId)?.getTopLists().orEmpty() }.getOrDefault(emptyList())
+    }
+
+    suspend fun getTopListSongs(sourceId: String, topListId: String, limit: Int = 100): List<Song> =
+        withContext(Dispatchers.IO) {
+            runCatching { providerFor(sourceId)?.getTopListSongs(topListId, limit).orEmpty() }.getOrDefault(emptyList())
+        }
+
+    suspend fun getPlaylistCategories(sourceId: String): List<PlaylistCategory> = withContext(Dispatchers.IO) {
+        runCatching { providerFor(sourceId)?.getPlaylistCategories().orEmpty() }.getOrDefault(emptyList())
+    }
+
+    suspend fun getCategoryPlaylists(sourceId: String, categoryId: String, page: Int = 1, limit: Int = 24): List<Playlist> =
+        withContext(Dispatchers.IO) {
+            runCatching { providerFor(sourceId)?.getCategoryPlaylists(categoryId, page, limit).orEmpty() }.getOrDefault(emptyList())
+        }
+
+    suspend fun getUserPlaylists(sourceId: String): List<Playlist> = withContext(Dispatchers.IO) {
+        runCatching { providerFor(sourceId)?.getUserPlaylists().orEmpty() }.getOrDefault(emptyList())
+    }
+
+    suspend fun createQrLogin(sourceId: String): QRLoginSession? = withContext(Dispatchers.IO) {
+        runCatching { providerFor(sourceId)?.createQrLogin() }.getOrNull()
+    }
+
+    suspend fun checkQrLogin(sourceId: String, key: String): QRLoginResult? = withContext(Dispatchers.IO) {
+        runCatching { providerFor(sourceId)?.checkQrLogin(key) }.getOrNull()
+    }
+
+    fun looksLikeLink(input: String): Boolean {
+        val t = input.trim()
+        return t.contains("http://") || t.contains("https://") ||
+            Regex("\\bBV[0-9A-Za-z]{10}\\b").containsMatchIn(t)
+    }
+
+    suspend fun parseLink(rawInput: String): ParsedLinkResult? = withContext(Dispatchers.IO) {
+        val urlMatch = Regex("https?://[^\\s\"'<>\\u4e00-\\u9fff]+").find(rawInput)
+        var targetUrl = urlMatch?.value ?: rawInput.trim()
+
+        if (targetUrl.startsWith("http") &&
+            (targetUrl.contains("163cn.tv") || targetUrl.contains("b23.tv") ||
+                targetUrl.contains("c6.y.qq.com") || targetUrl.contains("qishui.douyin.com/s/") ||
+                targetUrl.contains("t1.kugou.com"))
+        ) {
+            targetUrl = resolveRedirectUrl(targetUrl) ?: targetUrl
+        }
+
+        if (targetUrl.contains("music.163.com")) {
+            val id = Regex("[?&]id=(\\d+)").find(targetUrl)?.groupValues?.get(1)
+                ?: Regex("/(song|playlist|album)/(\\d+)").find(targetUrl)?.groupValues?.get(2)
+            if (id != null) {
+                return@withContext when {
+                    targetUrl.contains("playlist") -> providers[MusicSource.NETEASE]?.getPlaylistDetail(id)?.let {
+                        ParsedLinkResult.TrackCollection(it.first, it.second)
+                    }
+                    targetUrl.contains("album") -> providers[MusicSource.NETEASE]?.getAlbumDetail(id)?.let {
+                        ParsedLinkResult.TrackCollection(it.first, it.second)
+                    }
+                    else -> providers[MusicSource.NETEASE]?.getSongById(id)?.let { ParsedLinkResult.SingleSong(it) }
+                }
+            }
+        }
+
+        if (targetUrl.contains("y.qq.com")) {
+            Regex("playlist/(\\d+)|[?&]id=(\\d+)|[?&]disstid=(\\d+)").find(targetUrl)?.let { m ->
+                val pid = m.groupValues.drop(1).firstOrNull { it.isNotEmpty() }
+                if (pid != null && (targetUrl.contains("playlist") || targetUrl.contains("details") || targetUrl.contains("disstid"))) {
+                    return@withContext providers[MusicSource.QQ]?.getPlaylistDetail(pid)?.let {
+                        ParsedLinkResult.TrackCollection(it.first, it.second)
+                    }
+                }
+            }
+            Regex("albumDetail/([0-9A-Za-z]+)").find(targetUrl)?.groupValues?.get(1)?.let { aid ->
+                return@withContext providers[MusicSource.QQ]?.getAlbumDetail(aid)?.let {
+                    ParsedLinkResult.TrackCollection(it.first, it.second)
+                }
+            }
+            val songId = Regex("songDetail/([0-9A-Za-z]+)").find(targetUrl)?.groupValues?.get(1)
+                ?: Regex("[?&](?:songmid|songid)=([0-9A-Za-z]+)").find(targetUrl)?.groupValues?.get(1)
+            if (songId != null) {
+                return@withContext providers[MusicSource.QQ]?.getSongById(songId)?.let { ParsedLinkResult.SingleSong(it) }
+            }
+        }
+
+        Regex("\\b(BV[0-9A-Za-z]{10})\\b").find(targetUrl)?.groupValues?.get(1)?.let { bvid ->
+            val pl = providers[MusicSource.BILIBILI]?.getPlaylistDetail(bvid)
+            if (pl != null && pl.second.size > 1) {
+                return@withContext ParsedLinkResult.TrackCollection(pl.first, pl.second)
+            }
+            return@withContext providers[MusicSource.BILIBILI]?.getSongById(bvid)?.let { ParsedLinkResult.SingleSong(it) }
+        }
+
+        if (targetUrl.contains("kugou.com")) {
+            Regex("special/single/(\\d+)").find(targetUrl)?.groupValues?.get(1)?.let { sid ->
+                return@withContext providers[MusicSource.KUGOU]?.getPlaylistDetail(sid)?.let {
+                    ParsedLinkResult.TrackCollection(it.first, it.second)
+                }
+            }
+            Regex("album/(\\d+)").find(targetUrl)?.groupValues?.get(1)?.let { aid ->
+                return@withContext providers[MusicSource.KUGOU]?.getAlbumDetail(aid)?.let {
+                    ParsedLinkResult.TrackCollection(it.first, it.second)
+                }
+            }
+            Regex("(?i)hash=([a-f0-9]{32})").find(targetUrl)?.groupValues?.get(1)?.let { h ->
+                return@withContext providers[MusicSource.KUGOU]?.getSongById(h)?.let { ParsedLinkResult.SingleSong(it) }
+            }
+        }
+
+        if (targetUrl.contains("kuwo.cn")) {
+            Regex("playlist_detail/(\\d+)").find(targetUrl)?.groupValues?.get(1)?.let { pid ->
+                return@withContext providers[MusicSource.KUWO]?.getPlaylistDetail(pid)?.let {
+                    ParsedLinkResult.TrackCollection(it.first, it.second)
+                }
+            }
+            Regex("album_detail/(\\d+)").find(targetUrl)?.groupValues?.get(1)?.let { aid ->
+                return@withContext providers[MusicSource.KUWO]?.getAlbumDetail(aid)?.let {
+                    ParsedLinkResult.TrackCollection(it.first, it.second)
+                }
+            }
+            Regex("play_detail/(\\d+)").find(targetUrl)?.groupValues?.get(1)?.let { rid ->
+                return@withContext providers[MusicSource.KUWO]?.getSongById(rid)?.let { ParsedLinkResult.SingleSong(it) }
+            }
+        }
+
+        if (targetUrl.contains("migu.cn")) {
+            Regex("playlistId=(\\d+)|playlist/(\\d+)").find(targetUrl)?.let { m ->
+                val pid = m.groupValues.drop(1).firstOrNull { it.isNotEmpty() }
+                if (pid != null) {
+                    return@withContext providers[MusicSource.MIGU]?.getPlaylistDetail(pid)?.let {
+                        ParsedLinkResult.TrackCollection(it.first, it.second)
+                    }
+                }
+            }
+            Regex("album/(\\d+)").find(targetUrl)?.groupValues?.get(1)?.let { aid ->
+                return@withContext providers[MusicSource.MIGU]?.getAlbumDetail(aid)?.let {
+                    ParsedLinkResult.TrackCollection(it.first, it.second)
+                }
+            }
+            Regex("song/(\\d+)").find(targetUrl)?.groupValues?.get(1)?.let { cid ->
+                return@withContext providers[MusicSource.MIGU]?.getSongById(cid)?.let { ParsedLinkResult.SingleSong(it) }
+            }
+        }
+
+        if (targetUrl.contains("qishui.com") || targetUrl.contains("qishui.douyin.com") || targetUrl.contains("luna.douyin.com")) {
+            Regex("playlist_id=(\\d+)|playlist/(\\d+)").find(targetUrl)?.let { m ->
+                val pid = m.groupValues.drop(1).firstOrNull { it.isNotEmpty() }
+                if (pid != null) {
+                    return@withContext providers[MusicSource.SODA]?.getPlaylistDetail(pid)?.let {
+                        ParsedLinkResult.TrackCollection(it.first, it.second)
+                    }
+                }
+            }
+            Regex("track_id=(\\d+)|track/(\\d+)").find(targetUrl)?.let { m ->
+                val tid = m.groupValues.drop(1).firstOrNull { it.isNotEmpty() }
+                if (tid != null) {
+                    return@withContext providers[MusicSource.SODA]?.getSongById(tid)?.let { ParsedLinkResult.SingleSong(it) }
+                }
+            }
+        }
+
+        null
+    }
+
+    private fun resolveRedirectUrl(shortUrl: String): String? {
+        return try {
+            HttpClientFactory.getResponse(shortUrl, okHttp = HttpClientFactory.noRedirectClient).use { resp ->
+                resp.header("Location")
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun normalizeTitle(raw: String): String =
+        raw.lowercase(Locale.ROOT)
+            .replace(Regex("\\([^)]*\\)|（[^）]*）|\\[[^]]*]"), "")
+            .replace(Regex("[^\\p{L}\\p{Nd}]"), "")
+}

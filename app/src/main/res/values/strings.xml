@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Go Music</string>
+    <string name="media_favorite">收藏</string>
+    <string name="media_unfavorite">取消收藏</string>
+    <string name="media_lyrics_on">开启桌面歌词</string>
+    <string name="media_lyrics_lock">锁定桌面歌词</string>
+    <string name="media_lyrics_unlock">解锁桌面歌词</string>
+    <string name="media_lyrics_permission_title">继续设置桌面歌词</string>
+    <string name="media_lyrics_permission_hint">点此查看悬浮窗授权步骤，开启后返回即可显示歌词。</string>
+    <string name="media_lyrics_permission_cover">点媒体卡片的封面或歌名，继续设置桌面歌词。</string>
+    <string name="media_lyrics_permission_manually">请在系统设置中搜索悬浮窗，找到 Go Music 并开启权限。</string>
+</resources>
