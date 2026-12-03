@@ -41,6 +41,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import com.gomusicdl.android.data.AppAppearanceManager
 import com.gomusicdl.android.player.DesktopLyricsPermissionActivity
 import com.gomusicdl.android.ui.AppViewModel
 import com.gomusicdl.android.ui.components.AddToCollectionDialog
@@ -69,6 +70,14 @@ class MainActivity : ComponentActivity() {
         vm.scanLocalMusic()
     }
 
+    private val customSplashPickerLauncher = registerForActivityResult(
+        ActivityResultContracts.GetContent()
+    ) { uri ->
+        if (uri != null) {
+            vm.importCustomSplash(uri)
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         requestRuntimePermissions()
@@ -77,12 +86,26 @@ class MainActivity : ComponentActivity() {
         setContent {
             val settings by vm.repository.settings.collectAsState()
             var splashVisible by rememberSaveable { mutableStateOf(true) }
+            var splashSeq by rememberSaveable { mutableIntStateOf(0) }
             GoMusicTheme(themeMode = settings.themeMode) {
                 GoMusicSystemBars(window, splashVisible)
                 Box(Modifier.fillMaxSize()) {
-                    GoMusicRoot(vm = vm)
+                    GoMusicRoot(
+                        vm = vm,
+                        onPickCustomSplash = { customSplashPickerLauncher.launch("image/*") },
+                        onPreviewSplash = {
+                            splashSeq++
+                            splashVisible = true
+                        },
+                    )
                     if (splashVisible) {
-                        LaunchSplash(onFinished = { splashVisible = false })
+                        androidx.compose.runtime.key(splashSeq) {
+                            LaunchSplash(
+                                onFinished = { splashVisible = false },
+                                coverMode = settings.splashCoverMode,
+                                customSplashPath = settings.customSplashPath,
+                            )
+                        }
                     }
                 }
             }
@@ -92,6 +115,11 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         vm.onAppResumed()
+    }
+
+    override fun onStop() {
+        super.onStop()
+        AppAppearanceManager.syncLauncherIcon(this, vm.repository.settings.value.appIconPreset)
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -140,7 +168,11 @@ private enum class MainTab(val label: String, val icon: ImageVector) {
 }
 
 @Composable
-private fun GoMusicRoot(vm: AppViewModel) {
+private fun GoMusicRoot(
+    vm: AppViewModel,
+    onPickCustomSplash: () -> Unit,
+    onPreviewSplash: () -> Unit,
+) {
     val ui by vm.ui.collectAsState()
     val context = LocalContext.current
     val settings by vm.repository.settings.collectAsState()
@@ -165,6 +197,7 @@ private fun GoMusicRoot(vm: AppViewModel) {
     BackHandler(enabled = ui.showNowPlaying || ui.detailPage != null) {
         when {
             ui.showNowPlaying -> vm.setShowNowPlaying(false)
+            ui.detailPage?.isReordering == true -> vm.setDetailReordering(false)
             ui.detailPage != null -> vm.closeDetailPage()
         }
     }
@@ -237,6 +270,7 @@ private fun GoMusicRoot(vm: AppViewModel) {
                         audioCacheBytes = ui.audioCacheBytes,
                         overlayAllowed = ui.overlayAllowed,
                         notificationsAllowed = ui.notificationsAllowed,
+                        activeLauncherIcon = ui.activeLauncherIcon,
                         onOpenLyricsPermission = { enableOnGrant ->
                             context.startActivity(DesktopLyricsPermissionActivity.intent(context, enableOnGrant))
                         },
@@ -247,6 +281,8 @@ private fun GoMusicRoot(vm: AppViewModel) {
                                 vm.setDesktopLyricsEnabled(enabled)
                             }
                         },
+                        onPickCustomSplash = onPickCustomSplash,
+                        onPreviewSplash = onPreviewSplash,
                         vm = vm,
                     )
                 }

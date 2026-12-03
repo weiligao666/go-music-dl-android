@@ -6,6 +6,7 @@
     <string name="media_lyrics_on">开启桌面歌词</string>
     <string name="media_lyrics_lock">锁定桌面歌词</string>
     <string name="media_lyrics_unlock">解锁桌面歌词</string>
+    <string name="media_lyrics_off">关闭桌面歌词</string>
     <string name="media_lyrics_permission_title">继续设置桌面歌词</string>
     <string name="media_lyrics_permission_hint">点此查看悬浮窗授权步骤，开启后返回即可显示歌词。</string>
     <string name="media_lyrics_permission_cover">点媒体卡片的封面或歌名，继续设置桌面歌词。</string>

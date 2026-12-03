@@ -1,5 +1,7 @@
 package com.gomusicdl.android.ui.screens
 
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -31,6 +33,7 @@ import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Key
+import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.QrCode2
 import androidx.compose.material.icons.filled.QueueMusic
@@ -40,6 +43,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -49,6 +53,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -61,10 +66,15 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import coil.compose.AsyncImage
+import com.gomusicdl.android.R
+import com.gomusicdl.android.model.AppIconPreset
 import com.gomusicdl.android.model.AppSettings
 import com.gomusicdl.android.model.AudioQuality
 import com.gomusicdl.android.model.DownloadDirMode
@@ -73,7 +83,9 @@ import com.gomusicdl.android.model.DownloadTask
 import com.gomusicdl.android.model.LocalCollection
 import com.gomusicdl.android.model.MusicSource
 import com.gomusicdl.android.model.Song
+import com.gomusicdl.android.model.SplashCoverMode
 import com.gomusicdl.android.model.ThemeMode
+import java.io.File
 import java.util.Locale
 import com.gomusicdl.android.player.DesktopLyricsService
 import com.gomusicdl.android.player.PlaybackUiState
@@ -277,7 +289,7 @@ fun LibraryScreen(
         item {
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
                 Card(
-                    onClick = { vm.openVirtualList("我喜欢的音乐", favorites) },
+                    onClick = { vm.openFavorites() },
                     modifier = Modifier.weight(1f),
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f)),
                 ) {
@@ -289,7 +301,7 @@ fun LibraryScreen(
                     }
                 }
                 Card(
-                    onClick = { vm.openVirtualList("最近播放", recentPlayed) },
+                    onClick = { vm.openRecentPlayed() },
                     modifier = Modifier.weight(1f),
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.65f)),
                 ) {
@@ -389,8 +401,11 @@ fun SettingsScreen(
     audioCacheBytes: Long,
     overlayAllowed: Boolean,
     notificationsAllowed: Boolean,
+    activeLauncherIcon: AppIconPreset,
     onOpenLyricsPermission: (Boolean) -> Unit,
     onSetDesktopLyrics: (Boolean) -> Unit,
+    onPickCustomSplash: () -> Unit,
+    onPreviewSplash: () -> Unit,
     vm: AppViewModel,
 ) {
     var cookieEditSource by remember { mutableStateOf<MusicSource?>(null) }
@@ -459,6 +474,158 @@ fun SettingsScreen(
                         Button(onClick = { onOpenLyricsPermission(true) }) { Text("设置悬浮窗权限") }
                     } else {
                         OutlinedButton(onClick = { onOpenLyricsPermission(false) }) { Text("权限与帮助") }
+                    }
+                }
+            }
+        }
+
+        // 0.5 App Icon & Launch Splash Cover Customization
+        item {
+            val hasCustomSplash = remember(settings.customSplashPath) {
+                settings.customSplashPath.isNotBlank() && File(settings.customSplashPath).let { it.exists() && it.length() > 0L }
+            }
+            val pendingIconSwitch = settings.appIconPreset != activeLauncherIcon
+
+            Card(shape = RoundedCornerShape(16.dp), modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text("图标与启动封面", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                        Text(
+                            "支持内置套系一键联动，也可单独搭配桌面图标与启动封面",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+
+                    // One-tap preset bundles (Icon + Animated Splash together)
+                    Text("一键套系（图标 + 启动动图）", style = MaterialTheme.typography.labelLarge)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        AppearancePresetBundleCard(
+                            title = "猫耳少女",
+                            subtitle = "默认套系",
+                            previewRes = R.drawable.ic_preview_girl,
+                            selected = settings.appIconPreset == AppIconPreset.GIRL &&
+                                settings.splashCoverMode == SplashCoverMode.GIRL,
+                            onClick = { vm.selectAppearanceBundle(AppIconPreset.GIRL) },
+                            modifier = Modifier.weight(1f),
+                        )
+                        AppearancePresetBundleCard(
+                            title = "猫耳少年",
+                            subtitle = "异瞳少年",
+                            previewRes = R.drawable.ic_preview_boy,
+                            selected = settings.appIconPreset == AppIconPreset.BOY &&
+                                settings.splashCoverMode == SplashCoverMode.BOY,
+                            onClick = { vm.selectAppearanceBundle(AppIconPreset.BOY) },
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+
+                    HorizontalDivider(thickness = 0.5.dp)
+
+                    // Independent Desktop Icon selector
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text("桌面图标（单独切换）", style = MaterialTheme.typography.labelLarge)
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            AppIconPreset.entries.forEach { preset ->
+                                FilterChip(
+                                    selected = settings.appIconPreset == preset,
+                                    onClick = { vm.selectAppIcon(preset) },
+                                    label = { Text(preset.label) },
+                                )
+                            }
+                        }
+                        Text(
+                            text = if (pendingIconSwitch) {
+                                "已选「${settings.appIconPreset.label}」，返回桌面后自动切换图标（系统桌面约 2～5 秒刷新）"
+                            } else {
+                                "当前桌面图标：${activeLauncherIcon.label}（Android 桌面图标仅支持内置预设）"
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (pendingIconSwitch) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+
+                    // Independent Launch Splash Cover selector (presets + custom gallery)
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("启动封面（单独切换 / 相册自选）", style = MaterialTheme.typography.labelLarge)
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            SplashCoverMode.entries.forEach { mode ->
+                                FilterChip(
+                                    selected = settings.splashCoverMode == mode,
+                                    onClick = {
+                                        if (mode == SplashCoverMode.CUSTOM && !hasCustomSplash) {
+                                            onPickCustomSplash()
+                                        } else {
+                                            vm.selectSplashCover(mode)
+                                        }
+                                    },
+                                    label = { Text(mode.label) },
+                                )
+                            }
+                        }
+
+                        if (hasCustomSplash) {
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                ) {
+                                    AsyncImage(
+                                        model = File(settings.customSplashPath),
+                                        contentDescription = "自定义启动封面预览",
+                                        contentScale = ContentScale.Crop,
+                                        modifier = Modifier
+                                            .size(width = 40.dp, height = 62.dp)
+                                            .clip(RoundedCornerShape(8.dp)),
+                                    )
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = if (settings.splashCoverMode == SplashCoverMode.CUSTOM) "当前使用相册自选封面" else "已保存相册封面（未启用）",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            fontWeight = FontWeight.Medium,
+                                        )
+                                        Text(
+                                            text = "支持静态图片与动态 WebP / GIF",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
+                                    TextButton(onClick = vm::clearCustomSplash) {
+                                        Text("清除", color = MaterialTheme.colorScheme.error, fontSize = 12.sp)
+                                    }
+                                }
+                            }
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            OutlinedButton(
+                                onClick = onPickCustomSplash,
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Icon(Icons.Default.PhotoLibrary, null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(5.dp))
+                                Text(if (hasCustomSplash) "更换相册封面" else "相册选封面", fontSize = 13.sp)
+                            }
+                            FilledTonalButton(
+                                onClick = onPreviewSplash,
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Icon(Icons.Default.PlayArrow, null, modifier = Modifier.size(17.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("预览开屏", fontSize = 13.sp)
+                            }
+                        }
                     }
                 }
             }
@@ -628,14 +795,14 @@ fun SettingsScreen(
                     Text("桌面歌词样式",  style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
                     SettingSwitchRow(
                         title = "开启手机桌面悬浮歌词",
-                        subtitle = "轻点悬浮歌词可展开控制栏，也可在媒体卡片上点「词」",
+                        subtitle = "轻点悬浮歌词可展开控制栏；媒体卡片点「词」按 显示→锁定→解锁→关闭 循环",
                         checked = settings.desktopLyricsEnabled,
                         onCheckedChange = onSetDesktopLyrics,
                     )
                     if (settings.desktopLyricsEnabled) {
                         SettingSwitchRow(
                             title = "锁定桌面歌词位置",
-                            subtitle = "开启后触摸穿透；下拉通知栏，点媒体卡片上的「词」解锁",
+                            subtitle = "开启后触摸穿透；下拉通知栏点媒体卡片「词」先解锁，再点一次关闭歌词",
                             checked = settings.desktopLyricsLocked,
                             onCheckedChange = { c -> vm.updateSettings { it.copy(desktopLyricsLocked = c) } },
                         )
@@ -806,6 +973,71 @@ fun SettingsScreen(
                     Text("参考 go-music-dl (v1.0.15) 与 music-lib 架构打造的原生 Android 手机版多平台音乐搜索、试听与下载软件。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     Text("引擎：Kotlin + Jetpack Compose + Media3 边听边存 + 网易云同款桌面悬浮逐字歌词 + 原生封面标签 + 12 平台曲库直连", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AppearancePresetBundleCard(
+    title: String,
+    subtitle: String,
+    @androidx.annotation.DrawableRes previewRes: Int,
+    selected: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colors = MaterialTheme.colorScheme
+    Surface(
+        onClick = onClick,
+        modifier = modifier,
+        shape = RoundedCornerShape(14.dp),
+        color = if (selected) colors.primaryContainer.copy(alpha = 0.65f) else colors.surfaceContainerLow,
+        border = BorderStroke(
+            width = if (selected) 2.dp else 1.dp,
+            color = if (selected) colors.primary else colors.outlineVariant,
+        ),
+    ) {
+        Row(
+            modifier = Modifier.padding(10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Image(
+                painter = painterResource(previewRes),
+                contentDescription = title,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier
+                    .size(50.dp)
+                    .clip(RoundedCornerShape(12.dp)),
+            )
+            Column(modifier = Modifier.weight(1f)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Text(
+                        text = title,
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    if (selected) {
+                        Icon(
+                            Icons.Default.CheckCircle,
+                            contentDescription = "已选中",
+                            tint = colors.primary,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    }
+                }
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = colors.onSurfaceVariant,
+                    maxLines = 1,
+                )
             }
         }
     }

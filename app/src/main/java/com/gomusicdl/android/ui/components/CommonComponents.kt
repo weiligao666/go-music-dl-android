@@ -19,6 +19,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.FavoriteBorder
@@ -153,6 +154,7 @@ fun SongRow(
     onToggleFavorite: () -> Unit = {},
     onAddToCollection: () -> Unit = {},
     onSwitchSource: () -> Unit = {},
+    onRemoveFromCollection: (() -> Unit)? = null,
 ) {
     var menuExpanded by remember { mutableStateOf(false) }
 
@@ -254,6 +256,13 @@ fun SongRow(
                         leadingIcon = { Icon(Icons.Default.PlaylistAdd, null) },
                         onClick = { menuExpanded = false; onAddToCollection() },
                     )
+                    if (onRemoveFromCollection != null) {
+                        DropdownMenuItem(
+                            text = { Text("从歌单移除", color = MaterialTheme.colorScheme.error) },
+                            leadingIcon = { Icon(Icons.Default.Delete, null, tint = MaterialTheme.colorScheme.error) },
+                            onClick = { menuExpanded = false; onRemoveFromCollection() },
+                        )
+                    }
                     if (!song.isLocal) {
                         DropdownMenuItem(
                             text = { Text("跨平台换源") },

@@ -3,25 +3,32 @@ package com.gomusicdl.android.ui
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color
+import android.net.Uri
 import android.provider.Settings
 import androidx.core.app.NotificationManagerCompat
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.gomusicdl.android.GoMusicApp
+import com.gomusicdl.android.data.AppAppearanceManager
 import com.gomusicdl.android.data.LocalMusicScanner
 import com.gomusicdl.android.engine.CryptoUtils
 import com.gomusicdl.android.engine.ParsedLinkResult
 import com.gomusicdl.android.player.AudioCacheManager
 import com.gomusicdl.android.player.DesktopLyricsService
+import com.gomusicdl.android.model.AppIconPreset
 import com.gomusicdl.android.model.AppSettings
 import com.gomusicdl.android.model.AudioQuality
+import com.gomusicdl.android.model.DetailListKind
 import com.gomusicdl.android.model.LocalCollection
 import com.gomusicdl.android.model.MusicSource
 import com.gomusicdl.android.model.Playlist
 import com.gomusicdl.android.model.PlaylistCategory
+import com.gomusicdl.android.model.PlaylistSortOrder
+import com.gomusicdl.android.model.PlaylistSorter
 import com.gomusicdl.android.model.QRLoginSession
 import com.gomusicdl.android.model.QRLoginStatus
 import com.gomusicdl.android.model.Song
+import com.gomusicdl.android.model.SplashCoverMode
 import com.gomusicdl.android.model.TopList
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.EncodeHintType
@@ -56,9 +63,18 @@ data class DetailPageState(
     val source: String = "",
     val description: String = "",
     val songs: List<Song> = emptyList(),
+    val originalSongs: List<Song> = songs,
     val isLoading: Boolean = false,
     val localCollectionId: Long? = null,
-)
+    val listKind: DetailListKind = DetailListKind.ONLINE,
+    val sortOrder: PlaylistSortOrder = PlaylistSortOrder.DEFAULT,
+    val isReordering: Boolean = false,
+) {
+    val isPersistedList: Boolean
+        get() = listKind == DetailListKind.LOCAL_COLLECTION ||
+            listKind == DetailListKind.FAVORITES ||
+            listKind == DetailListKind.RECENT
+}
 
 data class QrLoginUiState(
     val source: MusicSource,
@@ -115,6 +131,7 @@ data class MainUiState(
     val qrLogin: QrLoginUiState? = null,
     val overlayAllowed: Boolean = false,
     val notificationsAllowed: Boolean = false,
+    val activeLauncherIcon: AppIconPreset = AppIconPreset.GIRL,
     val toastMessage: String = "",
 )
 
@@ -510,6 +527,7 @@ class AppViewModel : ViewModel() {
                     source = topList.source,
                     description = topList.description,
                     isLoading = true,
+                    listKind = DetailListKind.ONLINE,
                 )
             )
         }
@@ -517,7 +535,14 @@ class AppViewModel : ViewModel() {
             val songs = aggregator.getTopListSongs(topList.source, topList.id)
             _ui.update { st ->
                 st.detailPage?.let { d ->
-                    st.copy(detailPage = d.copy(songs = songs, isLoading = false, subtitle = "${d.subtitle} · ${songs.size} 首"))
+                    st.copy(
+                        detailPage = d.copy(
+                            songs = songs,
+                            originalSongs = songs,
+                            isLoading = false,
+                            subtitle = "${d.subtitle} · ${songs.size} 首",
+                        )
+                    )
                 } ?: st
             }
         }
@@ -533,6 +558,7 @@ class AppViewModel : ViewModel() {
                     source = playlist.source,
                     description = playlist.description,
                     isLoading = true,
+                    listKind = DetailListKind.ONLINE,
                 )
             )
         }
@@ -552,6 +578,7 @@ class AppViewModel : ViewModel() {
                             description = pair.first.description.ifBlank { cur.description },
                             subtitle = "${pair.first.creator.ifBlank { cur.subtitle }} · 共 ${pair.second.size} 首",
                             songs = pair.second,
+                            originalSongs = pair.second,
                             isLoading = false,
                         )
                     )
@@ -573,7 +600,43 @@ class AppViewModel : ViewModel() {
                     source = "local",
                     description = col.description,
                     songs = songs,
+                    originalSongs = songs,
                     localCollectionId = col.id,
+                    listKind = DetailListKind.LOCAL_COLLECTION,
+                )
+            )
+        }
+    }
+
+    fun openFavorites() {
+        val songs = repository.favorites.value
+        _ui.update {
+            it.copy(
+                detailPage = DetailPageState(
+                    title = "我喜欢的音乐",
+                    subtitle = "共 ${songs.size} 首",
+                    cover = songs.firstOrNull()?.cover.orEmpty(),
+                    source = "local",
+                    songs = songs,
+                    originalSongs = songs,
+                    listKind = DetailListKind.FAVORITES,
+                )
+            )
+        }
+    }
+
+    fun openRecentPlayed() {
+        val songs = repository.recentPlayed.value
+        _ui.update {
+            it.copy(
+                detailPage = DetailPageState(
+                    title = "最近播放",
+                    subtitle = "共 ${songs.size} 首",
+                    cover = songs.firstOrNull()?.cover.orEmpty(),
+                    source = "local",
+                    songs = songs,
+                    originalSongs = songs,
+                    listKind = DetailListKind.RECENT,
                 )
             )
         }
@@ -588,13 +651,145 @@ class AppViewModel : ViewModel() {
                     cover = songs.firstOrNull()?.cover.orEmpty(),
                     source = "local",
                     songs = songs,
+                    originalSongs = songs,
+                    listKind = DetailListKind.ONLINE,
                 )
             )
         }
     }
 
     fun closeDetailPage() {
+        _ui.value.detailPage?.let { detail ->
+            if (detail.isReordering && detail.isPersistedList) {
+                persistDetailSongs(detail, detail.songs)
+            }
+        }
         _ui.update { it.copy(detailPage = null) }
+    }
+
+    fun sortDetailSongs(order: PlaylistSortOrder) {
+        val detail = _ui.value.detailPage ?: return
+        if (detail.songs.size <= 1) return
+        val sorted = if (order == PlaylistSortOrder.DEFAULT && !detail.isPersistedList) {
+            detail.originalSongs
+        } else {
+            PlaylistSorter.sort(detail.songs, order)
+        }
+        if (detail.isPersistedList) {
+            persistDetailSongs(detail, sorted)
+        }
+        _ui.update { st ->
+            st.detailPage?.let { cur ->
+                st.copy(
+                    detailPage = cur.copy(
+                        songs = sorted,
+                        originalSongs = if (cur.isPersistedList) sorted else cur.originalSongs,
+                        sortOrder = order,
+                        cover = cur.cover.ifBlank { sorted.firstOrNull()?.cover.orEmpty() },
+                    )
+                )
+            } ?: st
+        }
+        showToast(if (detail.isPersistedList) "已${order.label}并保存" else "已${order.label}")
+    }
+
+    fun setDetailReordering(enabled: Boolean) {
+        val detail = _ui.value.detailPage ?: return
+        if (!enabled && detail.isReordering) {
+            if (detail.isPersistedList) {
+                persistDetailSongs(detail, detail.songs)
+                showToast("歌单顺序已保存")
+            } else {
+                showToast("已更新当前歌单顺序")
+            }
+        }
+        _ui.update { st ->
+            st.detailPage?.let { cur ->
+                st.copy(detailPage = cur.copy(isReordering = enabled))
+            } ?: st
+        }
+    }
+
+    fun moveDetailSong(fromIndex: Int, toIndex: Int, persistNow: Boolean = true) {
+        val detail = _ui.value.detailPage ?: return
+        val moved = PlaylistSorter.moveItem(detail.songs, fromIndex, toIndex)
+        if (moved === detail.songs) return
+        if (persistNow && detail.isPersistedList) {
+            persistDetailSongs(detail, moved)
+        }
+        _ui.update { st ->
+            st.detailPage?.let { cur ->
+                st.copy(
+                    detailPage = cur.copy(
+                        songs = moved,
+                        originalSongs = if (cur.isPersistedList) moved else cur.originalSongs,
+                        sortOrder = PlaylistSortOrder.DEFAULT,
+                    )
+                )
+            } ?: st
+        }
+    }
+
+    fun moveDetailSongToTop(index: Int) {
+        moveDetailSong(index, 0, persistNow = true)
+    }
+
+    fun commitDetailSongOrder() {
+        val detail = _ui.value.detailPage ?: return
+        if (detail.isPersistedList) {
+            persistDetailSongs(detail, detail.songs)
+        }
+    }
+
+    fun removeSongFromDetailCollection(song: Song) {
+        val detail = _ui.value.detailPage ?: return
+        val colId = detail.localCollectionId ?: return
+        if (detail.listKind != DetailListKind.LOCAL_COLLECTION) return
+        repository.removeSongFromCollection(colId, song.uniqueKey)
+        val remaining = detail.songs.filterNot { it.uniqueKey == song.uniqueKey }
+        _ui.update { st ->
+            st.detailPage?.let { cur ->
+                st.copy(
+                    detailPage = cur.copy(
+                        songs = remaining,
+                        originalSongs = remaining,
+                        subtitle = "自建歌单 · 共 ${remaining.size} 首",
+                    )
+                )
+            } ?: st
+        }
+        showToast("已从歌单移除：${song.name}")
+    }
+
+    fun toggleFavoriteFromDetail(song: Song) {
+        val added = repository.toggleFavorite(song)
+        showToast(if (added) "已加入我喜欢" else "已取消喜欢")
+        val detail = _ui.value.detailPage ?: return
+        if (detail.listKind == DetailListKind.FAVORITES) {
+            val updated = repository.favorites.value
+            _ui.update { st ->
+                st.detailPage?.let { cur ->
+                    st.copy(
+                        detailPage = cur.copy(
+                            songs = updated,
+                            originalSongs = updated,
+                            subtitle = "共 ${updated.size} 首",
+                        )
+                    )
+                } ?: st
+            }
+        }
+    }
+
+    private fun persistDetailSongs(detail: DetailPageState, songs: List<Song>) {
+        when (detail.listKind) {
+            DetailListKind.LOCAL_COLLECTION -> {
+                detail.localCollectionId?.let { repository.reorderCollectionSongs(it, songs) }
+            }
+            DetailListKind.FAVORITES -> repository.reorderFavorites(songs)
+            DetailListKind.RECENT -> repository.reorderRecentPlayed(songs)
+            DetailListKind.ONLINE -> Unit
+        }
     }
 
     fun importDetailToLocalCollection() {
@@ -742,7 +937,7 @@ class AppViewModel : ViewModel() {
         val changed = DesktopLyricsService.setEnabled(app, enabled, showControls = enabled)
         showToast(when {
             !changed -> "桌面歌词未能启动，请检查悬浮窗权限"
-            enabled -> "已开启桌面歌词，通知栏媒体卡片上的「词」可锁定或解锁"
+            enabled -> "已开启桌面歌词，媒体卡片上的「词」可循环切换：显示 → 锁定 → 解锁 → 关闭"
             else -> "已关闭桌面歌词"
         })
     }
@@ -750,9 +945,101 @@ class AppViewModel : ViewModel() {
     fun onAppResumed() {
         val overlayAllowed = Settings.canDrawOverlays(app)
         val notificationsAllowed = NotificationManagerCompat.from(app).areNotificationsEnabled()
-        _ui.update { it.copy(overlayAllowed = overlayAllowed, notificationsAllowed = notificationsAllowed) }
+        val activeIcon = AppAppearanceManager.activeLauncherIcon(app)
+        _ui.update {
+            it.copy(
+                overlayAllowed = overlayAllowed,
+                notificationsAllowed = notificationsAllowed,
+                activeLauncherIcon = activeIcon,
+            )
+        }
         if (!overlayAllowed && repository.settings.value.desktopLyricsEnabled) {
             DesktopLyricsService.setEnabled(app, enabled = false)
+        }
+    }
+
+    // --- App Icon & Launch Splash Customization ---
+
+    fun selectAppearanceBundle(preset: AppIconPreset) {
+        val splashMode = when (preset) {
+            AppIconPreset.GIRL -> SplashCoverMode.GIRL
+            AppIconPreset.BOY -> SplashCoverMode.BOY
+        }
+        val iconChanged = _ui.value.activeLauncherIcon != preset
+        repository.updateSettings {
+            it.copy(appIconPreset = preset, splashCoverMode = splashMode)
+        }
+        showToast(
+            if (iconChanged) {
+                "已切换为「${preset.label}」套系，返回桌面后图标自动生效"
+            } else {
+                "已切换为「${preset.label}」启动封面与图标"
+            }
+        )
+    }
+
+    fun selectAppIcon(preset: AppIconPreset) {
+        val iconChanged = _ui.value.activeLauncherIcon != preset
+        repository.updateSettings { it.copy(appIconPreset = preset) }
+        showToast(
+            if (iconChanged) {
+                "已选择「${preset.label}」桌面图标，返回桌面后自动切换"
+            } else {
+                "桌面图标已保持「${preset.label}」"
+            }
+        )
+    }
+
+    fun selectSplashCover(mode: SplashCoverMode) {
+        if (mode == SplashCoverMode.CUSTOM) {
+            val effective = AppAppearanceManager.resolveEffectiveSplashMode(
+                SplashCoverMode.CUSTOM,
+                repository.settings.value.customSplashPath,
+            )
+            if (effective != SplashCoverMode.CUSTOM) {
+                showToast("请先从相册选择一张启动封面图片或动图")
+                return
+            }
+        }
+        repository.updateSettings { it.copy(splashCoverMode = mode) }
+        showToast("启动封面已切换为「${mode.label}」")
+    }
+
+    fun importCustomSplash(uri: Uri) {
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                AppAppearanceManager.importCustomSplash(app, uri)
+            }
+            result.onSuccess { path ->
+                repository.updateSettings {
+                    it.copy(
+                        splashCoverMode = SplashCoverMode.CUSTOM,
+                        customSplashPath = path,
+                    )
+                }
+                showToast("已设置自定义启动封面，可点击「预览开屏」查看效果")
+            }.onFailure { err ->
+                showToast(err.message ?: "导入启动封面失败")
+            }
+        }
+    }
+
+    fun clearCustomSplash() {
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) {
+                AppAppearanceManager.clearCustomSplash(app)
+            }
+            val fallback = when (repository.settings.value.appIconPreset) {
+                AppIconPreset.GIRL -> SplashCoverMode.GIRL
+                AppIconPreset.BOY -> SplashCoverMode.BOY
+            }
+            repository.updateSettings {
+                it.copy(
+                    customSplashPath = "",
+                    splashCoverMode = if (it.splashCoverMode == SplashCoverMode.CUSTOM) fallback else it.splashCoverMode,
+                )
+            }
+            showToast("已清除自定义启动封面")
         }
     }
 

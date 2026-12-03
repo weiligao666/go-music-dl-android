@@ -443,6 +443,25 @@ enum class ThemeMode(val value: String, val label: String) {
     }
 }
 
+enum class AppIconPreset(val value: String, val label: String, val aliasClassName: String) {
+    GIRL("girl", "猫耳少女", "com.gomusicdl.android.LauncherGirl"),
+    BOY("boy", "猫耳少年", "com.gomusicdl.android.LauncherBoy");
+
+    companion object {
+        fun fromValue(v: String?): AppIconPreset = entries.firstOrNull { it.value == v } ?: GIRL
+    }
+}
+
+enum class SplashCoverMode(val value: String, val label: String) {
+    GIRL("girl", "猫耳少女"),
+    BOY("boy", "猫耳少年"),
+    CUSTOM("custom", "相册自选");
+
+    companion object {
+        fun fromValue(v: String?): SplashCoverMode = entries.firstOrNull { it.value == v } ?: GIRL
+    }
+}
+
 data class WebDavConfig(
     val enabled: Boolean = false,
     val url: String = "",
@@ -470,6 +489,13 @@ data class SavedPlaybackState(
     val playbackSpeed: Float = 1.0f,
 )
 
+enum class DesktopLyricsCardStep {
+    HIDDEN,
+    SHOWN,
+    LOCKED,
+    UNLOCKED,
+}
+
 data class AppSettings(
     val defaultQuality: AudioQuality = AudioQuality.AUTO,
     val filenameTemplate: String = "{artist} - {name}",
@@ -485,13 +511,25 @@ data class AppSettings(
     val lyricFontSizeSp: Int = 18,
     val desktopLyricsEnabled: Boolean = false,
     val desktopLyricsLocked: Boolean = false,
+    val desktopLyricsCloseOnNextTap: Boolean = false,
     val desktopLyricsFontSizeSp: Int = 20,
     val desktopLyricsColor: Long = 0xFFEF4444L,
     val desktopLyricsShowTranslation: Boolean = true,
     val desktopLyricsYOffset: Int = 180,
     val themeMode: ThemeMode = ThemeMode.SYSTEM,
+    val appIconPreset: AppIconPreset = AppIconPreset.GIRL,
+    val splashCoverMode: SplashCoverMode = SplashCoverMode.GIRL,
+    val customSplashPath: String = "",
     val webDav: WebDavConfig = WebDavConfig(),
     val sodaSignerUrl: String = "",
     val sodaSignerToken: String = "",
     val selectedSearchSources: Set<String> = MusicSource.defaultSearchSources.map { it.id }.toSet(),
-)
+) {
+    val desktopLyricsCardStep: DesktopLyricsCardStep
+        get() = when {
+            !desktopLyricsEnabled -> DesktopLyricsCardStep.HIDDEN
+            desktopLyricsLocked -> DesktopLyricsCardStep.LOCKED
+            desktopLyricsCloseOnNextTap -> DesktopLyricsCardStep.UNLOCKED
+            else -> DesktopLyricsCardStep.SHOWN
+        }
+}

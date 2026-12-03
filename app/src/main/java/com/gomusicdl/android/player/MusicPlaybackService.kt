@@ -25,6 +25,7 @@ import com.gomusicdl.android.GoMusicApp
 import com.gomusicdl.android.MainActivity
 import com.gomusicdl.android.R
 import com.gomusicdl.android.engine.HttpClientFactory
+import com.gomusicdl.android.model.DesktopLyricsCardStep
 import com.google.common.collect.ImmutableList
 import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
@@ -128,34 +129,49 @@ class MusicPlaybackService : MediaSessionService() {
             }
             return SessionResult.RESULT_SUCCESS
         }
-        if (!repository.settings.value.desktopLyricsEnabled) {
-            return if (DesktopLyricsService.setEnabled(this, enabled = true, showControls = true)) {
+        return when (DesktopLyricsCycle.nextStep(repository.settings.value.desktopLyricsCardStep)) {
+            DesktopLyricsCardStep.SHOWN -> {
+                if (DesktopLyricsService.setEnabled(this, enabled = true, showControls = true)) {
+                    SessionResult.RESULT_SUCCESS
+                } else {
+                    SessionResult.RESULT_ERROR_INVALID_STATE
+                }
+            }
+            DesktopLyricsCardStep.LOCKED -> {
+                repository.updateSettings { it.copy(desktopLyricsLocked = true) }
                 SessionResult.RESULT_SUCCESS
-            } else {
-                SessionResult.RESULT_ERROR_INVALID_STATE
+            }
+            DesktopLyricsCardStep.UNLOCKED -> {
+                repository.updateSettings {
+                    it.copy(desktopLyricsLocked = false, desktopLyricsCloseOnNextTap = true)
+                }
+                SessionResult.RESULT_SUCCESS
+            }
+            DesktopLyricsCardStep.HIDDEN -> {
+                DesktopLyricsService.setEnabled(this, enabled = false)
+                SessionResult.RESULT_SUCCESS
             }
         }
-        // Once visible, the card alternates lock/unlock; closing belongs to the overlay itself.
-        repository.updateSettings { it.copy(desktopLyricsLocked = !it.desktopLyricsLocked) }
-        return SessionResult.RESULT_SUCCESS
     }
 
-    private fun cardButtons(isFavorite: Boolean, lyricsEnabled: Boolean, lyricsLocked: Boolean): List<CommandButton> = listOf(
+    private fun cardButtons(isFavorite: Boolean, lyricsStep: DesktopLyricsCardStep): List<CommandButton> = listOf(
         CommandButton.Builder(if (isFavorite) CommandButton.ICON_HEART_FILLED else CommandButton.ICON_HEART_UNFILLED)
             .setSessionCommand(favoriteCommand)
             .setDisplayName(getString(if (isFavorite) R.string.media_unfavorite else R.string.media_favorite))
             .build(),
         CommandButton.Builder(CommandButton.ICON_UNDEFINED)
-            .setCustomIconResId(when {
-                !lyricsEnabled -> R.drawable.ic_media_lyrics_off
-                lyricsLocked -> R.drawable.ic_media_lyrics_locked
-                else -> R.drawable.ic_media_lyrics_on
+            .setCustomIconResId(when (lyricsStep) {
+                DesktopLyricsCardStep.HIDDEN -> R.drawable.ic_media_lyrics_off
+                DesktopLyricsCardStep.SHOWN -> R.drawable.ic_media_lyrics_on
+                DesktopLyricsCardStep.LOCKED -> R.drawable.ic_media_lyrics_locked
+                DesktopLyricsCardStep.UNLOCKED -> R.drawable.ic_media_lyrics_on
             })
             .setSessionCommand(lyricsCommand)
-            .setDisplayName(getString(when {
-                !lyricsEnabled -> R.string.media_lyrics_on
-                lyricsLocked -> R.string.media_lyrics_unlock
-                else -> R.string.media_lyrics_lock
+            .setDisplayName(getString(when (lyricsStep) {
+                DesktopLyricsCardStep.HIDDEN -> R.string.media_lyrics_on
+                DesktopLyricsCardStep.SHOWN -> R.string.media_lyrics_lock
+                DesktopLyricsCardStep.LOCKED -> R.string.media_lyrics_unlock
+                DesktopLyricsCardStep.UNLOCKED -> R.string.media_lyrics_off
             }))
             .build(),
     )
@@ -233,8 +249,7 @@ class MusicPlaybackService : MediaSessionService() {
             .setCallback(playbackCallback)
             .setMediaButtonPreferences(cardButtons(
                 app.repository.isFavorite(app.playerController.state.value.currentSong),
-                initialSettings.desktopLyricsEnabled,
-                initialSettings.desktopLyricsLocked,
+                initialSettings.desktopLyricsCardStep,
             ))
             .build()
         mediaSession = session
@@ -242,12 +257,12 @@ class MusicPlaybackService : MediaSessionService() {
             combine(
                 app.playerController.state.map { it.currentSong?.uniqueKey }.distinctUntilChanged(),
                 app.repository.favorites,
-                app.repository.settings.map { it.desktopLyricsEnabled to it.desktopLyricsLocked }.distinctUntilChanged(),
-            ) { songKey, favorites, (enabled, locked) ->
-                Triple(songKey != null && favorites.any { it.uniqueKey == songKey }, enabled, locked)
-            }.distinctUntilChanged().collect { (favorite, enabled, locked) ->
-                session.setMediaButtonPreferences(cardButtons(favorite, enabled, locked))
-                if (enabled) {
+                app.repository.settings.map { it.desktopLyricsCardStep }.distinctUntilChanged(),
+            ) { songKey, favorites, lyricsStep ->
+                (songKey != null && favorites.any { it.uniqueKey == songKey }) to lyricsStep
+            }.distinctUntilChanged().collect { (favorite, lyricsStep) ->
+                session.setMediaButtonPreferences(cardButtons(favorite, lyricsStep))
+                if (lyricsStep != DesktopLyricsCardStep.HIDDEN) {
                     DesktopLyricsPermissionActivity.cancelPrompt(this@MusicPlaybackService)
                 }
             }

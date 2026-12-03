@@ -118,9 +118,10 @@ fun sourceBadgeColor(sourceId: String): Color {
 
 @Composable
 internal fun GoMusicSystemBars(window: Window, splashVisible: Boolean = false) {
-    val mint = Color(0xFFF4FEF9)
-    val status = if (splashVisible) mint else MaterialTheme.colorScheme.background
-    val navigation = if (splashVisible) mint else MaterialTheme.colorScheme.surfaceContainer
+    val splashTop = Color(0xFFF3F8FA)
+    val splashBottom = Color(0xFFF1EDFB)
+    val status = if (splashVisible) splashTop else MaterialTheme.colorScheme.background
+    val navigation = if (splashVisible) splashBottom else MaterialTheme.colorScheme.surfaceContainer
     SideEffect {
         window.statusBarColor = status.toArgb()
         window.navigationBarColor = navigation.toArgb()

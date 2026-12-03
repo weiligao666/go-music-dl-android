@@ -1,6 +1,7 @@
 package com.gomusicdl.android.data
 
 import android.content.Context
+import com.gomusicdl.android.model.AppIconPreset
 import com.gomusicdl.android.model.AppSettings
 import com.gomusicdl.android.model.AudioQuality
 import com.gomusicdl.android.model.DownloadDirMode
@@ -11,8 +12,10 @@ import com.gomusicdl.android.model.MusicSource
 import com.gomusicdl.android.model.PlayMode
 import com.gomusicdl.android.model.SavedPlaybackState
 import com.gomusicdl.android.model.Song
+import com.gomusicdl.android.model.SplashCoverMode
 import com.gomusicdl.android.model.ThemeMode
 import com.gomusicdl.android.model.WebDavConfig
+import com.gomusicdl.android.player.DesktopLyricsCycle
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -45,7 +48,8 @@ class AppRepository(private val context: Context) {
     val collections: StateFlow<List<LocalCollection>> = _collections.asStateFlow()
 
     fun updateSettings(transform: (AppSettings) -> AppSettings) {
-        val updated = transform(_settings.value)
+        val previous = _settings.value
+        val updated = DesktopLyricsCycle.normalize(previous, transform(previous))
         _settings.value = updated
         saveSettings(updated)
     }
@@ -57,6 +61,9 @@ class AppRepository(private val context: Context) {
         } else {
             MusicSource.defaultSearchSources.map { it.id }.toSet()
         }
+        val lyricsEnabled = prefs.getBoolean("desktop_lyrics_enabled", false)
+        val lyricsLocked = lyricsEnabled && prefs.getBoolean("desktop_lyrics_locked", false)
+        val lyricsCloseNext = lyricsEnabled && !lyricsLocked && prefs.getBoolean("desktop_lyrics_close_next", false)
         return AppSettings(
             defaultQuality = AudioQuality.normalize(prefs.getString("default_quality", "auto")),
             filenameTemplate = prefs.getString("filename_template", "{artist} - {name}") ?: "{artist} - {name}",
@@ -71,13 +78,17 @@ class AppRepository(private val context: Context) {
             filterShortTracks = prefs.getBoolean("filter_short_tracks", false),
             maxConcurrentDownloads = prefs.getInt("max_concurrent_downloads", 3).coerceIn(1, 5),
             lyricFontSizeSp = prefs.getInt("lyric_font_size", 18).coerceIn(14, 28),
-            desktopLyricsEnabled = prefs.getBoolean("desktop_lyrics_enabled", false),
-            desktopLyricsLocked = prefs.getBoolean("desktop_lyrics_locked", false),
+            desktopLyricsEnabled = lyricsEnabled,
+            desktopLyricsLocked = lyricsLocked,
+            desktopLyricsCloseOnNextTap = lyricsCloseNext,
             desktopLyricsFontSizeSp = prefs.getInt("desktop_lyrics_font_size", 20).coerceIn(14, 32),
             desktopLyricsColor = prefs.getLong("desktop_lyrics_color", 0xFFEF4444L),
             desktopLyricsShowTranslation = prefs.getBoolean("desktop_lyrics_show_trans", true),
             desktopLyricsYOffset = prefs.getInt("desktop_lyrics_y_offset", 180),
             themeMode = ThemeMode.fromValue(prefs.getString("theme_mode", "system")),
+            appIconPreset = AppIconPreset.fromValue(prefs.getString("app_icon_preset", "girl")),
+            splashCoverMode = SplashCoverMode.fromValue(prefs.getString("splash_cover_mode", "girl")),
+            customSplashPath = prefs.getString("custom_splash_path", "").orEmpty(),
             webDav = WebDavConfig(
                 enabled = prefs.getBoolean("webdav_enabled", false),
                 url = prefs.getString("webdav_url", "").orEmpty(),
@@ -107,11 +118,15 @@ class AppRepository(private val context: Context) {
             .putInt("lyric_font_size", s.lyricFontSizeSp)
             .putBoolean("desktop_lyrics_enabled", s.desktopLyricsEnabled)
             .putBoolean("desktop_lyrics_locked", s.desktopLyricsLocked)
+            .putBoolean("desktop_lyrics_close_next", s.desktopLyricsCloseOnNextTap)
             .putInt("desktop_lyrics_font_size", s.desktopLyricsFontSizeSp)
             .putLong("desktop_lyrics_color", s.desktopLyricsColor)
             .putBoolean("desktop_lyrics_show_trans", s.desktopLyricsShowTranslation)
             .putInt("desktop_lyrics_y_offset", s.desktopLyricsYOffset)
             .putString("theme_mode", s.themeMode.value)
+            .putString("app_icon_preset", s.appIconPreset.value)
+            .putString("splash_cover_mode", s.splashCoverMode.value)
+            .putString("custom_splash_path", s.customSplashPath)
             .putBoolean("webdav_enabled", s.webDav.enabled)
             .putString("webdav_url", s.webDav.url)
             .putString("webdav_user", s.webDav.username)
@@ -186,6 +201,16 @@ class AppRepository(private val context: Context) {
         saveSongList("recent.json", next)
     }
 
+    fun reorderFavorites(songs: List<Song>) {
+        _favorites.value = songs
+        saveSongList("favorites.json", songs)
+    }
+
+    fun reorderRecentPlayed(songs: List<Song>) {
+        _recentPlayed.value = songs
+        saveSongList("recent.json", songs)
+    }
+
     // --- Local Collections (自建歌单) ---
 
     fun createCollection(name: String, description: String = "", songs: List<Song> = emptyList()): LocalCollection {
@@ -226,6 +251,11 @@ class AppRepository(private val context: Context) {
         val nextSongs = getCollectionSongs(collectionId).filterNot { it.uniqueKey == songKey }
         saveSongList("col_$collectionId.json", nextSongs)
         updateCollectionMeta(collectionId, nextSongs)
+    }
+
+    fun reorderCollectionSongs(collectionId: Long, songs: List<Song>) {
+        saveSongList("col_$collectionId.json", songs)
+        updateCollectionMeta(collectionId, songs)
     }
 
     private fun updateCollectionMeta(collectionId: Long, songs: List<Song>) {
