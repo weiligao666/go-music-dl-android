@@ -43,6 +43,23 @@ class DesktopLyricsCycleTest {
     }
 
     @Test
+    fun missingWindowIsShownAsOffAndNextTapIsShowRegardlessOfSavedStep() {
+        DesktopLyricsCardStep.entries.forEach { saved ->
+            val detached = DesktopLyricsCycle.visibleStep(saved, windowAttached = false)
+            assertEquals(DesktopLyricsCardStep.HIDDEN, detached)
+            val reopened = DesktopLyricsCycle.withStep(
+                DesktopLyricsCycle.withStep(AppSettings(), saved),
+                DesktopLyricsCycle.nextStep(detached),
+            )
+            assertEquals(DesktopLyricsCardStep.SHOWN, reopened.desktopLyricsCardStep)
+            assertFalse(reopened.desktopLyricsLocked)
+            assertFalse(reopened.desktopLyricsCloseOnNextTap)
+            assertEquals(DesktopLyricsCardStep.LOCKED, DesktopLyricsCycle.nextStep(reopened.desktopLyricsCardStep))
+            assertEquals(saved, DesktopLyricsCycle.visibleStep(saved, windowAttached = true))
+        }
+    }
+
+    @Test
     fun externalChangesStayConsistentWithCycle() {
         val initial = AppSettings()
 

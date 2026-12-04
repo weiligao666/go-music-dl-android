@@ -58,6 +58,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -388,14 +390,16 @@ fun MiniPlayerBar(
                         },
                     )
                 }
-                if (state.isResolving || state.isBuffering) {
-                    Spacer(Modifier.width(6.dp))
-                    CircularProgressIndicator(modifier = Modifier.size(24.dp), strokeWidth = 2.5.dp)
-                } else {
-                    IconButton(onClick = onTogglePlay, modifier = Modifier.size(38.dp)) {
+                IconButton(
+                    onClick = onTogglePlay,
+                    modifier = Modifier.size(38.dp).semantics { contentDescription = "播放或暂停" },
+                ) {
+                    if (state.isResolving || state.isBuffering) {
+                        CircularProgressIndicator(modifier = Modifier.size(24.dp), strokeWidth = 2.5.dp)
+                    } else {
                         Icon(
-                            imageVector = if (state.isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
-                            contentDescription = "播放/暂停",
+                            imageVector = if (state.playRequested) Icons.Default.Pause else Icons.Default.PlayArrow,
+                            contentDescription = null,
                             tint = MaterialTheme.colorScheme.primary,
                         )
                     }

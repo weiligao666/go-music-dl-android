@@ -4,6 +4,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.net.Uri
+import android.os.PowerManager
 import android.provider.Settings
 import androidx.core.app.NotificationManagerCompat
 import androidx.lifecycle.ViewModel
@@ -15,6 +16,7 @@ import com.gomusicdl.android.engine.CryptoUtils
 import com.gomusicdl.android.engine.ParsedLinkResult
 import com.gomusicdl.android.player.AudioCacheManager
 import com.gomusicdl.android.player.DesktopLyricsService
+import com.gomusicdl.android.player.LyricsOverlayState
 import com.gomusicdl.android.model.AppIconPreset
 import com.gomusicdl.android.model.AppSettings
 import com.gomusicdl.android.model.AudioQuality
@@ -131,6 +133,7 @@ data class MainUiState(
     val qrLogin: QrLoginUiState? = null,
     val overlayAllowed: Boolean = false,
     val notificationsAllowed: Boolean = false,
+    val ignoringBatteryOptimizations: Boolean = false,
     val activeLauncherIcon: AppIconPreset = AppIconPreset.GIRL,
     val toastMessage: String = "",
 )
@@ -934,26 +937,38 @@ class AppViewModel : ViewModel() {
     // --- Desktop Floating Lyrics (桌面悬浮歌词) ---
 
     fun setDesktopLyricsEnabled(enabled: Boolean) {
-        val changed = DesktopLyricsService.setEnabled(app, enabled, showControls = enabled)
-        showToast(when {
-            !changed -> "桌面歌词未能启动，请检查悬浮窗权限"
-            enabled -> "已开启桌面歌词，媒体卡片上的「词」可循环切换：显示 → 锁定 → 解锁 → 关闭"
-            else -> "已关闭桌面歌词"
-        })
+        if (enabled) {
+            // The window is added asynchronously; a failed attach is reported through the state.
+            DesktopLyricsService.setEnabled(app, enabled = true, showControls = true)
+            val attached = DesktopLyricsService.overlayState.value == LyricsOverlayState.ATTACHED
+            showToast(
+                if (attached) "桌面歌词已开启"
+                else "正在显示桌面歌词，若未出现可在设置中重试",
+            )
+        } else {
+            DesktopLyricsService.setEnabled(app, enabled = false)
+            showToast("已关闭桌面歌词")
+        }
     }
 
     fun onAppResumed() {
         val overlayAllowed = Settings.canDrawOverlays(app)
         val notificationsAllowed = NotificationManagerCompat.from(app).areNotificationsEnabled()
+        val ignoringBattery = app.getSystemService(PowerManager::class.java)
+            ?.isIgnoringBatteryOptimizations(app.packageName) == true
         val activeIcon = AppAppearanceManager.activeLauncherIcon(app)
         _ui.update {
             it.copy(
                 overlayAllowed = overlayAllowed,
                 notificationsAllowed = notificationsAllowed,
+                ignoringBatteryOptimizations = ignoringBattery,
                 activeLauncherIcon = activeIcon,
             )
         }
-        if (!overlayAllowed && repository.settings.value.desktopLyricsEnabled) {
+        playerController.ensureConnectedIfNeeded()
+        if (overlayAllowed) {
+            DesktopLyricsService.restoreIfRequested(app, retryFailed = true)
+        } else if (repository.settings.value.desktopLyricsEnabled) {
             DesktopLyricsService.setEnabled(app, enabled = false)
         }
     }

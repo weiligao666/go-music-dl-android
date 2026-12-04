@@ -140,12 +140,13 @@ class MusicAggregator {
         song: Song,
         quality: AudioQuality = AudioQuality.AUTO,
         allowCrossSourceFallback: Boolean = true,
+        forceRefresh: Boolean = false,
     ): Pair<Song, ResolvedStream>? = withContext(Dispatchers.IO) {
         if (song.isLocal && song.localUri.isNotBlank()) {
             return@withContext song to ResolvedStream(url = song.localUri, ext = song.ext.ifBlank { "mp3" }, bitrate = song.bitrate)
         }
         val primary = providerFor(song.source)
-        val primaryStream = runCatching { primary?.resolveStream(song, quality) }.getOrNull()
+        val primaryStream = runCatching { primary?.resolveStream(song, quality, forceRefresh) }.getOrNull()
         if (primaryStream != null && !primaryStream.isPreview) {
             return@withContext song to primaryStream
         }

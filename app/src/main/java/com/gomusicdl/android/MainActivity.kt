@@ -2,6 +2,7 @@ package com.gomusicdl.android
 
 import android.Manifest
 import android.content.Intent
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
@@ -194,6 +195,12 @@ private fun GoMusicRoot(
         }
     }
 
+    LaunchedEffect(playback.errorMessage, ui.showNowPlaying) {
+        if (playback.errorMessage.isNotBlank() && !ui.showNowPlaying) {
+            snackbarHostState.showSnackbar(playback.errorMessage)
+        }
+    }
+
     BackHandler(enabled = ui.showNowPlaying || ui.detailPage != null) {
         when {
             ui.showNowPlaying -> vm.setShowNowPlaying(false)
@@ -270,9 +277,21 @@ private fun GoMusicRoot(
                         audioCacheBytes = ui.audioCacheBytes,
                         overlayAllowed = ui.overlayAllowed,
                         notificationsAllowed = ui.notificationsAllowed,
+                        ignoringBatteryOptimizations = ui.ignoringBatteryOptimizations,
                         activeLauncherIcon = ui.activeLauncherIcon,
                         onOpenLyricsPermission = { enableOnGrant ->
                             context.startActivity(DesktopLyricsPermissionActivity.intent(context, enableOnGrant))
+                        },
+                        onOpenBatterySettings = {
+                            val appDetails = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                                data = Uri.fromParts("package", context.packageName, null)
+                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            }
+                            val batteryList = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS).apply {
+                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            }
+                            runCatching { context.startActivity(batteryList) }
+                                .onFailure { runCatching { context.startActivity(appDetails) } }
                         },
                         onSetDesktopLyrics = { enabled ->
                             if (enabled && !Settings.canDrawOverlays(context)) {

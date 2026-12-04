@@ -1,5 +1,6 @@
 package com.gomusicdl.android.player
 
+import android.app.AppOpsManager
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
@@ -16,8 +17,10 @@ import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.PowerManager
 import android.provider.Settings
 import android.util.TypedValue
+import android.util.Log
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
@@ -29,15 +32,24 @@ import androidx.core.app.NotificationCompat
 import com.gomusicdl.android.GoMusicApp
 import com.gomusicdl.android.R
 import com.gomusicdl.android.model.AppSettings
+import com.gomusicdl.android.model.DesktopLyricsCardStep
 import com.gomusicdl.android.model.LyricLine
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
 import kotlin.math.abs
+
+internal enum class LyricsOverlayState {
+    DETACHED, STARTING, ATTACHED, FAILED;
+
+    val canRestore: Boolean get() = this == DETACHED
+}
 
 /**
  * NetEase Cloud Music–style system floating desktop lyrics overlay.
@@ -55,6 +67,7 @@ class DesktopLyricsService : Service() {
     private var collectJob: Job? = null
 
     private lateinit var windowManager: WindowManager
+    private var powerManager: PowerManager? = null
     private var rootContainer: LinearLayout? = null
     private var controlHeader: LinearLayout? = null
     private var controlBar: LinearLayout? = null
@@ -68,12 +81,27 @@ class DesktopLyricsService : Service() {
     private var isLocked = false
     private val uiHandler = Handler(Looper.getMainLooper())
     private val autoHideControlsRunnable = Runnable { setControlsVisible(false) }
+    private val attachTimeout = Runnable {
+        if (rootContainer?.isAttachedToWindow != true) failOverlay("attach timed out")
+    }
+
+    private val overlayPermissionListener = AppOpsManager.OnOpChangedListener { _, _ ->
+        uiHandler.post {
+            if (!Settings.canDrawOverlays(this)) setEnabled(this, enabled = false)
+        }
+    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
         super.onCreate()
         windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        powerManager = getSystemService(PowerManager::class.java)
+        runCatching {
+            getSystemService(AppOpsManager::class.java).startWatchingMode(
+                AppOpsManager.OPSTR_SYSTEM_ALERT_WINDOW, packageName, overlayPermissionListener,
+            )
+        }
         val notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         runCatching { notificationManager.cancel(LOCK_NOTIFICATION_ID) }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -93,15 +121,19 @@ class DesktopLyricsService : Service() {
         }
         val unlock = intent?.action == ACTION_UNLOCK
         if (unlock) app.repository.updateSettings { it.copy(desktopLyricsLocked = false) }
-        if (rootContainer == null && !attachOverlayWindow()) {
-            setEnabled(this, enabled = false)
-            return START_NOT_STICKY
+        // A detached window can leave the service alive. A parent set by WindowManager,
+        // even before the first attach callback, means there is already a pending window.
+        if (rootContainer?.parent == null) {
+            detachOverlayWindow()
+            _overlayState.value = LyricsOverlayState.STARTING
+            if (!attachOverlayWindow()) return START_NOT_STICKY
         }
-        applySettings(app.repository.settings.value)
+        val settings = app.repository.settings.value
+        applySettings(settings)
+        applyPlayback(app.playerController.state.value, settings)
         if (unlock || intent?.getBooleanExtra(EXTRA_SHOW_CONTROLS, false) == true) {
             setControlsVisible(true)
         }
-        app.playerController.setDesktopLyricsHighFrequency(true)
 
         if (collectJob == null) {
             collectJob = scope.launch {
@@ -212,7 +244,7 @@ class DesktopLyricsService : Service() {
                     if (dragged) {
                         val maxY = (resources.displayMetrics.heightPixels - root.height - dp(24)).coerceAtLeast(dp(40))
                         lp.y = (startY + dy).coerceIn(dp(24), maxY)
-                        runCatching { windowManager.updateViewLayout(root, lp) }
+                        updateWindowLayout(root, lp)
                     }
                     true
                 }
@@ -254,9 +286,29 @@ class DesktopLyricsService : Service() {
         lyricsCanvasView = canvasView
         layoutParams = params
         isLocked = settings.desktopLyricsLocked
-
         controlHeader = header
-        if (runCatching { windowManager.addView(root, params) }.isFailure) return false
+        root.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
+            override fun onViewAttachedToWindow(view: View) {
+                if (rootContainer === view) {
+                    uiHandler.removeCallbacks(attachTimeout)
+                    _overlayState.value = LyricsOverlayState.ATTACHED
+                    GoMusicApp.instance.playerController.setDesktopLyricsHighFrequency(true)
+                }
+            }
+
+            override fun onViewDetachedFromWindow(view: View) {
+                if (rootContainer === view) {
+                    _overlayState.value = LyricsOverlayState.DETACHED
+                    GoMusicApp.instance.playerController.setDesktopLyricsHighFrequency(false)
+                    uiHandler.post { if (rootContainer === view) detachOverlayWindow() }
+                }
+            }
+        })
+        runCatching { windowManager.addView(root, params) }.onFailure {
+            failOverlay("addView: ${it.javaClass.simpleName}")
+            return false
+        }
+        if (!root.isAttachedToWindow) uiHandler.postDelayed(attachTimeout, 2_500L)
         updateLockedNotification(settings.desktopLyricsLocked)
         return true
     }
@@ -337,7 +389,7 @@ class DesktopLyricsService : Service() {
         }
 
         if (layoutChanged) {
-            runCatching { windowManager.updateViewLayout(root, lp) }
+            if (!updateWindowLayout(root, lp)) return
         }
 
         if (selectedColor != settings.desktopLyricsColor) {
@@ -361,12 +413,26 @@ class DesktopLyricsService : Service() {
         )
     }
 
+    private fun updateWindowLayout(root: View, params: WindowManager.LayoutParams): Boolean =
+        runCatching { windowManager.updateViewLayout(root, params) }.onFailure {
+            failOverlay("updateViewLayout: ${it.javaClass.simpleName}")
+        }.isSuccess
+
+    private fun failOverlay(reason: String) {
+        Log.w("DesktopLyrics", reason)
+        _overlayState.value = LyricsOverlayState.FAILED
+        detachOverlayWindow()
+        stopSelf()
+    }
+
     private fun applyPlayback(playback: PlaybackUiState, settings: AppSettings) {
-        val playbackGlyph = if (playback.isPlaying) "⏸︎" else "▶︎"
+        val playbackGlyph = if (playback.playRequested) "⏸︎" else "▶︎"
         playPauseBtn?.takeIf { it.text != playbackGlyph }?.apply {
             text = playbackGlyph
-            contentDescription = if (playback.isPlaying) "暂停" else "播放"
+            contentDescription = if (playback.playRequested) "暂停" else "播放"
         }
+        // Avoid pointless off-screen canvas invalidations while display is asleep.
+        if (powerManager?.isInteractive == false) return
 
         val song = playback.currentSong
         if (song == null) {
@@ -419,20 +485,32 @@ class DesktopLyricsService : Service() {
     }
 
     override fun onDestroy() {
+        runCatching { getSystemService(AppOpsManager::class.java).stopWatchingMode(overlayPermissionListener) }
         uiHandler.removeCallbacksAndMessages(null)
         collectJob?.cancel()
         scope.cancel()
         GoMusicApp.instance.playerController.setDesktopLyricsHighFrequency(false)
         updateLockedNotification(false)
-        rootContainer?.let { runCatching { windowManager.removeView(it) } }
+        detachOverlayWindow()
+        super.onDestroy()
+    }
+
+    private fun detachOverlayWindow() {
+        uiHandler.removeCallbacks(autoHideControlsRunnable)
+        uiHandler.removeCallbacks(attachTimeout)
+        val oldRoot = rootContainer
         rootContainer = null
+        if (_overlayState.value != LyricsOverlayState.FAILED) _overlayState.value = LyricsOverlayState.DETACHED
+        GoMusicApp.instance.playerController.setDesktopLyricsHighFrequency(false)
+        oldRoot?.takeIf { it.parent != null }?.let { runCatching { windowManager.removeViewImmediate(it) } }
         controlHeader = null
         controlBar = null
         colorButtons.clear()
         playPauseBtn = null
         lyricsCanvasView = null
         layoutParams = null
-        super.onDestroy()
+        selectedColor = null
+        isControlsVisible = false
     }
 
     private fun dp(v: Int): Int = TypedValue.applyDimension(
@@ -448,6 +526,24 @@ class DesktopLyricsService : Service() {
         private const val ACTION_CLOSE = "com.gomusicdl.android.ACTION_CLOSE_DESKTOP_LYRICS"
         private const val EXTRA_SHOW_CONTROLS = "show_controls"
 
+        private val _overlayState = MutableStateFlow(LyricsOverlayState.DETACHED)
+        internal val overlayState = _overlayState.asStateFlow()
+
+        internal fun restoreIfRequested(context: Context, retryFailed: Boolean = false) {
+            val app = context.applicationContext as GoMusicApp
+            if ((overlayState.value.canRestore || retryFailed && overlayState.value == LyricsOverlayState.FAILED) &&
+                app.repository.settings.value.desktopLyricsEnabled
+            ) {
+                if (Settings.canDrawOverlays(context)) sync(context, enabled = true)
+                else setEnabled(context, enabled = false)
+            }
+        }
+
+        /** Stops only the running overlay window without altering the user's saved preference. */
+        internal fun hideTemporarily(context: Context) {
+            sync(context, enabled = false)
+        }
+
         val PRESET_COLORS: List<Pair<String, Long>> = listOf(
             "网易红" to 0xFFEF4444L,
             "晴空蓝" to 0xFF38BDF8L,
@@ -457,28 +553,38 @@ class DesktopLyricsService : Service() {
             "纯净白" to 0xFFFFFFFFL,
         )
 
-        fun setEnabled(context: Context, enabled: Boolean, showControls: Boolean = false): Boolean {
+        fun setEnabled(
+            context: Context,
+            enabled: Boolean,
+            showControls: Boolean = false,
+            resetCardCycle: Boolean = false,
+        ): Boolean {
             if (enabled && !Settings.canDrawOverlays(context)) return false
             val repository = (context.applicationContext as GoMusicApp).repository
-            repository.updateSettings {
-                it.copy(desktopLyricsEnabled = enabled, desktopLyricsLocked = enabled && it.desktopLyricsLocked)
+            when {
+                !enabled -> repository.setDesktopLyricsCardStep(DesktopLyricsCardStep.HIDDEN)
+                resetCardCycle -> repository.setDesktopLyricsCardStep(DesktopLyricsCardStep.SHOWN)
+                else -> repository.updateSettings { it.copy(desktopLyricsEnabled = true) }
             }
-            if (sync(context, enabled, showControls)) return true
-            if (enabled) repository.updateSettings { it.copy(desktopLyricsEnabled = false, desktopLyricsLocked = false) }
-            return false
+            return sync(context, enabled, showControls)
         }
 
-        fun sync(context: Context, enabled: Boolean, showControls: Boolean = false): Boolean {
+        private fun sync(context: Context, enabled: Boolean, showControls: Boolean = false): Boolean {
             val appCtx = context.applicationContext
             val intent = Intent(appCtx, DesktopLyricsService::class.java).putExtra(EXTRA_SHOW_CONTROLS, showControls)
-            return runCatching {
-                if (enabled) {
-                    Settings.canDrawOverlays(appCtx) && appCtx.startService(intent) != null
-                } else {
-                    appCtx.stopService(intent)
-                    true
+            if (!enabled) {
+                val stopped = runCatching { appCtx.stopService(intent) }.getOrDefault(false)
+                if (!stopped && _overlayState.value != LyricsOverlayState.ATTACHED) {
+                    _overlayState.value = LyricsOverlayState.DETACHED
                 }
-            }.getOrDefault(false)
+                return true
+            }
+            val current = _overlayState.value
+            if (current == LyricsOverlayState.STARTING || current == LyricsOverlayState.ATTACHED && !showControls) return true
+            if (current != LyricsOverlayState.ATTACHED) _overlayState.value = LyricsOverlayState.STARTING
+            val scheduled = runCatching { appCtx.startService(intent) != null }.getOrDefault(false)
+            if (!scheduled && current != LyricsOverlayState.ATTACHED) _overlayState.value = LyricsOverlayState.FAILED
+            return scheduled || current == LyricsOverlayState.ATTACHED
         }
     }
 }

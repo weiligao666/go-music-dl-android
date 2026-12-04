@@ -3,11 +3,15 @@ package com.gomusicdl.android.player
 import android.app.PendingIntent
 import android.content.Intent
 import android.os.Bundle
+import android.os.PowerManager
 import android.provider.Settings
+import android.util.Log
 import androidx.annotation.OptIn
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.ForwardingSimpleBasePlayer
+import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultDataSource
@@ -31,8 +35,12 @@ import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
@@ -45,12 +53,19 @@ class MusicPlaybackService : MediaSessionService() {
     private var mediaSession: MediaSession? = null
     private var player: ExoPlayer? = null
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val playbackActive = MutableStateFlow(false)
+    private var transitionWakeLock: PowerManager.WakeLock? = null
+    private var transitionGuardActive = false
+    private var transitionGuardJob: Job? = null
     private val app get() = application as GoMusicApp
     private val favoriteCommand = SessionCommand("com.gomusicdl.android.media.TOGGLE_FAVORITE", Bundle.EMPTY)
     private val lyricsCommand = SessionCommand("com.gomusicdl.android.media.TOGGLE_DESKTOP_LYRICS", Bundle.EMPTY)
 
     // ExoPlayer holds the resolved track, while the app owns the full (possibly remote) queue.
     private inner class QueuePlayer(private val delegate: ExoPlayer) : ForwardingSimpleBasePlayer(delegate) {
+        // Tracks whether handleSetMediaItems just loaded a fresh item so handlePrepare passes through.
+        private var pendingFreshPrepare = false
+
         override fun getState(): State {
             val state = super.getState()
             if (delegate.mediaItemCount == 0) return state
@@ -62,6 +77,54 @@ class MusicPlaybackService : MediaSessionService() {
                     Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM,
                 ).build(),
             ).build()
+        }
+
+        override fun handleSetMediaItems(
+            mediaItems: List<MediaItem>,
+            startIndex: Int,
+            startPositionMs: Long,
+        ): ListenableFuture<*> {
+            pendingFreshPrepare = mediaItems.isNotEmpty()
+            return super.handleSetMediaItems(mediaItems, startIndex, startPositionMs)
+        }
+
+        override fun handlePrepare(): ListenableFuture<*> {
+            if (pendingFreshPrepare) {
+                pendingFreshPrepare = false
+                return super.handlePrepare()
+            }
+            if ((delegate.mediaItemCount == 0 || delegate.playerError != null || delegate.playbackState == Player.STATE_ENDED) &&
+                app.playerController.hasRestorableSong()
+            ) {
+                if (!app.playerController.isResolving()) {
+                    app.playerController.onSessionPlayRequested()
+                }
+                return Futures.immediateVoidFuture()
+            }
+            return super.handlePrepare()
+        }
+
+        override fun handleSetPlayWhenReady(playWhenReady: Boolean): ListenableFuture<*> {
+            if (!playWhenReady) {
+                app.playerController.onSessionPauseRequested()
+                return super.handleSetPlayWhenReady(false)
+            }
+            if ((delegate.mediaItemCount == 0 ||
+                    delegate.playerError != null ||
+                    delegate.playbackState == Player.STATE_IDLE ||
+                    delegate.playbackState == Player.STATE_ENDED) &&
+                app.playerController.hasRestorableSong()
+            ) {
+                app.playerController.onSessionPlayRequested()
+                return Futures.immediateVoidFuture()
+            }
+            return super.handleSetPlayWhenReady(true)
+        }
+
+        override fun handleStop(): ListenableFuture<*> {
+            pendingFreshPrepare = false
+            app.playerController.onSessionPauseRequested()
+            return super.handleStop()
         }
 
         override fun handleSeek(mediaItemIndex: Int, positionMs: Long, seekCommand: Int): ListenableFuture<*> {
@@ -129,22 +192,25 @@ class MusicPlaybackService : MediaSessionService() {
             }
             return SessionResult.RESULT_SUCCESS
         }
-        return when (DesktopLyricsCycle.nextStep(repository.settings.value.desktopLyricsCardStep)) {
+        val current = DesktopLyricsCycle.visibleStep(
+            repository.settings.value.desktopLyricsCardStep,
+            DesktopLyricsService.overlayState.value == LyricsOverlayState.ATTACHED,
+        )
+        return when (DesktopLyricsCycle.nextStep(current)) {
             DesktopLyricsCardStep.SHOWN -> {
-                if (DesktopLyricsService.setEnabled(this, enabled = true, showControls = true)) {
+                // Opening from the card always starts a fresh cycle. Automatic restores preserve lock.
+                if (DesktopLyricsService.setEnabled(this, enabled = true, showControls = true, resetCardCycle = true)) {
                     SessionResult.RESULT_SUCCESS
                 } else {
                     SessionResult.RESULT_ERROR_INVALID_STATE
                 }
             }
             DesktopLyricsCardStep.LOCKED -> {
-                repository.updateSettings { it.copy(desktopLyricsLocked = true) }
+                repository.setDesktopLyricsCardStep(DesktopLyricsCardStep.LOCKED)
                 SessionResult.RESULT_SUCCESS
             }
             DesktopLyricsCardStep.UNLOCKED -> {
-                repository.updateSettings {
-                    it.copy(desktopLyricsLocked = false, desktopLyricsCloseOnNextTap = true)
-                }
+                repository.setDesktopLyricsCardStep(DesktopLyricsCardStep.UNLOCKED)
                 SessionResult.RESULT_SUCCESS
             }
             DesktopLyricsCardStep.HIDDEN -> {
@@ -215,7 +281,48 @@ class MusicPlaybackService : MediaSessionService() {
             .setMediaSourceFactory(DefaultMediaSourceFactory(dataSourceFactory))
             .setAudioAttributes(audioAttrs, true)
             .setHandleAudioBecomingNoisy(true)
+            .setWakeMode(C.WAKE_MODE_NETWORK)
             .build()
+        exoPlayer.addListener(object : Player.Listener {
+            override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+                Log.i("GoMusicPlayback", "playWhenReady=$playWhenReady reason=$reason")
+                if (!playWhenReady) endTransitionGuard(refreshNotification = true)
+            }
+
+            override fun onPlaybackSuppressionReasonChanged(playbackSuppressionReason: Int) {
+                Log.i("GoMusicPlayback", "suppression=$playbackSuppressionReason")
+            }
+
+            override fun onPlaybackStateChanged(playbackState: Int) {
+                Log.i("GoMusicPlayback", "state=$playbackState")
+                when (playbackState) {
+                    Player.STATE_ENDED -> {
+                        // Keep FGS + CPU wake lock across the gap until PlayerController starts the next item
+                        // (runs before MediaSession's own listener calls onUpdateNotificationInternal).
+                        if (exoPlayer.playWhenReady && app.playerController.willAutoAdvanceOnTrackEnd()) {
+                            beginTransitionGuard()
+                        }
+                    }
+                    Player.STATE_READY -> endTransitionGuard(refreshNotification = false)
+                    Player.STATE_IDLE -> {
+                        if (exoPlayer.playerError == null && !app.playerController.shouldKeepForegroundForTransition()) {
+                            endTransitionGuard(refreshNotification = true)
+                        }
+                    }
+                }
+            }
+
+            override fun onPlayerError(error: PlaybackException) {
+                Log.w("GoMusicPlayback", "playback error ${error.errorCodeName}")
+                if (exoPlayer.playWhenReady) {
+                    beginTransitionGuard()
+                }
+            }
+
+            override fun onEvents(player: Player, events: Player.Events) {
+                updatePlaybackActive()
+            }
+        })
 
         val openIntent = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
@@ -249,17 +356,48 @@ class MusicPlaybackService : MediaSessionService() {
             .setCallback(playbackCallback)
             .setMediaButtonPreferences(cardButtons(
                 app.repository.isFavorite(app.playerController.state.value.currentSong),
-                initialSettings.desktopLyricsCardStep,
+                DesktopLyricsCycle.visibleStep(
+                    initialSettings.desktopLyricsCardStep,
+                    DesktopLyricsService.overlayState.value == LyricsOverlayState.ATTACHED,
+                ),
             ))
             .build()
         mediaSession = session
+        scope.launch {
+            app.playerController.state
+                .map { it.isResolving to it.playRequested }
+                .distinctUntilChanged()
+                .collect { (resolving, requested) ->
+                    if (resolving && requested) {
+                        beginTransitionGuard()
+                    } else if (!resolving && !requested) {
+                        endTransitionGuard(refreshNotification = true)
+                    }
+                }
+        }
+        scope.launch {
+            combine(
+                playbackActive,
+                app.repository.settings.map { it.desktopLyricsEnabled }.distinctUntilChanged(),
+                DesktopLyricsService.overlayState,
+            ) { active, requested, overlay -> active && requested && overlay.canRestore }
+                .distinctUntilChanged().collectLatest { missing ->
+                    // Let the old service finish tearing down before the restore request.
+                    if (missing) {
+                        delay(450L)
+                        DesktopLyricsService.restoreIfRequested(this@MusicPlaybackService)
+                    }
+                }
+        }
         scope.launch {
             combine(
                 app.playerController.state.map { it.currentSong?.uniqueKey }.distinctUntilChanged(),
                 app.repository.favorites,
                 app.repository.settings.map { it.desktopLyricsCardStep }.distinctUntilChanged(),
-            ) { songKey, favorites, lyricsStep ->
-                (songKey != null && favorites.any { it.uniqueKey == songKey }) to lyricsStep
+                DesktopLyricsService.overlayState,
+            ) { songKey, favorites, requestedStep, overlay ->
+                (songKey != null && favorites.any { it.uniqueKey == songKey }) to
+                    DesktopLyricsCycle.visibleStep(requestedStep, overlay == LyricsOverlayState.ATTACHED)
             }.distinctUntilChanged().collect { (favorite, lyricsStep) ->
                 session.setMediaButtonPreferences(cardButtons(favorite, lyricsStep))
                 if (lyricsStep != DesktopLyricsCardStep.HIDDEN) {
@@ -269,16 +407,70 @@ class MusicPlaybackService : MediaSessionService() {
         }
     }
 
+    private fun updatePlaybackActive() {
+        val p = player
+        playbackActive.value = transitionGuardActive ||
+            (p != null && p.playWhenReady &&
+                (p.playbackState == Player.STATE_READY || p.playbackState == Player.STATE_BUFFERING))
+    }
+
+    private fun beginTransitionGuard() {
+        transitionGuardActive = true
+        updatePlaybackActive()
+        runCatching {
+            val wl = transitionWakeLock ?: (getSystemService(PowerManager::class.java)
+                ?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "GoMusicDL:TrackTransition")
+                ?.apply { setReferenceCounted(false) }
+                ?.also { transitionWakeLock = it })
+            wl?.acquire(15_000L)
+        }
+        transitionGuardJob?.cancel()
+        transitionGuardJob = scope.launch {
+            delay(15_000L)
+            endTransitionGuard(refreshNotification = true)
+        }
+    }
+
+    private fun endTransitionGuard(refreshNotification: Boolean) {
+        val wasActive = transitionGuardActive
+        transitionGuardActive = false
+        transitionGuardJob?.cancel()
+        transitionGuardJob = null
+        runCatching { transitionWakeLock?.takeIf { it.isHeld }?.release() }
+        updatePlaybackActive()
+        if (wasActive && refreshNotification) {
+            mediaSession?.let { session ->
+                val p = player
+                val ongoing = p != null && p.playWhenReady &&
+                    (p.playbackState == Player.STATE_READY || p.playbackState == Player.STATE_BUFFERING)
+                if (!ongoing) super.onUpdateNotification(session, false)
+            }
+        }
+    }
+
+    override fun onUpdateNotification(session: MediaSession, startInForegroundRequired: Boolean) {
+        val keepFg = startInForegroundRequired ||
+            transitionGuardActive ||
+            app.playerController.shouldKeepForegroundForTransition()
+        super.onUpdateNotification(session, keepFg)
+    }
+
     override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession? = mediaSession
 
     override fun onTaskRemoved(rootIntent: Intent?) {
-        val p = player
-        if (p == null || !p.playWhenReady || p.mediaItemCount == 0) {
+        // IDLE/ENDED can keep playWhenReady set; only an actually ongoing stream keeps the service.
+        if (!playbackActive.value) {
+            DesktopLyricsService.hideTemporarily(this)
+            app.playerController.releaseControllerForIdleTaskRemoval()
             stopSelf()
         }
     }
 
     override fun onDestroy() {
+        transitionGuardActive = false
+        transitionGuardJob?.cancel()
+        runCatching { transitionWakeLock?.takeIf { it.isHeld }?.release() }
+        transitionWakeLock = null
         scope.cancel()
         DesktopLyricsPermissionActivity.cancelPrompt(this)
         mediaSession?.run {

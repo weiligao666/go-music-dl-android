@@ -4,7 +4,6 @@ import android.app.Application
 import com.gomusicdl.android.data.AppRepository
 import com.gomusicdl.android.data.DownloadManager
 import com.gomusicdl.android.engine.MusicAggregator
-import com.gomusicdl.android.player.DesktopLyricsService
 import com.gomusicdl.android.player.PlayerController
 
 class GoMusicApp : Application() {
@@ -30,9 +29,6 @@ class GoMusicApp : Application() {
         }
         downloadManager = DownloadManager(this, aggregator, repository)
         playerController = PlayerController(this, aggregator, repository)
-        if (repository.settings.value.desktopLyricsEnabled) {
-            DesktopLyricsService.sync(this, true)
-        }
     }
 
     companion object {

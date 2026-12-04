@@ -88,6 +88,8 @@ import com.gomusicdl.android.model.ThemeMode
 import java.io.File
 import java.util.Locale
 import com.gomusicdl.android.player.DesktopLyricsService
+import com.gomusicdl.android.player.LyricsOverlayState
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.gomusicdl.android.player.PlaybackUiState
 import com.gomusicdl.android.ui.AppViewModel
 import com.gomusicdl.android.ui.MainUiState
@@ -401,13 +403,16 @@ fun SettingsScreen(
     audioCacheBytes: Long,
     overlayAllowed: Boolean,
     notificationsAllowed: Boolean,
+    ignoringBatteryOptimizations: Boolean,
     activeLauncherIcon: AppIconPreset,
     onOpenLyricsPermission: (Boolean) -> Unit,
+    onOpenBatterySettings: () -> Unit,
     onSetDesktopLyrics: (Boolean) -> Unit,
     onPickCustomSplash: () -> Unit,
     onPreviewSplash: () -> Unit,
     vm: AppViewModel,
 ) {
+    val overlay by DesktopLyricsService.overlayState.collectAsStateWithLifecycle()
     var cookieEditSource by remember { mutableStateOf<MusicSource?>(null) }
     var cookieInput by remember { mutableStateOf("") }
 
@@ -465,15 +470,24 @@ fun SettingsScreen(
                 colors = androidx.compose.material3.CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer),
             ) {
                 Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("桌面歌词权限", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                    Text("桌面歌词与后台保活权限", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
                     Text("悬浮窗：${if (overlayAllowed) "已允许" else "未允许"} · 通知：${if (notificationsAllowed) "已允许" else "未允许（可选）"}",
                         style = MaterialTheme.typography.bodyMedium)
-                    Text("只需开启悬浮窗，就能在通知栏媒体卡片上用「词」控制桌面歌词。",
+                    Text("省电策略：${if (ignoringBatteryOptimizations) "已设无限制" else "受系统省电限制（建议改为无限制）"}",
+                        style = MaterialTheme.typography.bodyMedium)
+                    Text("只需开启悬浮窗就能在媒体卡片用「词」控歌词；小米／澎湃 OS 建议把省电策略设为「无限制」，减少锁屏断播与歌词被回收。",
                         style = MaterialTheme.typography.bodySmall)
-                    if (!overlayAllowed) {
-                        Button(onClick = { onOpenLyricsPermission(true) }) { Text("设置悬浮窗权限") }
-                    } else {
-                        OutlinedButton(onClick = { onOpenLyricsPermission(false) }) { Text("权限与帮助") }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        if (!overlayAllowed) {
+                            Button(onClick = { onOpenLyricsPermission(true) }) { Text("设置悬浮窗权限") }
+                        } else {
+                            OutlinedButton(onClick = { onOpenLyricsPermission(false) }) { Text("权限与帮助") }
+                        }
+                        if (!ignoringBatteryOptimizations) {
+                            Button(onClick = onOpenBatterySettings) { Text("关闭省电限制") }
+                        } else {
+                            OutlinedButton(onClick = onOpenBatterySettings) { Text("省电设置") }
+                        }
                     }
                 }
             }
@@ -795,11 +809,19 @@ fun SettingsScreen(
                     Text("桌面歌词样式",  style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
                     SettingSwitchRow(
                         title = "开启手机桌面悬浮歌词",
-                        subtitle = "轻点悬浮歌词可展开控制栏；媒体卡片点「词」按 显示→锁定→解锁→关闭 循环",
+                        subtitle = when {
+                            !settings.desktopLyricsEnabled -> "媒体卡片点「词」按 显示→锁定→解锁→关闭 循环"
+                            overlay == LyricsOverlayState.ATTACHED -> "悬浮窗已挂载，轻点可展开控制栏"
+                            overlay == LyricsOverlayState.STARTING -> "正在显示桌面歌词…"
+                            else -> "悬浮窗未挂载，可重试显示或关闭开关"
+                        },
                         checked = settings.desktopLyricsEnabled,
                         onCheckedChange = onSetDesktopLyrics,
                     )
                     if (settings.desktopLyricsEnabled) {
+                        if (overlay == LyricsOverlayState.FAILED || overlay == LyricsOverlayState.DETACHED) {
+                            OutlinedButton(onClick = { onSetDesktopLyrics(true) }) { Text("重试显示桌面歌词") }
+                        }
                         SettingSwitchRow(
                             title = "锁定桌面歌词位置",
                             subtitle = "开启后触摸穿透；下拉通知栏点媒体卡片「词」先解锁，再点一次关闭歌词",

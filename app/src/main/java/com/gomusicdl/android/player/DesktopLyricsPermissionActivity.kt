@@ -17,6 +17,10 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
+import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import com.gomusicdl.android.GoMusicApp
 import com.gomusicdl.android.R
 import com.gomusicdl.android.ui.theme.GoMusicSystemBars
@@ -75,11 +79,20 @@ class DesktopLyricsPermissionActivity : ComponentActivity() {
         notificationsAllowed = NotificationManagerCompat.from(this).areNotificationsEnabled()
         if (enableOnGrant && overlayAllowed) {
             enableOnGrant = false
-            if (DesktopLyricsService.setEnabled(this, enabled = true, showControls = true)) {
-                Toast.makeText(this, "桌面歌词已开启", Toast.LENGTH_SHORT).show()
-                finish()
-            } else {
+            if (!DesktopLyricsService.setEnabled(this, enabled = true, showControls = true)) {
                 activationFailed = true
+                return
+            }
+            lifecycleScope.launch {
+                val state = withTimeoutOrNull(3_000L) {
+                    DesktopLyricsService.overlayState.first { it != LyricsOverlayState.STARTING }
+                }
+                if (state == LyricsOverlayState.ATTACHED) {
+                    Toast.makeText(this@DesktopLyricsPermissionActivity, "桌面歌词已开启", Toast.LENGTH_SHORT).show()
+                    finish()
+                } else {
+                    activationFailed = true
+                }
             }
         }
     }

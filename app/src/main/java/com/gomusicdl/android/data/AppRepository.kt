@@ -4,6 +4,7 @@ import android.content.Context
 import com.gomusicdl.android.model.AppIconPreset
 import com.gomusicdl.android.model.AppSettings
 import com.gomusicdl.android.model.AudioQuality
+import com.gomusicdl.android.model.DesktopLyricsCardStep
 import com.gomusicdl.android.model.DownloadDirMode
 import com.gomusicdl.android.model.DownloadStatus
 import com.gomusicdl.android.model.DownloadTask
@@ -49,7 +50,14 @@ class AppRepository(private val context: Context) {
 
     fun updateSettings(transform: (AppSettings) -> AppSettings) {
         val previous = _settings.value
-        val updated = DesktopLyricsCycle.normalize(previous, transform(previous))
+        storeSettings(DesktopLyricsCycle.normalize(previous, transform(previous)))
+    }
+
+    internal fun setDesktopLyricsCardStep(step: DesktopLyricsCardStep) {
+        storeSettings(DesktopLyricsCycle.withStep(_settings.value, step))
+    }
+
+    private fun storeSettings(updated: AppSettings) {
         _settings.value = updated
         saveSettings(updated)
     }
@@ -401,7 +409,13 @@ class AppRepository(private val context: Context) {
             val qArr = obj.optJSONArray("queue") ?: JSONArray()
             val queue = (0 until qArr.length()).mapNotNull { idx -> qArr.optJSONObject(idx)?.let(::jsonToSong) }
             val idx = obj.optInt("currentIndex", -1).let { if (it in queue.indices) it else if (queue.isNotEmpty()) 0 else -1 }
-            val pos = obj.optLong("positionMs", 0L).coerceAtLeast(0L)
+            val currentKey = queue.getOrNull(idx)?.uniqueKey
+            val jsonPos = obj.optLong("positionMs", 0L).coerceAtLeast(0L)
+            val pos = if (currentKey != null && prefs.getString("playback_position_song_key", null) == currentKey) {
+                prefs.getLong("playback_position_ms", jsonPos).coerceAtLeast(0L)
+            } else {
+                jsonPos
+            }
             val mode = runCatching { PlayMode.valueOf(obj.optString("playMode", PlayMode.ORDER.name)) }
                 .getOrDefault(PlayMode.ORDER)
             val speed = obj.optDouble("playbackSpeed", 1.0).toFloat().coerceIn(0.5f, 2.0f)
@@ -415,15 +429,29 @@ class AppRepository(private val context: Context) {
         }.getOrDefault(SavedPlaybackState())
     }
 
+    /** Lightweight periodic position persistence without re-serializing the full queue JSON. */
+    fun savePlaybackPosition(songKey: String, positionMs: Long) {
+        prefs.edit()
+            .putString("playback_position_song_key", songKey)
+            .putLong("playback_position_ms", positionMs.coerceAtLeast(0L))
+            .apply()
+    }
+
     @Synchronized
     fun savePlaybackState(state: SavedPlaybackState) {
         runCatching {
+            val safePos = state.positionMs.coerceAtLeast(0L)
+            val currentKey = state.queue.getOrNull(state.currentIndex)?.uniqueKey.orEmpty()
+            prefs.edit()
+                .putString("playback_position_song_key", currentKey)
+                .putLong("playback_position_ms", safePos)
+                .apply()
             val obj = JSONObject().apply {
                 val arr = JSONArray()
                 state.queue.take(300).forEach { arr.put(songToJson(it)) }
                 put("queue", arr)
                 put("currentIndex", state.currentIndex)
-                put("positionMs", state.positionMs.coerceAtLeast(0L))
+                put("positionMs", safePos)
                 put("playMode", state.playMode.name)
                 put("playbackSpeed", state.playbackSpeed.toDouble())
             }

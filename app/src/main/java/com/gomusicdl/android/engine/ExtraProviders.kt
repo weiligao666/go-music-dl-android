@@ -499,8 +499,11 @@ class JamendoProvider(initialCookie: String = "") : MusicProvider {
         return songs
     }
 
-    override fun resolveStream(song: Song, quality: AudioQuality): ResolvedStream? {
-        if (song.url.startsWith("http")) {
+    override fun resolveStream(song: Song, quality: AudioQuality): ResolvedStream? =
+        resolveStream(song, quality, forceRefresh = false)
+
+    override fun resolveStream(song: Song, quality: AudioQuality, forceRefresh: Boolean): ResolvedStream? {
+        if (!forceRefresh && song.url.startsWith("http")) {
             return ResolvedStream(url = song.url, ext = "mp3", bitrate = 192)
         }
         val url = "https://www.jamendo.com/api/tracks?id[]=${song.id}&identities=www"
@@ -661,9 +664,12 @@ class AppleProvider(initialCookie: String = "") : MusicProvider {
         return songs
     }
 
-    override fun resolveStream(song: Song, quality: AudioQuality): ResolvedStream? {
+    override fun resolveStream(song: Song, quality: AudioQuality): ResolvedStream? =
+        resolveStream(song, quality, forceRefresh = false)
+
+    override fun resolveStream(song: Song, quality: AudioQuality, forceRefresh: Boolean): ResolvedStream? {
         val direct = song.url.ifBlank { song.extra["preview_url"].orEmpty() }
-        if (direct.startsWith("http")) {
+        if (!forceRefresh && direct.startsWith("http")) {
             return ResolvedStream(url = direct, ext = "m4a", bitrate = 256, isPreview = true)
         }
         return try {

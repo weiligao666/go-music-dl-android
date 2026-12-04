@@ -455,16 +455,22 @@ fun NowPlayingFullScreen(
                     }
                 }
 
-                // Progress Slider
+                // Progress Slider (preview locally while dragging; seek once on release)
                 val dur = state.durationMs.coerceAtLeast(1L)
+                var draggingPos by remember(song.uniqueKey) { mutableStateOf<Float?>(null) }
+                val shownPosMs = draggingPos?.toLong() ?: state.positionMs
                 Slider(
-                    value = state.positionMs.coerceIn(0L, dur).toFloat(),
-                    onValueChange = { vm.playerController.seekTo(it.toLong()) },
+                    value = shownPosMs.coerceIn(0L, dur).toFloat(),
+                    onValueChange = { draggingPos = it },
+                    onValueChangeFinished = {
+                        draggingPos?.let { vm.playerController.seekTo(it.toLong()) }
+                        draggingPos = null
+                    },
                     valueRange = 0f..dur.toFloat(),
                     modifier = Modifier.fillMaxWidth(),
                 )
                 Row(modifier = Modifier.fillMaxWidth()) {
-                    Text(formatMs(state.positionMs), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text(formatMs(shownPosMs), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     Spacer(Modifier.weight(1f))
                     Text(formatMs(state.durationMs), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
@@ -494,7 +500,7 @@ fun NowPlayingFullScreen(
                             )
                         } else {
                             Icon(
-                                imageVector = if (state.isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
+                                imageVector = if (state.playRequested) Icons.Default.Pause else Icons.Default.PlayArrow,
                                 contentDescription = "播放/暂停",
                                 modifier = Modifier.size(36.dp),
                             )

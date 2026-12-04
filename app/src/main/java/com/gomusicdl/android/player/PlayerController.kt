@@ -1,8 +1,14 @@
 package com.gomusicdl.android.player
 
+import android.content.BroadcastReceiver
 import android.content.ComponentName
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.net.Uri
+import android.os.PowerManager
+import android.util.Log
+import androidx.core.content.ContextCompat
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.PlaybackException
@@ -23,10 +29,15 @@ import com.gomusicdl.android.model.PlayMode
 import com.gomusicdl.android.model.ResolvedStream
 import com.gomusicdl.android.model.SavedPlaybackState
 import com.gomusicdl.android.model.Song
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -37,6 +48,7 @@ import kotlinx.coroutines.guava.await
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.yield
 import java.io.File
 import java.io.FileOutputStream
@@ -48,6 +60,7 @@ data class PlaybackUiState(
     val queue: List<Song> = emptyList(),
     val currentIndex: Int = -1,
     val isPlaying: Boolean = false,
+    val playRequested: Boolean = false,
     val isBuffering: Boolean = false,
     val isResolving: Boolean = false,
     val positionMs: Long = 0L,
@@ -62,6 +75,21 @@ data class PlaybackUiState(
     val errorMessage: String = "",
 )
 
+internal enum class PlaybackToggleAction { PAUSE, PLAY_CONNECTED, PLAY_AFTER_RESOLVE, RESOLVE }
+
+internal fun playbackToggleAction(
+    isResolving: Boolean,
+    startAfterResolve: Boolean,
+    connectedItemState: Int?,
+    playWhenReady: Boolean,
+): PlaybackToggleAction = when {
+    isResolving -> if (startAfterResolve) PlaybackToggleAction.PAUSE else PlaybackToggleAction.PLAY_AFTER_RESOLVE
+    connectedItemState == null || connectedItemState == Player.STATE_IDLE || connectedItemState == Player.STATE_ENDED ->
+        PlaybackToggleAction.RESOLVE
+    playWhenReady -> PlaybackToggleAction.PAUSE
+    else -> PlaybackToggleAction.PLAY_CONNECTED
+}
+
 class PlayerController(
     private val context: Context,
     private val aggregator: MusicAggregator,
@@ -72,8 +100,29 @@ class PlayerController(
     private val _state = MutableStateFlow(PlaybackUiState())
     val state: StateFlow<PlaybackUiState> = _state.asStateFlow()
 
+    private data class PreloadedTrack(
+        val song: Song,
+        val stream: ResolvedStream,
+        val playUri: String,
+        val notice: String,
+        val quality: AudioQuality,
+        val mediaItem: MediaItem,
+    )
+
+    // Controller ownership and playback commands are confined to the main thread.
     private var controller: MediaController? = null
+    private var controllerBuild: Deferred<MediaController?>? = null
+    private var controllerReconnectJob: Job? = null
     private var resolveJob: Job? = null
+    private var preloadJob: Job? = null
+    private var preloadedTrack: PreloadedTrack? = null
+    private var preloadedForSongKey: String? = null
+    private var startAfterResolve: Boolean = false
+    private var playbackIntentGeneration: Long = 0L
+    private var activeQuality: AudioQuality? = null
+    private var activePlaybackUri: String? = null
+    private var streamRefreshAttempted = false
+    private var autoSkipCount: Int = 0
     private var lyricJob: Job? = null
     private var sleepJob: Job? = null
     private val recommender = HeartRecommendations(aggregator)
@@ -87,12 +136,27 @@ class PlayerController(
     private var desktopLyricsHighFreq: Boolean = false
 
     private val isHighFreqNeeded: Boolean get() = nowPlayingHighFreq || desktopLyricsHighFreq
+    private val powerManager: PowerManager? = context.getSystemService(PowerManager::class.java)
+    private val tickerWake = Channel<Unit>(Channel.CONFLATED)
 
     private var pendingResumeSongKey: String? = null
     private var pendingResumePositionMs: Long = 0L
     private var lastPersistMs: Long = 0L
 
+    private val screenReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            tickerWake.trySend(Unit)
+        }
+    }
+
     init {
+        runCatching {
+            val filter = IntentFilter().apply {
+                addAction(Intent.ACTION_SCREEN_ON)
+                addAction(Intent.ACTION_SCREEN_OFF)
+            }
+            ContextCompat.registerReceiver(context, screenReceiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
+        }
         restoreSavedPlaybackState()
         connectController()
         startProgressTicker()
@@ -124,51 +188,329 @@ class PlayerController(
 
     fun setHighFrequencyTicker(enabled: Boolean) {
         nowPlayingHighFreq = enabled
+        if (enabled) tickerWake.trySend(Unit)
     }
 
     fun setDesktopLyricsHighFrequency(enabled: Boolean) {
         desktopLyricsHighFreq = enabled
+        if (enabled) tickerWake.trySend(Unit)
     }
 
-    private fun connectController() {
-        scope.launch {
-            runCatching {
-                val token = SessionToken(context, ComponentName(context, MusicPlaybackService::class.java))
-                val mc = MediaController.Builder(context, token).buildAsync().await()
-                controller = mc
-                mc.addListener(object : Player.Listener {
-                    override fun onIsPlayingChanged(isPlaying: Boolean) {
-                        _state.update { it.copy(isPlaying = isPlaying) }
-                        if (isPlaying) {
-                            heartQueue?.skippedInARow = 0
-                        } else {
-                            persistPlaybackStateAsync()
-                        }
-                    }
+    internal fun ensureConnectedIfNeeded() {
+        if (controller?.isConnected != true) connectController()
+    }
 
-                    override fun onPlaybackStateChanged(playbackState: Int) {
-                        val buffering = playbackState == Player.STATE_BUFFERING
-                        val dur = mc.duration.takeIf { it > 0 } ?: _state.value.durationMs
-                        _state.update { it.copy(isBuffering = buffering, durationMs = dur) }
-                        if (playbackState == Player.STATE_ENDED && !_state.value.isResolving) {
-                            handleTrackEnded()
-                        }
-                    }
+    internal fun releaseControllerForIdleTaskRemoval() {
+        controllerReconnectJob?.cancel()
+        controllerReconnectJob = null
+        cancelPendingPlayback()
+        val mc = controller
+        controller = null
+        mc?.release()
+        persistPlaybackStateAsync()
+    }
 
-                    override fun onPlayerError(error: PlaybackException) {
-                        val current = _state.value.currentSong
-                        if (current != null && current.uniqueKey == mc.currentMediaItem?.mediaId && skipUnavailableHeartTrack(current)) return
-                        _state.update {
-                            it.copy(
-                                isPlaying = false,
-                                isBuffering = false,
-                                errorMessage = "播放出错: ${error.localizedMessage ?: "无法解码该音频流"}",
-                            )
-                        }
-                    }
-                })
+    private fun connectController(delayMs: Long = 0L) {
+        if (controllerReconnectJob?.isActive == true) return
+        controllerReconnectJob = scope.launch {
+            if (delayMs > 0L) delay(delayMs)
+            if (ensureController() == null) {
+                delay(1_500L)
+                ensureController()
             }
         }
+    }
+
+    private fun onControllerDisconnected(mc: MediaController) {
+        // A callback from an older connection must not clear a replacement.
+        if (controller !== mc) return
+        controller = null
+        val wasActive = _state.value.let { it.isPlaying || it.isBuffering || it.isResolving }
+        cancelPendingPlayback()
+        _state.update {
+            it.copy(
+                isPlaying = false,
+                playRequested = false,
+                isBuffering = false,
+                statusNotice = if (wasActive) "播放服务连接中断" else it.statusNotice,
+            )
+        }
+        persistPlaybackStateAsync()
+        Log.w("PlayerController", "Media session disconnected; reconnecting without playback commands")
+        connectController(delayMs = 500L)
+    }
+
+    private fun observeController(mc: MediaController) {
+        syncRepeatMode(mc)
+        mc.addListener(object : Player.Listener {
+            override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+                if (controller !== mc) return
+                val next = preloadedTrack
+                if (mediaItem != null && next != null && mediaItem.mediaId == next.song.uniqueKey) {
+                    preloadedTrack = null
+                    preloadedForSongKey = null
+                    preloadJob?.cancel()
+                    preloadJob = null
+                    activeQuality = next.quality
+                    activePlaybackUri = next.playUri
+                    streamRefreshAttempted = false
+                    autoSkipCount = 0
+                    heartQueue?.skippedInARow = 0
+                    _state.update { st ->
+                        val idx = st.queue.indexOfFirst { it.uniqueKey == next.song.uniqueKey }
+                            .takeIf { it >= 0 } ?: st.currentIndex
+                        st.copy(
+                            currentSong = next.song,
+                            resolvedStream = next.stream,
+                            currentIndex = idx,
+                            isResolving = false,
+                            isPlaying = mc.isPlaying,
+                            playRequested = mc.playWhenReady && mc.playerError == null,
+                            isBuffering = mc.playWhenReady && mc.playbackState == Player.STATE_BUFFERING,
+                            positionMs = mc.currentPosition.coerceAtLeast(0L),
+                            durationMs = mc.duration.takeIf { it > 0L } ?: (next.song.duration * 1000L),
+                            lyrics = ParsedLyrics(),
+                            statusNotice = next.notice,
+                            errorMessage = "",
+                        )
+                    }
+                    if (mc.currentMediaItemIndex > 0) {
+                        mc.removeMediaItems(0, mc.currentMediaItemIndex)
+                    }
+                    syncRepeatMode(mc)
+                    repository.recordPlayed(next.song)
+                    loadLyrics(next.song)
+                    persistPlaybackStateAsync()
+                    maybeRefillHeartQueue()
+                    Log.i("PlayerController", "Gapless transition to ${next.song.name} (reason=$reason)")
+                    return
+                }
+                if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_REPEAT && matchesCurrentSong(mc)) {
+                    streamRefreshAttempted = false
+                    syncControllerState(mc)
+                }
+            }
+
+            override fun onIsPlayingChanged(isPlaying: Boolean) {
+                if (controller !== mc) return
+                if (matchesCurrentSong(mc)) {
+                    syncControllerState(mc)
+                    if (isPlaying) {
+                        heartQueue?.skippedInARow = 0
+                        autoSkipCount = 0
+                        tickerWake.trySend(Unit)
+                    }
+                } else if (!isPlaying) {
+                    _state.update { it.copy(isPlaying = false) }
+                }
+                if (!isPlaying) persistPlaybackStateAsync()
+            }
+
+            override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+                if (controller !== mc) return
+                val label = when (reason) {
+                    Player.PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST -> "user_request"
+                    Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_FOCUS_LOSS -> "audio_focus_loss"
+                    Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_BECOMING_NOISY -> "audio_becoming_noisy"
+                    Player.PLAY_WHEN_READY_CHANGE_REASON_REMOTE -> "remote"
+                    Player.PLAY_WHEN_READY_CHANGE_REASON_END_OF_MEDIA_ITEM -> "end_of_media_item"
+                    Player.PLAY_WHEN_READY_CHANGE_REASON_SUPPRESSED_TOO_LONG -> "suppressed_too_long"
+                    else -> "unknown"
+                }
+                Log.d("PlayerController", "playWhenReady=$playWhenReady reason=$label($reason)")
+                if (!playWhenReady) cancelPendingPlayback()
+                if (matchesCurrentSong(mc)) syncControllerState(mc)
+            }
+
+            override fun onPlaybackSuppressionReasonChanged(playbackSuppressionReason: Int) {
+                if (controller !== mc) return
+                val label = when (playbackSuppressionReason) {
+                    Player.PLAYBACK_SUPPRESSION_REASON_NONE -> "none"
+                    Player.PLAYBACK_SUPPRESSION_REASON_TRANSIENT_AUDIO_FOCUS_LOSS -> "transient_audio_focus_loss"
+                    Player.PLAYBACK_SUPPRESSION_REASON_UNSUITABLE_AUDIO_OUTPUT -> "unsuitable_audio_output"
+                    else -> "unknown"
+                }
+                Log.d("PlayerController", "playbackSuppression=$label($playbackSuppressionReason)")
+                // Do not abort an in-flight track transition on brief transient focus loss (e.g. notification tone).
+                if (playbackSuppressionReason == Player.PLAYBACK_SUPPRESSION_REASON_UNSUITABLE_AUDIO_OUTPUT) {
+                    cancelPendingPlayback()
+                } else if (playbackSuppressionReason == Player.PLAYBACK_SUPPRESSION_REASON_NONE &&
+                    matchesCurrentSong(mc) && mc.playbackState == Player.STATE_ENDED &&
+                    !_state.value.isResolving && wantsPlayback(mc)
+                ) {
+                    handleTrackEnded()
+                }
+            }
+
+            override fun onPlaybackStateChanged(playbackState: Int) {
+                if (controller !== mc) return
+                Log.d("PlayerController", "playbackState=$playbackState")
+                if (playbackState == Player.STATE_IDLE && mc.playerError == null) {
+                    // Stop may leave playWhenReady unchanged.
+                    cancelPendingPlayback()
+                }
+                if (!matchesCurrentSong(mc)) return
+                // A refreshed stream that reaches READY earns one new recovery attempt.
+                if (playbackState == Player.STATE_READY) streamRefreshAttempted = false
+                syncControllerState(mc)
+                if (playbackState == Player.STATE_ENDED && !_state.value.isResolving && wantsPlayback(mc)) {
+                    handleTrackEnded()
+                }
+            }
+
+            override fun onPlayerError(error: PlaybackException) {
+                if (controller !== mc) return
+                Log.w("PlayerController", "Playback error: ${error.errorCodeName} (${error.errorCode})")
+                val current = _state.value.currentSong ?: return
+                // The previous session item may still report events while the next song resolves.
+                if (_state.value.isResolving || !matchesCurrentSong(mc)) return
+                val position = mc.currentPosition.takeIf { it > 0L } ?: _state.value.positionMs
+                val duration = mc.duration.takeIf { it > 0L } ?: _state.value.durationMs
+                if (isNearEndPlaybackError(error.errorCode, position, duration, wantsPlayback(mc))) {
+                    Log.i("PlayerController", "Near-end error ${error.errorCodeName} at ${position}/${duration}ms; advancing")
+                    handleTrackEnded()
+                    return
+                }
+                if (shouldRefreshStream(activePlaybackUri, error.errorCode, wantsPlayback(mc), streamRefreshAttempted)) {
+                    streamRefreshAttempted = true
+                    _state.update { it.copy(
+                        isPlaying = false, isBuffering = false, isResolving = true, playRequested = true,
+                        positionMs = position, statusNotice = "正在重新连接音源…", errorMessage = "",
+                    ) }
+                    Log.i("PlayerController", "Refreshing stream at ${position}ms")
+                    resolveAndStart(
+                        current, activeQuality ?: repository.settings.value.defaultQuality, position,
+                        refresh = true,
+                    )
+                    return
+                }
+                if (wantsPlayback(mc) && skipUnavailableHeartTrack(current)) return
+                _state.update { it.copy(
+                    isPlaying = false, playRequested = false, isBuffering = false,
+                    positionMs = position, statusNotice = "", errorMessage = playbackErrorMessage(error),
+                ) }
+                persistPlaybackStateAsync()
+            }
+        })
+        if (matchesCurrentSong(mc)) {
+            syncControllerState(mc)
+            mc.playerError?.let { error -> _state.update { it.copy(errorMessage = playbackErrorMessage(error)) } }
+        }
+    }
+
+    private fun syncRepeatMode(mc: MediaController? = controller) {
+        val target = effectiveRepeatMode(_state.value.playMode, _state.value.queue.size)
+        if (mc != null && mc.isConnected && mc.repeatMode != target) {
+            mc.repeatMode = target
+        }
+    }
+
+    private fun invalidatePreloadedNext(clearFromPlayer: Boolean = true) {
+        preloadJob?.cancel()
+        preloadJob = null
+        preloadedTrack = null
+        preloadedForSongKey = null
+        if (clearFromPlayer) {
+            controller?.takeIf { it.isConnected && matchesCurrentSong(it) }?.let { mc ->
+                val nextSlot = mc.currentMediaItemIndex + 1
+                if (mc.mediaItemCount > nextSlot) {
+                    mc.removeMediaItems(nextSlot, mc.mediaItemCount)
+                }
+            }
+        }
+    }
+
+    internal fun shouldKeepForegroundForTransition(): Boolean {
+        val st = _state.value
+        return st.playRequested && (st.isResolving || heartQueue?.waitingToAdvance == true)
+    }
+
+    internal fun willAutoAdvanceOnTrackEnd(): Boolean {
+        val st = _state.value
+        val session = heartQueue
+        val heartCanAdvance = session != null && (
+            st.heartLoading ||
+                st.currentIndex + 1 in st.queue.indices ||
+                (st.currentSong != null && session.requestedSeed != st.currentSong.uniqueKey)
+            )
+        return shouldKeepForegroundOnTrackEnd(
+            playMode = st.playMode,
+            queueSize = st.queue.size,
+            currentIndex = st.currentIndex,
+            heartCanAdvance = heartCanAdvance,
+        )
+    }
+
+    private fun matchesCurrentSong(mc: MediaController): Boolean {
+        val key = _state.value.currentSong?.uniqueKey ?: return false
+        return key == mc.currentMediaItem?.mediaId
+    }
+
+    private fun wantsPlayback(mc: MediaController): Boolean =
+        mc.playWhenReady && mc.playbackSuppressionReason == Player.PLAYBACK_SUPPRESSION_REASON_NONE
+
+    private fun syncControllerState(mc: MediaController) {
+        val position = mc.currentPosition.coerceAtLeast(0L)
+        val duration = mc.duration
+        _state.update {
+            it.copy(
+                isPlaying = mc.isPlaying,
+                playRequested = if (it.isResolving) startAfterResolve else mc.playWhenReady &&
+                    mc.playerError == null && mc.playbackState != Player.STATE_IDLE && mc.playbackState != Player.STATE_ENDED,
+                isBuffering = mc.playWhenReady && mc.playbackState == Player.STATE_BUFFERING,
+                positionMs = if (it.isResolving || mc.playerError != null) it.positionMs else position,
+                durationMs = if (it.isResolving || duration <= 0L) it.durationMs else duration,
+            )
+        }
+    }
+
+    private fun playbackErrorMessage(error: PlaybackException): String =
+        "播放出错：${error.errorCodeName}"
+
+    private fun cancelPendingPlayback() {
+        playbackIntentGeneration++
+        heartQueue?.waitingToAdvance = false
+        startAfterResolve = false
+        invalidatePreloadedNext(clearFromPlayer = false)
+        if (_state.value.isResolving) {
+            resolveJob?.cancel()
+            _state.update { it.copy(isResolving = false, playRequested = false, statusNotice = "") }
+        }
+    }
+
+    // System media controls call the session player directly, including when no UI is open.
+    internal fun onSessionPauseRequested() {
+        if (_state.value.isResolving || heartQueue?.waitingToAdvance == true) cancelPendingPlayback()
+    }
+
+    internal fun hasRestorableSong(): Boolean = _state.value.currentSong != null
+
+    internal fun isResolving(): Boolean = _state.value.isResolving
+
+    internal fun onSessionPlayRequested() {
+        val st = _state.value
+        val song = st.currentSong ?: return
+        if (st.isResolving) {
+            startAfterResolve = true
+            _state.update { it.copy(playRequested = true) }
+            return
+        }
+        streamRefreshAttempted = false
+        val resumePos = when {
+            pendingResumeSongKey == song.uniqueKey -> pendingResumePositionMs
+            controller?.playbackState == Player.STATE_ENDED -> 0L
+            else -> st.positionMs
+        }
+        playSong(song, st.queue, startPositionMs = resumePos)
+    }
+
+    private fun pausePlayback() {
+        cancelPendingPlayback()
+        controller?.takeIf { it.isConnected }?.let { mc ->
+            mc.pause()
+            if (matchesCurrentSong(mc)) syncControllerState(mc)
+        }
+        persistPlaybackStateAsync()
     }
 
     private fun startProgressTicker() {
@@ -176,19 +518,123 @@ class PlayerController(
             while (isActive) {
                 val mc = controller
                 val st = _state.value
-                if (mc != null && st.currentSong != null && mc.mediaItemCount > 0) {
+                var remainingMs = -1L
+                if (mc != null && mc.isConnected && mc.playerError == null && st.currentSong != null && !st.isResolving && matchesCurrentSong(mc)) {
                     val pos = mc.currentPosition.coerceAtLeast(0L)
                     val dur = mc.duration.takeIf { it > 0 } ?: (st.currentSong.duration * 1000L)
+                    if (dur > 0L) remainingMs = (dur - pos).coerceAtLeast(0L)
                     if (st.positionMs != pos || st.durationMs != dur) {
                         _state.update { it.copy(positionMs = pos, durationMs = dur) }
+                    }
+                    if (st.isPlaying) {
+                        maybePreloadNextTrack(mc, st, pos, dur)
                     }
                     val now = System.currentTimeMillis()
                     if (st.isPlaying && now - lastPersistMs >= 5000L) {
                         lastPersistMs = now
-                        persistPlaybackStateAsync()
+                        repository.savePlaybackPosition(st.currentSong.uniqueKey, pos)
                     }
                 }
-                delay(if (isHighFreqNeeded && st.isPlaying) 60L else 320L)
+                val interactive = powerManager?.isInteractive != false
+                val interval = progressTickerIntervalMs(st.isPlaying, isHighFreqNeeded, interactive, remainingMs)
+                withTimeoutOrNull(interval) { tickerWake.receive() }
+            }
+        }
+    }
+
+    private fun maybePreloadNextTrack(mc: MediaController, st: PlaybackUiState, posMs: Long, durMs: Long) {
+        val current = st.currentSong ?: return
+        if (effectiveRepeatMode(st.playMode, st.queue.size) != Player.REPEAT_MODE_OFF) return
+        if (preloadJob?.isActive == true || preloadedForSongKey == current.uniqueKey) return
+        if (durMs <= 0L || durMs - posMs > 25_000L) return
+
+        val candidate = selectNextPreloadSong(st) ?: return
+        if (candidate.uniqueKey == current.uniqueKey) return
+
+        preloadedForSongKey = current.uniqueKey
+        val intentGen = playbackIntentGeneration
+        val quality = activeQuality ?: repository.settings.value.defaultQuality
+        val sourceKey = current.uniqueKey
+        preloadJob = scope.launch {
+            val settings = repository.settings.value
+            val resolved = runCatching {
+                aggregator.resolveStream(
+                    song = candidate,
+                    quality = quality,
+                    allowCrossSourceFallback = settings.autoSwitchSource,
+                )
+            }.getOrNull()
+            ensureActive()
+            if (resolved == null || (resolved.second.isPreview && candidate.uniqueKey in heartQueue?.recommendations.orEmpty())) {
+                return@launch
+            }
+            val (actualSong, stream) = resolved
+            val notice = buildList {
+                if (actualSong.source != candidate.source) add("已自动换源至 ${actualSong.sourceEnum().shortName}")
+                if (stream.isPreview) add("当前为试听片段")
+            }.joinToString(" · ")
+
+            var playUri = stream.url
+            val isEncrypted = stream.encryptedMode.isNotEmpty() && stream.decryptKey.isNotEmpty()
+            if (isEncrypted) {
+                val cachedPath = decryptStreamToCache(actualSong, stream)
+                if (cachedPath != null) {
+                    playUri = Uri.fromFile(cachedPath).toString()
+                }
+            }
+            ensureActive()
+            if (playUri.startsWith("http")) {
+                AudioCacheManager.registerStreamHeaders(playUri, stream.headers)
+            }
+
+            val latest = _state.value
+            val activeMc = controller
+            if (intentGen != playbackIntentGeneration ||
+                latest.currentSong?.uniqueKey != sourceKey ||
+                latest.isResolving ||
+                effectiveRepeatMode(latest.playMode, latest.queue.size) != Player.REPEAT_MODE_OFF ||
+                activeMc == null || activeMc !== mc || !activeMc.isConnected || !matchesCurrentSong(activeMc)
+            ) {
+                return@launch
+            }
+
+            val nextItem = buildMediaItem(candidate, actualSong, stream, playUri, isEncrypted)
+            preloadedTrack = PreloadedTrack(
+                song = candidate,
+                stream = stream,
+                playUri = playUri,
+                notice = notice,
+                quality = quality,
+                mediaItem = nextItem,
+            )
+            val nextSlot = activeMc.currentMediaItemIndex + 1
+            if (activeMc.mediaItemCount > nextSlot) {
+                activeMc.removeMediaItems(nextSlot, activeMc.mediaItemCount)
+            }
+            activeMc.addMediaItem(nextItem)
+            Log.d("PlayerController", "Preloaded next track for gapless transition: ${candidate.name}")
+        }
+    }
+
+    private fun selectNextPreloadSong(st: PlaybackUiState): Song? {
+        if (st.queue.isEmpty()) return null
+        return when (st.playMode) {
+            PlayMode.SINGLE -> null
+            PlayMode.ORDER -> st.queue.getOrNull((st.currentIndex + 1) % st.queue.size)
+            PlayMode.SHUFFLE -> if (st.queue.size > 1) {
+                var r = Random.nextInt(st.queue.size)
+                if (r == st.currentIndex) r = (r + 1) % st.queue.size
+                st.queue.getOrNull(r)
+            } else null
+            PlayMode.HEART -> {
+                val session = heartQueue ?: return null
+                if (st.heartLoading && !session.appliedRecommendations &&
+                    st.queue.getOrNull(st.currentIndex + 1)?.uniqueKey !in session.preferredNext
+                ) {
+                    null
+                } else {
+                    st.queue.getOrNull(st.currentIndex + 1)
+                }
             }
         }
     }
@@ -199,6 +645,19 @@ class PlayerController(
         quality: AudioQuality = repository.settings.value.defaultQuality,
         startPositionMs: Long = 0L,
     ) {
+        playSongInternal(song, newQueue, quality, startPositionMs, fromAutoAdvance = false)
+    }
+
+    private fun playSongInternal(
+        song: Song,
+        newQueue: List<Song>? = null,
+        quality: AudioQuality = repository.settings.value.defaultQuality,
+        startPositionMs: Long = 0L,
+        fromAutoAdvance: Boolean = false,
+    ) {
+        controller?.takeUnless { it.isConnected }?.let(::onControllerDisconnected)
+        invalidatePreloadedNext(clearFromPlayer = true)
+        if (!fromAutoAdvance) autoSkipCount = 0
         val st = _state.value
         val staysInHeart = heartQueue != null && (newQueue == null || newQueue == st.queue) &&
             st.queue.any { it.uniqueKey == song.uniqueKey }
@@ -224,6 +683,7 @@ class PlayerController(
                 queue = queue,
                 currentIndex = idx,
                 isResolving = true,
+                playRequested = true,
                 positionMs = startPositionMs.coerceAtLeast(0L),
                 durationMs = song.duration * 1000L,
                 lyrics = if (it.currentSong?.uniqueKey == song.uniqueKey) it.lyrics else ParsedLyrics(),
@@ -231,9 +691,10 @@ class PlayerController(
                 errorMessage = "",
             )
         }
+        syncRepeatMode()
         if (song.uniqueKey !in heartQueue?.recommendations.orEmpty()) repository.recordPlayed(song)
         persistPlaybackStateAsync()
-        resolveAndStart(song, quality, startPositionMs)
+        resolveAndStart(song, quality, startPositionMs, fromAutoAdvance = fromAutoAdvance)
         loadLyrics(song)
     }
 
@@ -252,6 +713,8 @@ class PlayerController(
             list.add((currentIdx + 1).coerceIn(0, list.size), song)
             st.copy(queue = list, currentIndex = currentIdx, statusNotice = "已添加到下一首播放")
         }
+        invalidatePreloadedNext(clearFromPlayer = true)
+        syncRepeatMode()
         persistPlaybackStateAsync()
     }
 
@@ -269,23 +732,30 @@ class PlayerController(
             }
             st.copy(queue = list, currentIndex = newIdx)
         }
+        invalidatePreloadedNext(clearFromPlayer = true)
+        syncRepeatMode()
         persistPlaybackStateAsync()
     }
 
     fun clearQueue() {
         heartQueue?.let { setPlayMode(it.previousMode) }
-        resolveJob?.cancel()
+        cancelPendingPlayback()
         lyricJob?.cancel()
         pendingResumeSongKey = null
         pendingResumePositionMs = 0L
-        controller?.stop()
-        controller?.clearMediaItems()
+        controller?.takeIf { it.isConnected }?.let { mc ->
+            mc.pause()
+            mc.stop()
+            mc.clearMediaItems()
+        }
         _state.update {
             it.copy(
                 currentSong = null,
+                resolvedStream = null,
                 queue = emptyList(),
                 currentIndex = -1,
                 isPlaying = false,
+                playRequested = false,
                 isResolving = false,
                 isBuffering = false,
                 positionMs = 0L,
@@ -296,25 +766,64 @@ class PlayerController(
         persistPlaybackStateAsync()
     }
 
-    private fun resolveAndStart(song: Song, quality: AudioQuality, startPositionMs: Long = 0L) {
+    private fun buildMediaItem(
+        song: Song,
+        actualSong: Song,
+        stream: ResolvedStream,
+        playUri: String,
+        isEncrypted: Boolean,
+    ): MediaItem {
+        val metadata = MediaMetadata.Builder()
+            .setTitle(song.name)
+            .setArtist(song.artist)
+            .setAlbumTitle(song.album)
+            .apply {
+                if (song.cover.isNotBlank()) setArtworkUri(Uri.parse(song.cover))
+            }
+            .build()
+
+        val mediaItemBuilder = MediaItem.Builder()
+            .setUri(playUri)
+            .setMediaId(song.uniqueKey)
+            .setMediaMetadata(metadata)
+
+        // Attach deterministic cache key only for full non-encrypted HTTP streams so a preview clip
+        // never pollutes the full-track cache entry shared with DownloadManager.
+        if (!isEncrypted && !stream.isPreview && playUri.startsWith("http")) {
+            mediaItemBuilder.setCustomCacheKey(
+                AudioCacheManager.buildCacheKey(actualSong, stream.ext, stream.bitrate)
+            )
+        }
+        return mediaItemBuilder.build()
+    }
+
+    private fun resolveAndStart(
+        song: Song,
+        quality: AudioQuality,
+        startPositionMs: Long = 0L,
+        playWhenResolved: Boolean = true,
+        refresh: Boolean = false,
+        fromAutoAdvance: Boolean = false,
+    ) {
         resolveJob?.cancel()
+        if (!refresh) streamRefreshAttempted = false
+        val intentGeneration = ++playbackIntentGeneration
+        startAfterResolve = playWhenResolved
         resolveJob = scope.launch {
+            if (refresh) awaitPlaybackNetwork(context)
             val settings = repository.settings.value
             val resolved = aggregator.resolveStream(
                 song = song,
                 quality = quality,
                 allowCrossSourceFallback = settings.autoSwitchSource,
+                forceRefresh = refresh,
             )
             ensureActive()
             if (resolved == null || (resolved.second.isPreview && song.uniqueKey in heartQueue?.recommendations.orEmpty())) {
-                if (skipUnavailableHeartTrack(song)) return@launch
-                _state.update {
-                    it.copy(
-                        isResolving = false,
-                        isPlaying = false,
-                        errorMessage = "未找到可播放音源（可尝试登录账号或手动换源）",
-                    )
-                }
+                if (startAfterResolve && skipUnavailableHeartTrack(song)) return@launch
+                if (fromAutoAdvance && startAfterResolve && skipUnavailableQueueTrack(song, intentGeneration)) return@launch
+                reportResolutionFailure(if (refresh) "音源连接中断，请检查网络后重试" else
+                    "未找到可播放音源（可尝试登录账号或手动换源）")
                 return@launch
             }
             val (actualSong, stream) = resolved
@@ -339,33 +848,30 @@ class PlayerController(
 
             val mc = ensureController()
             ensureActive()
+            if (intentGeneration != playbackIntentGeneration || _state.value.currentSong?.uniqueKey != song.uniqueKey) return@launch
             if (mc == null) {
-                _state.update { it.copy(isResolving = false, errorMessage = "播放服务连接失败") }
+                reportResolutionFailure("播放服务连接失败，请重新点击播放")
+                connectController(delayMs = 500L)
                 return@launch
             }
 
-            val metadata = MediaMetadata.Builder()
-                .setTitle(song.name)
-                .setArtist(song.artist)
-                .setAlbumTitle(song.album)
-                .apply {
-                    if (song.cover.isNotBlank()) setArtworkUri(Uri.parse(song.cover))
-                }
-                .build()
-
-            val mediaItemBuilder = MediaItem.Builder()
-                .setUri(playUri)
-                .setMediaId(song.uniqueKey)
-                .setMediaMetadata(metadata)
-
-            // Attach deterministic cache key for non-encrypted HTTP streams so playback populates DownloadManager cache
-            if (!isEncrypted && playUri.startsWith("http")) {
-                mediaItemBuilder.setCustomCacheKey(
-                    AudioCacheManager.buildCacheKey(actualSong, stream.ext, stream.bitrate)
+            val mediaItem = buildMediaItem(song, actualSong, stream, playUri, isEncrypted)
+            // Publish before dispatching commands so an immediate player error is not overwritten.
+            val shouldPlay = startAfterResolve
+            startAfterResolve = false
+            activeQuality = quality
+            activePlaybackUri = playUri
+            _state.update {
+                it.copy(
+                    resolvedStream = stream,
+                    isResolving = false,
+                    playRequested = shouldPlay,
+                    statusNotice = notice,
+                    errorMessage = "",
                 )
             }
-
-            val mediaItem = mediaItemBuilder.build()
+            syncRepeatMode(mc)
+            if (!shouldPlay) mc.pause()
             if (startPositionMs > 0L) {
                 mc.setMediaItem(mediaItem, startPositionMs)
             } else {
@@ -373,21 +879,42 @@ class PlayerController(
             }
             mc.playbackParameters = PlaybackParameters(_state.value.playbackSpeed)
             mc.prepare()
-            mc.play()
-            heartQueue?.let {
-                if (song.uniqueKey in it.recommendations) repository.recordPlayed(song)
+            if (shouldPlay && intentGeneration == playbackIntentGeneration &&
+                controller === mc && mc.isConnected && mc.playerError == null
+            ) {
+                mc.play()
+                if (song.uniqueKey in heartQueue?.recommendations.orEmpty()) repository.recordPlayed(song)
             }
-
-            _state.update {
-                it.copy(
-                    resolvedStream = stream,
-                    isResolving = false,
-                    statusNotice = notice,
-                    errorMessage = "",
-                )
-            }
+            if (controller === mc && mc.isConnected && matchesCurrentSong(mc)) syncControllerState(mc)
             maybeRefillHeartQueue()
         }
+    }
+
+    private fun skipUnavailableQueueTrack(song: Song, intentGeneration: Long): Boolean {
+        val st = _state.value
+        val maxSkips = minOf(3, (st.queue.size - 1).coerceAtLeast(0))
+        if (st.playMode == PlayMode.SINGLE || st.playMode == PlayMode.HEART || maxSkips <= 0 || autoSkipCount >= maxSkips) {
+            return false
+        }
+        autoSkipCount++
+        startAfterResolve = false
+        _state.update { it.copy(isResolving = false, statusNotice = "已跳过暂无可播放音源的曲目") }
+        scope.launch {
+            yield()
+            if (intentGeneration == playbackIntentGeneration &&
+                _state.value.currentSong?.uniqueKey == song.uniqueKey &&
+                !_state.value.isResolving
+            ) {
+                playNextInternal(fromAutoAdvance = true)
+            }
+        }
+        return true
+    }
+
+    private fun reportResolutionFailure(message: String) {
+        // A previous stream may still be audible behind the selected song's failed request.
+        pausePlayback()
+        _state.update { it.copy(isPlaying = false, playRequested = false, isBuffering = false, errorMessage = message) }
     }
 
     private suspend fun decryptStreamToCache(song: Song, stream: ResolvedStream): File? = withContext(Dispatchers.IO) {
@@ -432,11 +959,42 @@ class PlayerController(
     }
 
     private suspend fun ensureController(): MediaController? {
-        controller?.let { return it }
-        return runCatching {
-            val token = SessionToken(context, ComponentName(context, MusicPlaybackService::class.java))
-            MediaController.Builder(context, token).buildAsync().await().also { controller = it }
-        }.getOrNull()
+        controller?.let { mc ->
+            if (mc.isConnected) return mc
+            onControllerDisconnected(mc)
+        }
+        // Create the deferred in the app scope, not the caller's resolve job. Cancelling a
+        // superseded song's await must not cancel the connection shared by its replacement.
+        val pending = controllerBuild ?: scope.async(start = CoroutineStart.LAZY) {
+            try {
+                val token = SessionToken(context, ComponentName(context, MusicPlaybackService::class.java))
+                val mc = MediaController.Builder(context, token)
+                    .setListener(object : MediaController.Listener {
+                        override fun onDisconnected(controller: MediaController) {
+                            onControllerDisconnected(controller)
+                        }
+                    })
+                    .buildAsync().await()
+                if (mc.isConnected) {
+                    controller = mc
+                    observeController(mc)
+                    mc
+                } else {
+                    null
+                }
+            } catch (cancelled: CancellationException) {
+                // ListenableFuture cancellation is a connection failure if the scope is still alive.
+                ensureActive()
+                Log.w("PlayerController", "Media controller connection cancelled")
+                null
+            } catch (error: Exception) {
+                Log.w("PlayerController", "Media controller connection failed: ${error.javaClass.simpleName}")
+                null
+            } finally {
+                controllerBuild = null
+            }
+        }.also { controllerBuild = it }
+        return pending.await()?.takeIf { controller === it && it.isConnected }
     }
 
     private fun loadLyrics(song: Song) {
@@ -454,25 +1012,28 @@ class PlayerController(
     }
 
     fun togglePlayPause() {
-        val mc = controller
-        if (mc == null) {
-            val song = _state.value.currentSong ?: return
-            val resumePos = if (pendingResumeSongKey == song.uniqueKey) pendingResumePositionMs else _state.value.positionMs
-            playSong(song, _state.value.queue, startPositionMs = resumePos)
-            return
-        }
-        val current = _state.value.currentSong ?: return
-        if (mc.isPlaying && mc.currentMediaItem?.mediaId == current.uniqueKey) {
-            mc.pause()
-            persistPlaybackStateAsync()
-        } else {
-            if (_state.value.isResolving) return
-            if (mc.playbackState == Player.STATE_IDLE || mc.playbackState == Player.STATE_ENDED || mc.currentMediaItem?.mediaId != current.uniqueKey) {
-                val song = current
-                val resumePos = if (pendingResumeSongKey == song.uniqueKey) pendingResumePositionMs else 0L
-                playSong(song, _state.value.queue, startPositionMs = resumePos)
-            } else {
-                mc.play()
+        val st = _state.value
+        val song = st.currentSong ?: return
+        val mc = controller?.takeIf { it.isConnected && matchesCurrentSong(it) }
+        // isPlaying is false during buffering or transient focus suppression, even when requested.
+        when (playbackToggleAction(st.isResolving, startAfterResolve, mc?.playbackState, mc?.playWhenReady == true)) {
+            PlaybackToggleAction.PAUSE -> pausePlayback()
+            PlaybackToggleAction.PLAY_CONNECTED -> {
+                // An explicit retry after an expired URL may refresh once more.
+                streamRefreshAttempted = false
+                mc?.play()
+            }
+            PlaybackToggleAction.PLAY_AFTER_RESOLVE -> {
+                startAfterResolve = true
+                _state.update { it.copy(playRequested = true) }
+            }
+            PlaybackToggleAction.RESOLVE -> {
+                val resumePos = when {
+                    pendingResumeSongKey == song.uniqueKey -> pendingResumePositionMs
+                    mc?.playbackState == Player.STATE_ENDED -> 0L
+                    else -> st.positionMs
+                }
+                playSong(song, st.queue, startPositionMs = resumePos)
             }
         }
     }
@@ -480,7 +1041,7 @@ class PlayerController(
     fun seekTo(positionMs: Long) {
         val safe = positionMs.coerceAtLeast(0L)
         val mc = controller
-        if (mc != null && mc.mediaItemCount > 0) {
+        if (mc != null && mc.isConnected && matchesCurrentSong(mc)) {
             mc.seekTo(safe)
         } else if (pendingResumeSongKey != null) {
             pendingResumePositionMs = safe
@@ -489,10 +1050,14 @@ class PlayerController(
     }
 
     fun playNext() {
+        playNextInternal(fromAutoAdvance = false)
+    }
+
+    private fun playNextInternal(fromAutoAdvance: Boolean) {
         val st = _state.value
         if (st.queue.isEmpty()) return
         if (st.playMode == PlayMode.HEART) {
-            advanceHeartQueue()
+            advanceHeartQueue(fromAutoAdvance = fromAutoAdvance)
             return
         }
         val nextIdx = when (st.playMode) {
@@ -503,7 +1068,7 @@ class PlayerController(
             } else 0
             else -> (st.currentIndex + 1) % st.queue.size
         }
-        playSong(st.queue[nextIdx], st.queue)
+        playSongInternal(st.queue[nextIdx], st.queue, fromAutoAdvance = fromAutoAdvance)
     }
 
     fun playPrevious() {
@@ -522,22 +1087,30 @@ class PlayerController(
         if (st.queue.isEmpty()) return
         when (st.playMode) {
             PlayMode.SINGLE -> {
-                controller?.seekTo(0L)
-                controller?.play()
+                val mc = controller
+                if (mc != null && mc.isConnected && matchesCurrentSong(mc) && mc.playerError == null) {
+                    syncRepeatMode(mc)
+                    mc.seekTo(0L)
+                    mc.play()
+                } else {
+                    st.currentSong?.let { playSongInternal(it, st.queue, startPositionMs = 0L, fromAutoAdvance = true) }
+                }
             }
-            PlayMode.ORDER, PlayMode.SHUFFLE, PlayMode.HEART -> playNext()
+            PlayMode.ORDER, PlayMode.SHUFFLE, PlayMode.HEART -> playNextInternal(fromAutoAdvance = true)
         }
     }
 
     fun setPlayMode(mode: PlayMode) {
         val st = _state.value
         if (mode == st.playMode) return
+        invalidatePreloadedNext(clearFromPlayer = true)
         if (mode == PlayMode.HEART) {
             val song = st.currentSong ?: return
             val original = if (st.queue.isEmpty()) listOf(song) else st.queue
             val originalIndex = original.indexOfFirst { it.uniqueKey == song.uniqueKey }
             heartQueue = HeartQueue(original.toList(), originalIndex, st.playMode)
             _state.update { it.copy(playMode = mode, queue = original, currentIndex = originalIndex, heartNotice = "正在寻找相似歌曲…") }
+            syncRepeatMode()
             requestHeartRecommendations()
         } else {
             heartJob?.cancel()
@@ -550,6 +1123,7 @@ class PlayerController(
                     queue = restored?.first ?: it.queue, currentIndex = restored?.second ?: it.currentIndex,
                 )
             }
+            syncRepeatMode()
         }
         persistPlaybackStateAsync()
     }
@@ -580,15 +1154,24 @@ class PlayerController(
             val updated = session.enqueueAfterCurrent(value.queue, value.currentIndex, fresh)
             val added = updated !== value.queue
             val upcoming = (updated.lastIndex - value.currentIndex).coerceAtLeast(0)
+            val wasWaiting = session.waitingToAdvance
             _state.update {
-                it.copy(queue = updated, heartLoading = false,
+                it.copy(
+                    queue = updated,
+                    heartLoading = false,
+                    playRequested = if (wasWaiting && upcoming == 0) false else it.playRequested,
                     heartNotice = when {
                         added -> "已加入相似歌曲 · 待播 $upcoming 首"
                         upcoming > 0 -> "暂无更多相似歌曲 · 继续播放队列"
                         else -> "暂未找到更多相似歌曲，可切回原播放模式"
-                    })
+                    },
+                )
             }
-            if (session.waitingToAdvance) {
+            if (added) {
+                invalidatePreloadedNext(clearFromPlayer = true)
+                syncRepeatMode()
+            }
+            if (wasWaiting) {
                 session.waitingToAdvance = false
                 if (upcoming > 0) playAtIndex(value.currentIndex + 1)
             }
@@ -596,21 +1179,23 @@ class PlayerController(
         return true
     }
 
-    private fun advanceHeartQueue(waitForFirstBatch: Boolean = true) {
+    private fun advanceHeartQueue(waitForFirstBatch: Boolean = true, fromAutoAdvance: Boolean = false) {
         val session = heartQueue ?: return
         val st = _state.value
         if (waitForFirstBatch && st.heartLoading && !session.appliedRecommendations &&
             st.queue.getOrNull(st.currentIndex + 1)?.uniqueKey !in session.preferredNext
         ) {
             session.waitingToAdvance = true
+            if (fromAutoAdvance) _state.update { it.copy(playRequested = true) }
             return
         }
         if (st.currentIndex + 1 in st.queue.indices) {
-            playAtIndex(st.currentIndex + 1)
+            playSongInternal(st.queue[st.currentIndex + 1], st.queue, fromAutoAdvance = fromAutoAdvance)
         } else if (requestHeartRecommendations()) {
             session.waitingToAdvance = true
+            if (fromAutoAdvance) _state.update { it.copy(playRequested = true) }
         } else {
-            _state.update { it.copy(heartNotice = "暂未找到更多相似歌曲，可切回原播放模式") }
+            _state.update { it.copy(playRequested = false, heartNotice = "暂未找到更多相似歌曲，可切回原播放模式") }
         }
     }
 
@@ -618,15 +1203,22 @@ class PlayerController(
         val session = heartQueue ?: return false
         if (song.uniqueKey !in session.recommendations || _state.value.currentSong?.uniqueKey != song.uniqueKey) return false
         session.skippedInARow++
-        // The previous item may still be audible if a manual skip failed before replacing it.
-        controller?.pause()
-        if (controller?.currentMediaItem?.mediaId != song.uniqueKey) controller?.clearMediaItems()
-        _state.update { it.copy(isPlaying = false, isBuffering = false, isResolving = false,
+        // A terminally failed item is already silent. Only pause a stream still playing/preparing,
+        // e.g. when a manual skip failed before replacing the previous item.
+        controller?.takeIf { it.isConnected }?.let { mc ->
+            if (mc.playbackState != Player.STATE_IDLE || mc.playerError == null) mc.pause()
+            if (!matchesCurrentSong(mc)) mc.clearMediaItems()
+        }
+        startAfterResolve = false
+        _state.update { it.copy(isPlaying = false, playRequested = false, isBuffering = false, isResolving = false,
             heartNotice = "已跳过暂无完整音源的推荐") }
+        val intentGeneration = playbackIntentGeneration
         if (session.skippedInARow <= 3) scope.launch {
             yield()
-            if (heartQueue === session && _state.value.currentSong?.uniqueKey == song.uniqueKey && !_state.value.isResolving) {
-                advanceHeartQueue(waitForFirstBatch = false)
+            if (intentGeneration == playbackIntentGeneration && heartQueue === session &&
+                _state.value.currentSong?.uniqueKey == song.uniqueKey && !_state.value.isResolving
+            ) {
+                advanceHeartQueue(waitForFirstBatch = false, fromAutoAdvance = true)
             }
         } else {
             session.skippedInARow = 0
@@ -652,17 +1244,25 @@ class PlayerController(
         _state.update { it.copy(sleepTimerEndMs = endMs, statusNotice = "定时关闭已设定：$minutes 分钟后暂停") }
         sleepJob = scope.launch {
             delay(minutes * 60_000L)
-            controller?.pause()
-            persistPlaybackStateAsync()
+            pausePlayback()
             _state.update { it.copy(sleepTimerEndMs = 0L, statusNotice = "睡眠定时器已触发，已暂停播放") }
         }
     }
 
     fun switchCurrentQuality(quality: AudioQuality) {
         val song = _state.value.currentSong ?: return
-        val resumePos = _state.value.positionMs
-        _state.update { it.copy(isResolving = true, statusNotice = "正在切换至 ${quality.label}...") }
-        resolveAndStart(song, quality, startPositionMs = resumePos)
+        invalidatePreloadedNext(clearFromPlayer = true)
+        val st = _state.value
+        val keepPlaying = if (st.isResolving) {
+            startAfterResolve
+        } else {
+            controller?.let {
+                it.isConnected && matchesCurrentSong(it) && it.playerError == null &&
+                    it.playbackState != Player.STATE_IDLE && it.playbackState != Player.STATE_ENDED && wantsPlayback(it)
+            } == true
+        }
+        _state.update { it.copy(isResolving = true, playRequested = keepPlaying, statusNotice = "正在切换至 ${quality.label}...") }
+        resolveAndStart(song, quality, startPositionMs = st.positionMs, playWhenResolved = keepPlaying)
     }
 
     fun replaceCurrentSongWithSource(altSong: Song) {

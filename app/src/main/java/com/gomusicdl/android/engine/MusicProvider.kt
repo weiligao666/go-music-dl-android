@@ -28,6 +28,12 @@ interface MusicProvider {
 
     fun resolveStream(song: Song, quality: AudioQuality = AudioQuality.AUTO): ResolvedStream? = null
 
+    fun resolveStream(
+        song: Song,
+        quality: AudioQuality = AudioQuality.AUTO,
+        forceRefresh: Boolean = false,
+    ): ResolvedStream? = resolveStream(song, quality)
+
     fun getLyrics(song: Song): ParsedLyrics = ParsedLyrics()
 
     fun getPlaylistDetail(playlistId: String): Pair<Playlist, List<Song>>? = null

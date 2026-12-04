@@ -3,7 +3,6 @@ package com.gomusicdl.android.ui.components
 import android.animation.ValueAnimator
 import android.graphics.BitmapFactory
 import android.graphics.ImageDecoder
-import android.graphics.drawable.Animatable2
 import android.graphics.drawable.AnimatedImageDrawable
 import android.graphics.drawable.Drawable
 import android.os.Build
@@ -35,7 +34,6 @@ import com.gomusicdl.android.R
 import com.gomusicdl.android.data.AppAppearanceManager
 import com.gomusicdl.android.model.SplashCoverMode
 import java.io.File
-import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withTimeoutOrNull
 
@@ -65,7 +63,6 @@ fun LaunchSplash(
     }
 
     val splashAlpha = remember(effectiveMode, customSplashPath) { Animatable(1f) }
-    val animationEnded = remember(effectiveMode, customSplashPath) { CompletableDeferred<Unit>() }
 
     val decodedDrawable: Drawable? = remember(effectiveMode, customSplashPath, presetRawRes) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
@@ -126,18 +123,12 @@ fun LaunchSplash(
     }
 
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && decodedDrawable is AnimatedImageDrawable) {
+        // AnimatedImageDrawable posts AnimationCallback dispatch to its handler and reads the
+        // callback list when the runnable runs; unregistering in between throws an NPE inside
+        // the framework. The splash only needs a bounded play time, so no callback is registered.
         DisposableEffect(decodedDrawable) {
             decodedDrawable.repeatCount = 0
-            val callback = object : Animatable2.AnimationCallback() {
-                override fun onAnimationEnd(drawable: Drawable?) {
-                    animationEnded.complete(Unit)
-                }
-            }
-            decodedDrawable.registerAnimationCallback(callback)
-            onDispose {
-                decodedDrawable.unregisterAnimationCallback(callback)
-                decodedDrawable.stop()
-            }
+            onDispose { runCatching { decodedDrawable.stop() } }
         }
     }
 
@@ -147,9 +138,7 @@ fun LaunchSplash(
         withTimeoutOrNull(maxMs) {
             when {
                 isAnimated -> {
-                    withTimeoutOrNull(animTimeout) {
-                        animationEnded.await()
-                    }
+                    delay(animTimeout)
                     delay(FINAL_HOLD_MS)
                 }
                 effectiveMode == SplashCoverMode.CUSTOM -> {
@@ -203,14 +192,14 @@ fun LaunchSplash(
                             addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
                                 override fun onViewAttachedToWindow(v: View) {
                                     v.post {
-                                        if (v.isAttachedToWindow && !decodedDrawable.isRunning && !animationEnded.isCompleted) {
-                                            decodedDrawable.start()
+                                        if (v.isAttachedToWindow && !decodedDrawable.isRunning) {
+                                            runCatching { decodedDrawable.start() }
                                         }
                                     }
                                 }
 
                                 override fun onViewDetachedFromWindow(v: View) {
-                                    decodedDrawable.stop()
+                                    runCatching { decodedDrawable.stop() }
                                 }
                             })
                         }

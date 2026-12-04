@@ -9,6 +9,10 @@ import com.gomusicdl.android.model.DesktopLyricsCardStep
  */
 object DesktopLyricsCycle {
 
+    /** A saved selection is not proof that the system attached the overlay window. */
+    fun visibleStep(requested: DesktopLyricsCardStep, windowAttached: Boolean): DesktopLyricsCardStep =
+        if (windowAttached) requested else DesktopLyricsCardStep.HIDDEN
+
     fun nextStep(current: DesktopLyricsCardStep): DesktopLyricsCardStep = when (current) {
         DesktopLyricsCardStep.HIDDEN -> DesktopLyricsCardStep.SHOWN
         DesktopLyricsCardStep.SHOWN -> DesktopLyricsCardStep.LOCKED
@@ -16,7 +20,10 @@ object DesktopLyricsCycle {
         DesktopLyricsCardStep.UNLOCKED -> DesktopLyricsCardStep.HIDDEN
     }
 
-    fun applyCardTap(current: AppSettings): AppSettings = when (nextStep(current.desktopLyricsCardStep)) {
+    fun applyCardTap(current: AppSettings): AppSettings = withStep(current, nextStep(current.desktopLyricsCardStep))
+
+    /** Sets the exact result of a card action, not an inferred settings change. */
+    fun withStep(current: AppSettings, step: DesktopLyricsCardStep): AppSettings = when (step) {
         DesktopLyricsCardStep.SHOWN -> current.copy(
             desktopLyricsEnabled = true,
             desktopLyricsLocked = false,
