@@ -995,6 +995,7 @@ class AppViewModel : ViewModel() {
         val splashMode = when (preset) {
             AppIconPreset.GIRL -> SplashCoverMode.GIRL
             AppIconPreset.BOY -> SplashCoverMode.BOY
+            AppIconPreset.CLASSIC -> repository.settings.value.splashCoverMode
         }
         val iconChanged = _ui.value.activeLauncherIcon != preset
         repository.updateSettings {
@@ -1061,7 +1062,7 @@ class AppViewModel : ViewModel() {
                 AppAppearanceManager.clearCustomSplash(app)
             }
             val fallback = when (repository.settings.value.appIconPreset) {
-                AppIconPreset.GIRL -> SplashCoverMode.GIRL
+                AppIconPreset.GIRL, AppIconPreset.CLASSIC -> SplashCoverMode.GIRL
                 AppIconPreset.BOY -> SplashCoverMode.BOY
             }
             repository.updateSettings {

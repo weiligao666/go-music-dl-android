@@ -546,15 +546,56 @@ fun SettingsScreen(
                     HorizontalDivider(thickness = 0.5.dp)
 
                     // Independent Desktop Icon selector
-                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text("桌面图标（单独切换）", style = MaterialTheme.typography.labelLarge)
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
                             AppIconPreset.entries.forEach { preset ->
-                                FilterChip(
-                                    selected = settings.appIconPreset == preset,
-                                    onClick = { vm.selectAppIcon(preset) },
-                                    label = { Text(preset.label) },
-                                )
+                                val selected = settings.appIconPreset == preset
+                                val previewRes = when (preset) {
+                                    AppIconPreset.GIRL -> R.drawable.ic_preview_girl
+                                    AppIconPreset.BOY -> R.drawable.ic_preview_boy
+                                    AppIconPreset.CLASSIC -> R.drawable.ic_preview_classic
+                                }
+                                Surface(
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = if (selected) {
+                                        MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f)
+                                    } else {
+                                        MaterialTheme.colorScheme.surfaceContainerHigh
+                                    },
+                                    border = BorderStroke(
+                                        width = if (selected) 2.dp else 1.dp,
+                                        color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant,
+                                    ),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .clickable { vm.selectAppIcon(preset) },
+                                ) {
+                                    Column(
+                                        modifier = Modifier.padding(vertical = 8.dp, horizontal = 6.dp),
+                                        horizontalAlignment = Alignment.CenterHorizontally,
+                                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                                    ) {
+                                        Image(
+                                            painter = painterResource(id = previewRes),
+                                            contentDescription = preset.label,
+                                            contentScale = ContentScale.Crop,
+                                            modifier = Modifier
+                                                .size(44.dp)
+                                                .clip(RoundedCornerShape(11.dp)),
+                                        )
+                                        Text(
+                                            text = preset.label,
+                                            style = MaterialTheme.typography.labelMedium,
+                                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                }
                             }
                         }
                         Text(

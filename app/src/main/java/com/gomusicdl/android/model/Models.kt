@@ -445,7 +445,8 @@ enum class ThemeMode(val value: String, val label: String) {
 
 enum class AppIconPreset(val value: String, val label: String, val aliasClassName: String) {
     GIRL("girl", "猫耳少女", "com.gomusicdl.android.LauncherGirl"),
-    BOY("boy", "猫耳少年", "com.gomusicdl.android.LauncherBoy");
+    BOY("boy", "猫耳少年", "com.gomusicdl.android.LauncherBoy"),
+    CLASSIC("classic", "经典耳机", "com.gomusicdl.android.LauncherClassic");
 
     companion object {
         fun fromValue(v: String?): AppIconPreset = entries.firstOrNull { it.value == v } ?: GIRL

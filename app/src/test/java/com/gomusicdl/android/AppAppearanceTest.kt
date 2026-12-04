@@ -13,6 +13,7 @@ class AppAppearanceTest {
     fun parsesPresetsAndFallsBackSafely() {
         assertEquals(AppIconPreset.GIRL, AppIconPreset.fromValue("girl"))
         assertEquals(AppIconPreset.BOY, AppIconPreset.fromValue("boy"))
+        assertEquals(AppIconPreset.CLASSIC, AppIconPreset.fromValue("classic"))
         assertEquals(AppIconPreset.GIRL, AppIconPreset.fromValue("unknown"))
         assertEquals(AppIconPreset.GIRL, AppIconPreset.fromValue(null))
 
