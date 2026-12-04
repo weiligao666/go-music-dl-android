@@ -456,7 +456,7 @@ class AppViewModel : ViewModel() {
                             it.copy(
                                 isDiscoverLoading = false,
                                 userPlaylists = emptyList(),
-                                discoverMessage = "请先在「设置 -> 账号中心」扫码或粘贴 ${source.displayName} Cookie",
+                                discoverMessage = "请先在「设置 -> 多平台账号登录」登录 ${source.displayName} 账号",
                             )
                         }
                         return@launch
@@ -846,11 +846,27 @@ class AppViewModel : ViewModel() {
         _ui.update { it.copy(songForSwitchSource = null, alternativeSources = emptyList()) }
     }
 
-    // --- Accounts & QR Login ---
+    // --- Accounts, WebView Login & QR Login ---
     fun saveCookie(sourceId: String, cookie: String) {
         repository.setCookie(sourceId, cookie)
         aggregator.updateCookie(sourceId, cookie)
-        showToast(if (cookie.isBlank()) "已清除 Cookie" else "Cookie 已保存")
+        val src = MusicSource.fromId(sourceId)
+        val label = src?.displayName ?: sourceId
+        showToast(if (cookie.isBlank()) "已退出 $label 账号" else "$label 登录凭证已保存")
+        if (_ui.value.discoverSubTab == DiscoverSubTab.USER_PLAYLISTS && _ui.value.discoverSource.id == sourceId) {
+            loadDiscoverData(_ui.value.discoverSource, DiscoverSubTab.USER_PLAYLISTS)
+        }
+    }
+
+    fun onWebLoginSuccess(sourceId: String, cookie: String) {
+        if (cookie.isBlank()) return
+        repository.setCookie(sourceId, cookie)
+        aggregator.updateCookie(sourceId, cookie)
+        val src = MusicSource.fromId(sourceId)
+        showToast("${src?.displayName ?: sourceId} 网页登录成功！")
+        if (_ui.value.discoverSubTab == DiscoverSubTab.USER_PLAYLISTS && _ui.value.discoverSource.id == sourceId) {
+            loadDiscoverData(_ui.value.discoverSource, DiscoverSubTab.USER_PLAYLISTS)
+        }
     }
 
     fun startQrLogin(source: MusicSource) {

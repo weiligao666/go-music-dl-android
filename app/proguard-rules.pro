@@ -1,6 +1,7 @@
 # Keep application entry points & Android components
 -keep public class com.gomusicdl.android.GoMusicApp { *; }
 -keep public class com.gomusicdl.android.MainActivity { *; }
+-keep public class com.gomusicdl.android.ui.WebLoginActivity { *; }
 -keep public class com.gomusicdl.android.player.MusicPlaybackService { *; }
 -keep public class com.gomusicdl.android.player.DesktopLyricsService { *; }
 -keep public class com.gomusicdl.android.data.DownloadForegroundService { *; }

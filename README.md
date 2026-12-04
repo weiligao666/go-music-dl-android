@@ -1,4 +1,4 @@
-# Go Music Android (v1.5.6)
+# Go Music Android (v1.5.7)
 
 基于 Windows 桌面端 `music-dl-desktop.exe`（`go-music-dl v1.0.15` + `music-lib`）核心协议与功能架构，使用 **Kotlin + Jetpack Compose + Material 3 + Media3 (ExoPlayer)** 原生构建的 Android 手机端多平台音乐搜索、试听与下载软件。
 
@@ -48,9 +48,9 @@
    - 封面主色调动态提取 + 柔和模糊氛围背景（Android 12+ 实时高斯模糊 + 全版本双色渐变过渡）。
    - 支持 **卡拉 OK 逐字推进歌词**（60ms 高频流畅刷新）与双语对照。
    - 搜索结果（单曲/歌单/专辑）与发现页分类歌单均支持全平台多页上拉无限加载。
-6. **12 平台曲库直连与账号中心**：
+6. **12 平台曲库直连与手机端内置网页登录**：
    - 网易云、QQ、酷狗、酷我、咪咕、Bilibili、汽水、5sing、千千、Jamendo、JOOX、Apple Music。
-   - 支持短链自动跳转解析、其他 App 分享直达、二维码扫码登录（网易云/QQ/酷狗/B站）、WebDAV 流式同步。
+   - **v1.5.7 新增全平台内置「网页登录」**：在 **设置 → 多平台账号登录** 点击「登录」即可在内置 WebView 中通过手机号验证码、账密或拉起本机 QQ/微信快捷授权完成登录，登录成功后自动读取并保存登录态（含 `HttpOnly` Cookie）并关闭页面，自动拦截音乐客户端劫持跳转与下载弹窗，同时保留扫码与手动 Cookie 入口；支持短链自动跳转解析、其他 App 分享直达与 WebDAV 流式同步。
 
 ## 从源码构建
 环境要求：JDK 17+（推荐 21）、Android SDK Platform 36.1、Build Tools 36.1.0、Gradle 9.5.1。

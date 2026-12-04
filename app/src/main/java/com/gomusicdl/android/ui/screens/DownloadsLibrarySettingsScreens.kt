@@ -22,6 +22,8 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Login
+import androidx.compose.material.icons.automirrored.filled.Logout
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Cancel
 import androidx.compose.material.icons.filled.CheckCircle
@@ -33,6 +35,7 @@ import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Key
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.QrCode2
@@ -43,6 +46,8 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
@@ -410,6 +415,7 @@ fun SettingsScreen(
     onSetDesktopLyrics: (Boolean) -> Unit,
     onPickCustomSplash: () -> Unit,
     onPreviewSplash: () -> Unit,
+    onWebLogin: (MusicSource) -> Unit,
     vm: AppViewModel,
 ) {
     val overlay by DesktopLyricsService.overlayState.collectAsStateWithLifecycle()
@@ -645,14 +651,19 @@ fun SettingsScreen(
             }
         }
 
-        // 1. Account & QR Login Center
+        // 1. Account & WebView Login Center
         item {
             Card(shape = RoundedCornerShape(14.dp), modifier = Modifier.fillMaxWidth()) {
                 Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("多平台账号与扫码登录", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-                    Text("登录账号可解锁无损/母带音质及同步平台个人歌单。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text("多平台账号登录", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                    Text(
+                        "点击「登录」在应用内打开官方页面（支持手机验证码 / 密码 / QQ 微信快捷授权），成功后自动保存登录态；不登录也可用基础曲库。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                     MusicSource.onlineSources.forEach { src ->
                         val loggedIn = !cookies[src.id].isNullOrBlank()
+                        var menuExpanded by remember(src.id) { mutableStateOf(false) }
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -664,25 +675,81 @@ fun SettingsScreen(
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(src.displayName, fontWeight = FontWeight.Medium, fontSize = 14.sp)
                                 Text(
-                                    text = if (loggedIn) "已配置 Cookie" else "未登录（免登录可用基础曲库）",
+                                    text = if (loggedIn) "已登录（点击右侧可重登或退出）" else "未登录（免登录可用基础曲库）",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = if (loggedIn) Color(0xFF16A34A) else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
                                 )
                             }
-                            if (src.supportsQrLogin) {
-                                TextButton(onClick = { vm.startQrLogin(src) }) {
-                                    Icon(Icons.Default.QrCode2, null, modifier = Modifier.size(16.dp))
-                                    Spacer(Modifier.width(3.dp))
-                                    Text("扫码", fontSize = 12.sp)
+                            Spacer(Modifier.width(6.dp))
+                            if (loggedIn) {
+                                OutlinedButton(
+                                    onClick = { onWebLogin(src) },
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                                    modifier = Modifier.height(34.dp),
+                                ) {
+                                    Text("重登", fontSize = 12.sp)
+                                }
+                            } else {
+                                FilledTonalButton(
+                                    onClick = { onWebLogin(src) },
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                                    modifier = Modifier.height(34.dp),
+                                ) {
+                                    Icon(Icons.AutoMirrored.Filled.Login, null, modifier = Modifier.size(15.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("登录", fontSize = 12.sp)
                                 }
                             }
-                            TextButton(onClick = {
-                                cookieInput = cookies[src.id].orEmpty()
-                                cookieEditSource = src
-                            }) {
-                                Icon(Icons.Default.Key, null, modifier = Modifier.size(16.dp))
-                                Spacer(Modifier.width(3.dp))
-                                Text("Cookie", fontSize = 12.sp)
+                            Box {
+                                IconButton(
+                                    onClick = { menuExpanded = true },
+                                    modifier = Modifier.size(34.dp),
+                                ) {
+                                    Icon(Icons.Default.MoreVert, contentDescription = "${src.displayName}更多登录方式", modifier = Modifier.size(18.dp))
+                                }
+                                DropdownMenu(
+                                    expanded = menuExpanded,
+                                    onDismissRequest = { menuExpanded = false },
+                                ) {
+                                    if (src.supportsQrLogin) {
+                                        DropdownMenuItem(
+                                            text = { Text("扫码登录") },
+                                            leadingIcon = { Icon(Icons.Default.QrCode2, null, modifier = Modifier.size(18.dp)) },
+                                            onClick = {
+                                                menuExpanded = false
+                                                vm.startQrLogin(src)
+                                            },
+                                        )
+                                    }
+                                    DropdownMenuItem(
+                                        text = { Text("手动设置 Cookie") },
+                                        leadingIcon = { Icon(Icons.Default.Key, null, modifier = Modifier.size(18.dp)) },
+                                        onClick = {
+                                            menuExpanded = false
+                                            cookieInput = cookies[src.id].orEmpty()
+                                            cookieEditSource = src
+                                        },
+                                    )
+                                    if (loggedIn) {
+                                        DropdownMenuItem(
+                                            text = { Text("退出登录", color = MaterialTheme.colorScheme.error) },
+                                            leadingIcon = {
+                                                Icon(
+                                                    Icons.AutoMirrored.Filled.Logout,
+                                                    null,
+                                                    modifier = Modifier.size(18.dp),
+                                                    tint = MaterialTheme.colorScheme.error,
+                                                )
+                                            },
+                                            onClick = {
+                                                menuExpanded = false
+                                                vm.saveCookie(src.id, "")
+                                            },
+                                        )
+                                    }
+                                }
                             }
                         }
                     }

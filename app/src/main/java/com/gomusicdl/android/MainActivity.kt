@@ -43,8 +43,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import com.gomusicdl.android.data.AppAppearanceManager
+import com.gomusicdl.android.model.MusicSource
 import com.gomusicdl.android.player.DesktopLyricsPermissionActivity
 import com.gomusicdl.android.ui.AppViewModel
+import com.gomusicdl.android.ui.WebLoginActivity
 import com.gomusicdl.android.ui.components.AddToCollectionDialog
 import com.gomusicdl.android.ui.components.LaunchSplash
 import com.gomusicdl.android.ui.components.MiniPlayerBar
@@ -79,6 +81,19 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private val webLoginLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == RESULT_OK) {
+            val data = result.data ?: return@registerForActivityResult
+            val sourceId = data.getStringExtra(WebLoginActivity.EXTRA_SOURCE_ID).orEmpty()
+            val cookie = data.getStringExtra(WebLoginActivity.EXTRA_COOKIE).orEmpty()
+            if (sourceId.isNotBlank() && cookie.isNotBlank()) {
+                vm.onWebLoginSuccess(sourceId, cookie)
+            }
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         requestRuntimePermissions()
@@ -97,6 +112,9 @@ class MainActivity : ComponentActivity() {
                         onPreviewSplash = {
                             splashSeq++
                             splashVisible = true
+                        },
+                        onWebLogin = { source ->
+                            webLoginLauncher.launch(WebLoginActivity.intent(this@MainActivity, source))
                         },
                     )
                     if (splashVisible) {
@@ -173,6 +191,7 @@ private fun GoMusicRoot(
     vm: AppViewModel,
     onPickCustomSplash: () -> Unit,
     onPreviewSplash: () -> Unit,
+    onWebLogin: (MusicSource) -> Unit,
 ) {
     val ui by vm.ui.collectAsState()
     val context = LocalContext.current
@@ -302,6 +321,7 @@ private fun GoMusicRoot(
                         },
                         onPickCustomSplash = onPickCustomSplash,
                         onPreviewSplash = onPreviewSplash,
+                        onWebLogin = onWebLogin,
                         vm = vm,
                     )
                 }

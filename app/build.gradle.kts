@@ -18,8 +18,8 @@ android {
         applicationId = "com.gomusicdl.android"
         minSdk = 26
         targetSdk = 34
-        versionCode = 14
-        versionName = "1.5.6"
+        versionCode = 16
+        versionName = "1.5.7"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
