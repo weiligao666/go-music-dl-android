@@ -240,11 +240,17 @@ class KuwoProvider(initialCookie: String = "") : MusicProvider {
     }
 
     override fun getPlaylistDetail(playlistId: String): Pair<Playlist, List<Song>>? {
-        val url = "http://nplserver.kuwo.cn/pl.svc?op=getlistinfo&pid=$playlistId&pn=0&rn=200&encode=utf8&keyset=pl2012&identity=kuwo&pcmp4=1&vipver=1&newver=1"
+        val (uid, sid) = extractUidAndSid()
+        val authQuery = buildString {
+            if (uid.isNotEmpty()) append("&uid=").append(HttpClientFactory.urlEncode(uid))
+            if (sid.isNotEmpty()) append("&sid=").append(HttpClientFactory.urlEncode(sid))
+        }
+        val url = "http://nplserver.kuwo.cn/pl.svc?op=getlistinfo&pid=$playlistId&pn=0&rn=200&encode=utf8&keyset=pl2012&identity=kuwo&pcmp4=1&vipver=1&newver=1$authQuery"
         val obj = JSONObject(HttpClientFactory.getString(url, headers = headers(), randomIp = true))
-        val arr = obj.optJSONArray("musiclist") ?: return null
+        val arr = obj.optJSONArray("musiclist")
+        if (arr == null && !obj.has("title") && !obj.has("id")) return null
         val songs = mutableListOf<Song>()
-        arr.forEachObject { item ->
+        arr?.forEachObject { item ->
             val rid = item.str("id")
             if (rid.isEmpty()) return@forEachObject
             songs.add(
@@ -264,8 +270,8 @@ class KuwoProvider(initialCookie: String = "") : MusicProvider {
         val pl = Playlist(
             id = playlistId,
             name = HttpClientFactory.htmlUnescape(obj.str("title").ifEmpty { "酷我歌单 $playlistId" }),
-            cover = normalizeKuwoImage(obj.str("pic")),
-            trackCount = obj.str("total").toIntOrNull() ?: songs.size,
+            cover = normalizeKuwoImage(obj.str("pic")).ifBlank { songs.firstOrNull()?.cover.orEmpty() },
+            trackCount = obj.str("total").toIntOrNull()?.takeIf { it > 0 } ?: songs.size,
             playCount = obj.str("playnum").toLongOrNull() ?: 0L,
             creator = HttpClientFactory.htmlUnescape(obj.str("uname")),
             description = HttpClientFactory.htmlUnescape(obj.str("info")),
@@ -273,6 +279,73 @@ class KuwoProvider(initialCookie: String = "") : MusicProvider {
             link = "http://www.kuwo.cn/playlist_detail/$playlistId",
         )
         return pl to songs
+    }
+
+    override fun getUserPlaylists(page: Int, limit: Int): List<Playlist> {
+        val (uid, sid) = extractUidAndSid()
+        if (uid.isEmpty()) return emptyList()
+        val pn = (page - 1).coerceAtLeast(0)
+        val rn = limit.coerceIn(1, 50)
+        val sidQuery = if (sid.isNotEmpty()) "&sid=${HttpClientFactory.urlEncode(sid)}" else ""
+        val ops = listOf("getlistbyuid", "getuserlist")
+        for (op in ops) {
+            val url = "http://nplserver.kuwo.cn/pl.svc?op=$op&uid=${HttpClientFactory.urlEncode(uid)}$sidQuery&pn=$pn&rn=$rn&encode=utf8&keyset=pl2012&identity=kuwo&newver=1"
+            val parsed = runCatching {
+                val raw = HttpClientFactory.getString(url, headers = headers(), randomIp = true)
+                parseKuwoUserPlaylistsJson(raw, uid)
+            }.getOrDefault(emptyList())
+            if (parsed.isNotEmpty()) return parsed
+        }
+        return emptyList()
+    }
+
+    private fun extractUidAndSid(): Pair<String, String> {
+        val map = HttpClientFactory.parseCookieMap(cookie)
+        val uid = listOf(map["userid"], map["uid"])
+            .firstOrNull { !it.isNullOrBlank() && it.trim() != "0" }
+            ?.trim()
+            .orEmpty()
+        val sid = listOf(map["websid"], map["sid"], map["token"], map["t3"])
+            .firstOrNull { !it.isNullOrBlank() && !it.equals("null", ignoreCase = true) }
+            ?.trim()
+            .orEmpty()
+        return uid to sid
+    }
+
+    internal fun parseKuwoUserPlaylistsJson(raw: String, uid: String): List<Playlist> {
+        val trimmed = raw.trim()
+        if (!trimmed.startsWith("{")) return emptyList()
+        val arr = JSONObject(trimmed).optJSONArray("plist") ?: return emptyList()
+        val out = mutableListOf<Playlist>()
+        val skippedTypes = setOf("RADIO", "ORDER", "TAG", "ARTIST", "ALBUM", "USER", "PC_DEFAULT", "MOBI_DEFAULT")
+        arr.forEachObject { item ->
+            if (item.optInt("hidden", 0) == 1) return@forEachObject
+            val type = item.str("type").uppercase()
+            if (type in skippedTypes) return@forEachObject
+            val id = item.optLong("id").takeIf { it > 0L }?.toString()
+                ?: item.str("id").takeIf { it.isNotEmpty() && it != "0" }
+                ?: return@forEachObject
+            val rawTitle = HttpClientFactory.htmlUnescape(item.str("title"))
+            val title = when {
+                rawTitle.isNotBlank() -> rawTitle
+                type == "MYFAVORITE" -> "我喜欢听"
+                else -> return@forEachObject
+            }
+            out.add(
+                Playlist(
+                    id = id,
+                    name = title,
+                    cover = normalizeKuwoImage(item.str("pic")),
+                    trackCount = item.optInt("musicnum"),
+                    playCount = item.optLong("playnum"),
+                    creator = if (type == "MYFAVORITE") "酷我我喜欢" else "酷我账号 ($uid)",
+                    description = HttpClientFactory.htmlUnescape(item.str("info")),
+                    source = source.id,
+                    link = "http://www.kuwo.cn/playlist_detail/$id",
+                )
+            )
+        }
+        return out.distinctBy { it.id }
     }
 
     override fun getAlbumDetail(albumId: String): Pair<Playlist, List<Song>>? {

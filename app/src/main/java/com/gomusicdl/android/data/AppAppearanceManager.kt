@@ -1,25 +1,119 @@
 package com.gomusicdl.android.data
 
+import android.app.Activity
+import android.app.ActivityManager
 import android.content.ComponentName
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.BitmapFactory
 import android.graphics.ImageDecoder
 import android.net.Uri
 import android.os.Build
 import android.webkit.MimeTypeMap
+import androidx.core.content.pm.ShortcutInfoCompat
+import androidx.core.content.pm.ShortcutManagerCompat
+import androidx.core.graphics.drawable.IconCompat
+import com.gomusicdl.android.MainActivity
+import com.gomusicdl.android.R
 import com.gomusicdl.android.model.AppIconPreset
+import com.gomusicdl.android.model.AppSettings
 import com.gomusicdl.android.model.SplashCoverMode
 import java.io.File
 
+enum class PinShortcutResult {
+    REQUESTED,
+    NOT_SUPPORTED,
+    FAILED,
+}
+
 /**
- * Manages launcher icon alias switching and user-selected custom splash media storage.
+ * Manages launcher icon alias switching, custom display name / recents label,
+ * pinned custom-name desktop shortcuts, and user-selected custom splash media storage.
  */
 object AppAppearanceManager {
 
     private const val APPEARANCE_DIR = "appearance"
     private const val CUSTOM_SPLASH_PREFIX = "custom_splash_"
     private const val MAX_CUSTOM_SPLASH_BYTES = 15L * 1024L * 1024L
+    const val MAX_APP_NAME_LENGTH = 24
+
+    fun normalizeAppDisplayName(raw: String): String {
+        val cleaned = raw
+            .replace(Regex("[\\r\\n\\t]+"), " ")
+            .replace(Regex(" {2,}"), " ")
+            .trim()
+            .take(MAX_APP_NAME_LENGTH)
+            .trim()
+        return if (cleaned.equals(AppSettings.DEFAULT_APP_NAME, ignoreCase = false)) "" else cleaned
+    }
+
+    fun resolveEffectiveAppName(customName: String): String {
+        val normalized = normalizeAppDisplayName(customName)
+        return normalized.ifBlank { AppSettings.DEFAULT_APP_NAME }
+    }
+
+    fun iconResForPreset(preset: AppIconPreset): Int = when (preset) {
+        AppIconPreset.GIRL -> R.mipmap.ic_launcher
+        AppIconPreset.BOY -> R.mipmap.ic_launcher_boy
+        AppIconPreset.CLASSIC -> R.mipmap.ic_launcher_classic
+    }
+
+    fun applyTaskDescription(activity: Activity, appName: String, iconPreset: AppIconPreset) {
+        val label = resolveEffectiveAppName(appName)
+        val iconRes = iconResForPreset(iconPreset)
+        runCatching {
+            val desc = when {
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU -> {
+                    ActivityManager.TaskDescription.Builder()
+                        .setLabel(label)
+                        .setIcon(iconRes)
+                        .build()
+                }
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.P -> {
+                    @Suppress("DEPRECATION")
+                    ActivityManager.TaskDescription(label, iconRes)
+                }
+                else -> {
+                    val bmp = BitmapFactory.decodeResource(activity.resources, iconRes)
+                    @Suppress("DEPRECATION")
+                    ActivityManager.TaskDescription(label, bmp)
+                }
+            }
+            activity.setTaskDescription(desc)
+        }
+    }
+
+    fun pinCustomLauncherShortcut(
+        context: Context,
+        customName: String,
+        iconPreset: AppIconPreset,
+    ): PinShortcutResult {
+        val appContext = context.applicationContext
+        if (!ShortcutManagerCompat.isRequestPinShortcutSupported(appContext)) {
+            return PinShortcutResult.NOT_SUPPORTED
+        }
+        val label = resolveEffectiveAppName(customName)
+        return runCatching {
+            val launchIntent = Intent(appContext, MainActivity::class.java).apply {
+                action = Intent.ACTION_MAIN
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+            }
+            val shortcutId = "gomusic_custom_${iconPreset.value}_${System.currentTimeMillis()}"
+            val icon = IconCompat.createWithResource(appContext, iconResForPreset(iconPreset))
+            val info = ShortcutInfoCompat.Builder(appContext, shortcutId)
+                .setShortLabel(label)
+                .setLongLabel(label)
+                .setIcon(icon)
+                .setIntent(launchIntent)
+                .build()
+            if (ShortcutManagerCompat.requestPinShortcut(appContext, info, null)) {
+                PinShortcutResult.REQUESTED
+            } else {
+                PinShortcutResult.NOT_SUPPORTED
+            }
+        }.getOrDefault(PinShortcutResult.FAILED)
+    }
 
     fun isAliasEnabled(context: Context, preset: AppIconPreset): Boolean {
         val pm = context.packageManager

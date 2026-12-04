@@ -36,6 +36,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Sort
+import androidx.compose.material.icons.filled.AddLink
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CheckBox
 import androidx.compose.material.icons.filled.Clear
@@ -46,8 +47,11 @@ import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.PlaylistAdd
+import androidx.compose.material.icons.filled.QrCode2
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.VerticalAlignTop
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -306,7 +310,7 @@ fun SearchScreen(
                             style = MaterialTheme.typography.bodyMedium,
                         )
                         Text(
-                            text = "可粘贴网易云、QQ、酷狗、酷我、咪咕、B站或汽水的歌曲及歌单分享链接，也可从其他应用直接分享到 Go Music。",
+                            text = "可粘贴网易云、QQ、酷狗、酷我、咪咕、B站或汽水的歌曲及歌单分享链接，也可从其他应用直接分享到 ${settings.effectiveAppName}。",
                             color = colors.onSecondaryContainer,
                             style = MaterialTheme.typography.bodyMedium,
                         )
@@ -396,11 +400,78 @@ private val DiscoverSources = listOf(
 @Composable
 fun DiscoverScreen(
     ui: MainUiState,
+    cookies: Map<String, String>,
+    onWebLogin: (MusicSource) -> Unit,
     vm: AppViewModel,
+    brandName: String = "Go Music",
 ) {
     val colors = MaterialTheme.colorScheme
     val source = ui.discoverSource
     val subTab = ui.discoverSubTab
+    val isUserPlaylistsTab = subTab == DiscoverSubTab.USER_PLAYLISTS
+    val hasSourceCookie = !cookies[source.id].isNullOrBlank()
+    var showBindDialog by remember { mutableStateOf(false) }
+    var bindInput by remember { mutableStateOf("") }
+
+    if (showBindDialog) {
+        val hintText = when (source) {
+            MusicSource.KUWO -> "在酷我 App 把歌单设为公开，复制分享链接（或歌单 ID）粘到下方；支持酷我、酷狗、网易云、QQ 歌单链接。"
+            MusicSource.KUGOU -> "在酷狗 App 复制歌单分享链接（t1.kugou.com / 含 global_collection_id）或歌单 ID 粘到下方，免登录即可绑定。"
+            else -> "粘贴 ${source.displayName}（或酷狗/酷我/网易云/QQ）公开歌单分享链接或歌单 ID，将长期保留在「我的平台歌单」中。"
+        }
+        AlertDialog(
+            onDismissRequest = { if (!ui.isBindingPlaylist) showBindDialog = false },
+            title = { Text("绑定歌单分享链接") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(hintText, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+                    OutlinedTextField(
+                        value = bindInput,
+                        onValueChange = { bindInput = it },
+                        label = { Text("歌单分享链接或歌单 ID") },
+                        placeholder = { Text("粘贴分享文本或 https://...") },
+                        minLines = 2,
+                        maxLines = 4,
+                        enabled = !ui.isBindingPlaylist,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    if (ui.isBindingPlaylist) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                            Text("正在解析歌单信息…", style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = !ui.isBindingPlaylist && bindInput.isNotBlank(),
+                    onClick = {
+                        vm.bindPlaylistFromLink(bindInput, source) { ok ->
+                            if (ok) {
+                                bindInput = ""
+                                showBindDialog = false
+                            }
+                        }
+                    },
+                ) {
+                    Text("绑定")
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    enabled = !ui.isBindingPlaylist,
+                    onClick = { showBindDialog = false },
+                ) {
+                    Text("取消")
+                }
+            },
+        )
+    }
+
     val availableTabs = remember(source) {
         buildList {
             if (source.supportsTopList) add(DiscoverSubTab.TOPLISTS)
@@ -444,7 +515,7 @@ fun DiscoverScreen(
         modifier = Modifier.fillMaxSize(),
     ) {
         item(key = "discover-hero", span = { GridItemSpan(maxLineSpan) }) {
-            DiscoverHero(subtitle = browseSubtitle)
+            DiscoverHero(subtitle = browseSubtitle, brandName = brandName)
         }
         item(key = "discover-sources", span = { GridItemSpan(maxLineSpan) }) {
             Column {
@@ -473,6 +544,61 @@ fun DiscoverScreen(
                     label = { it.label },
                     onSelect = vm::selectDiscoverSubTab,
                 )
+            }
+        }
+        if (isUserPlaylistsTab) {
+            item(key = "discover-user-actions-${source.id}", span = { GridItemSpan(maxLineSpan) }) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        FilledTonalButton(
+                            onClick = { showBindDialog = true },
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                        ) {
+                            Icon(Icons.Default.AddLink, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(5.dp))
+                            Text("绑定歌单链接", fontSize = 13.sp)
+                        }
+                        if (source.supportsQrLogin && (source == MusicSource.KUGOU || !hasSourceCookie)) {
+                            OutlinedButton(
+                                onClick = { vm.startQrLogin(source) },
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                            ) {
+                                Icon(Icons.Default.QrCode2, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("扫码登录", fontSize = 13.sp)
+                            }
+                        } else if (!hasSourceCookie) {
+                            OutlinedButton(
+                                onClick = { onWebLogin(source) },
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                            ) {
+                                Text("去登录", fontSize = 13.sp)
+                            }
+                        }
+                        Spacer(Modifier.weight(1f))
+                        IconButton(onClick = { vm.loadDiscoverData(source, DiscoverSubTab.USER_PLAYLISTS) }) {
+                            Icon(Icons.Default.Refresh, contentDescription = "刷新歌单")
+                        }
+                    }
+                    if (hasContent && ui.discoverMessage.isNotBlank()) {
+                        Surface(
+                            color = colors.secondaryContainer.copy(alpha = 0.65f),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(
+                                text = ui.discoverMessage,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = colors.onSecondaryContainer,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                            )
+                        }
+                    }
+                }
             }
         }
         if (isCategoryTab && categories.isNotEmpty()) {
@@ -505,22 +631,41 @@ fun DiscoverScreen(
             !hasContent -> {
                 item(key = "discover-empty", span = { GridItemSpan(maxLineSpan) }) {
                     val message = ui.discoverMessage.ifBlank {
-                        if (subTab == DiscoverSubTab.USER_PLAYLISTS) "确认已在账号中心登录后，再试一次。"
+                        if (isUserPlaylistsTab) "确认已在账号中心登录后再试，或点上方「绑定歌单链接」直接添加。"
                         else "可重新加载，也可看看其他音乐平台。"
                     }
                     MusicBrowseEmpty(
                         title = "暂无${subTab.label}",
                         message = message,
                         action = {
-                            FilledTonalButton(
-                                onClick = {
-                                    if (isCategoryTab && categories.any { it.id == ui.selectedCategoryId }) {
-                                        vm.selectCategory(ui.selectedCategoryId)
+                            if (isUserPlaylistsTab) {
+                                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    if (source.supportsQrLogin) {
+                                        Button(onClick = { vm.startQrLogin(source) }) {
+                                            Icon(Icons.Default.QrCode2, null, modifier = Modifier.size(16.dp))
+                                            Spacer(Modifier.width(5.dp))
+                                            Text("扫码登录${source.shortName}")
+                                        }
                                     } else {
-                                        vm.loadDiscoverData(source, subTab)
+                                        Button(onClick = { onWebLogin(source) }) {
+                                            Text("登录${source.shortName}账号")
+                                        }
                                     }
-                                },
-                            ) { Text("重新加载") }
+                                    FilledTonalButton(onClick = { showBindDialog = true }) {
+                                        Text("绑定歌单链接")
+                                    }
+                                }
+                            } else {
+                                FilledTonalButton(
+                                    onClick = {
+                                        if (isCategoryTab && categories.any { it.id == ui.selectedCategoryId }) {
+                                            vm.selectCategory(ui.selectedCategoryId)
+                                        } else {
+                                            vm.loadDiscoverData(source, subTab)
+                                        }
+                                    },
+                                ) { Text("重新加载") }
+                            }
                         },
                     )
                 }
@@ -566,11 +711,17 @@ fun DiscoverScreen(
                     key = { "playlist:${it.source}::${it.id}" },
                     span = { GridItemSpan(maxLineSpan) },
                 ) { playlist ->
+                    val isBound = isUserPlaylistsTab && playlist.extra["bound"] == "true"
                     Card(
                         shape = RoundedCornerShape(18.dp),
                         colors = CardDefaults.cardColors(containerColor = colors.surfaceContainerLow),
                     ) {
-                        PlaylistRowCard(playlist = playlist, onClick = { vm.openPlaylistOrAlbum(playlist) })
+                        PlaylistRowCard(
+                            playlist = playlist,
+                            onClick = { vm.openPlaylistOrAlbum(playlist) },
+                            badgeText = if (isBound) "已绑定" else "",
+                            onRemove = if (isBound) ({ vm.removeBoundPlaylist(playlist) }) else null,
+                        )
                     }
                 }
                 if (isCategoryTab) {

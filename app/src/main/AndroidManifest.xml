@@ -10,6 +10,7 @@
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+    <uses-permission android:name="com.android.launcher.permission.INSTALL_SHORTCUT" />
 
     <!-- Local audio scanning & saving -->
     <uses-permission android:name="android.permission.READ_MEDIA_AUDIO" />
@@ -20,11 +21,16 @@
         android:name="android.permission.WRITE_EXTERNAL_STORAGE"
         android:maxSdkVersion="29" />
 
-    <!-- Allow external QQ / WeChat quick-login authorization from in-app WebView -->
+    <!-- Allow external OAuth authorization and QR scan app launch -->
     <queries>
         <package android:name="com.tencent.mobileqq" />
         <package android:name="com.tencent.tim" />
         <package android:name="com.tencent.mm" />
+        <package android:name="com.kugou.android" />
+        <package android:name="com.kugou.android.lite" />
+        <package android:name="com.netease.cloudmusic" />
+        <package android:name="com.tencent.qqmusic" />
+        <package android:name="tv.danmaku.bili" />
         <intent>
             <action android:name="android.intent.action.VIEW" />
             <data android:scheme="wtloginmqq" />

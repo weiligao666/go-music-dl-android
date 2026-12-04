@@ -334,6 +334,7 @@ object CryptoUtils {
 
     const val KUGOU_SIGN_KEY = "NVPh5oo715z5DIWAeQlhMDsWXXQV4hwt"
     const val KUGOU_LITE_SIGN = "LnT6xpN3khm36zse0QzvmgTZ3waWdRSA"
+    const val KUGOU_ANDROID_SIGN = "OIlwieks28dk2k092lksi2UIkp"
     const val KUGOU_LITE_KEY = "185672dd44712f60bb1736df5a377e82"
 
     private val KRC_KEY = byteArrayOf(
@@ -353,13 +354,32 @@ object CryptoUtils {
         return md5Hex(KUGOU_SIGN_KEY + joined + KUGOU_SIGN_KEY)
     }
 
-    fun kugouSignAndroid(params: Map<String, String>, rawBody: String = ""): String {
+    fun kugouSignAndroid(params: Map<String, String>, rawBody: String = "", salt: String = KUGOU_LITE_SIGN): String {
         val joined = params.entries
             .filter { it.key != "signature" }
             .map { "${it.key}=${it.value}" }
             .sorted()
             .joinToString("")
-        return md5Hex(KUGOU_LITE_SIGN + joined + rawBody + KUGOU_LITE_SIGN)
+        return md5Hex(salt + joined + rawBody + salt)
+    }
+
+    fun kugouPlaylistAesEncrypt(plainJson: String): Pair<String, String> {
+        val key = buildString(6) {
+            repeat(6) { append(BASE62[secureRandom.nextInt(BASE62.length)].lowercaseChar()) }
+        }
+        val digest = md5Hex(key)
+        val aesKey = digest.substring(0, 16).toByteArray(Charsets.UTF_8)
+        val aesIv = digest.substring(16, 32).toByteArray(Charsets.UTF_8)
+        val cipherBytes = aesEncryptCbc(plainJson.toByteArray(Charsets.UTF_8), aesKey, aesIv)
+        return key to base64Encode(cipherBytes)
+    }
+
+    fun kugouPlaylistAesDecrypt(rawBytes: ByteArray, key: String): String {
+        val digest = md5Hex(key)
+        val aesKey = digest.substring(0, 16).toByteArray(Charsets.UTF_8)
+        val aesIv = digest.substring(16, 32).toByteArray(Charsets.UTF_8)
+        val plain = aesDecryptCbc(rawBytes, aesKey, aesIv)
+        return String(plain, Charsets.UTF_8)
     }
 
     fun kugouCalculateMid(guid: String): String = BigInteger(1, md5Bytes(guid.toByteArray(Charsets.UTF_8))).toString(10)

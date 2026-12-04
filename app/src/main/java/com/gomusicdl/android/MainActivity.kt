@@ -103,6 +103,13 @@ class MainActivity : ComponentActivity() {
             val settings by vm.repository.settings.collectAsState()
             var splashVisible by rememberSaveable { mutableStateOf(true) }
             var splashSeq by rememberSaveable { mutableIntStateOf(0) }
+            LaunchedEffect(settings.effectiveAppName, settings.appIconPreset) {
+                AppAppearanceManager.applyTaskDescription(
+                    this@MainActivity,
+                    settings.effectiveAppName,
+                    settings.appIconPreset,
+                )
+            }
             GoMusicTheme(themeMode = settings.themeMode) {
                 GoMusicSystemBars(window, splashVisible)
                 Box(Modifier.fillMaxSize()) {
@@ -133,6 +140,8 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        val settings = vm.repository.settings.value
+        AppAppearanceManager.applyTaskDescription(this, settings.effectiveAppName, settings.appIconPreset)
         vm.onAppResumed()
     }
 
@@ -247,6 +256,9 @@ private fun GoMusicRoot(
                             NavigationBarItem(
                                 selected = currentTabIdx == idx,
                                 onClick = {
+                                    if (ui.detailPage != null) {
+                                        vm.closeDetailPage()
+                                    }
                                     currentTabIdx = idx
                                     if (tab == MainTab.SETTINGS) vm.refreshCacheSize()
                                 },
@@ -280,7 +292,13 @@ private fun GoMusicRoot(
                         favorites = favorites,
                         vm = vm,
                     )
-                    MainTab.DISCOVER -> DiscoverScreen(ui = ui, vm = vm)
+                    MainTab.DISCOVER -> DiscoverScreen(
+                        ui = ui,
+                        cookies = cookies,
+                        onWebLogin = onWebLogin,
+                        vm = vm,
+                        brandName = settings.effectiveAppName,
+                    )
                     MainTab.DOWNLOADS -> DownloadsScreen(tasks = downloadTasks, vm = vm)
                     MainTab.LIBRARY -> LibraryScreen(
                         ui = ui,
@@ -396,6 +414,9 @@ private fun GoMusicRoot(
                 state = qrState,
                 onRefresh = { vm.startQrLogin(qrState.source) },
                 onDismiss = vm::closeQrLogin,
+                onSaveAndOpenApp = qrState.bitmap?.let { bmp ->
+                    { vm.saveQrAndOpenApp(qrState.source, bmp) }
+                },
             )
         }
 

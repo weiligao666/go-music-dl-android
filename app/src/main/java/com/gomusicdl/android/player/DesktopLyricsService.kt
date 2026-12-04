@@ -438,7 +438,7 @@ class DesktopLyricsService : Service() {
         if (song == null) {
             lyricsCanvasView?.updateLyricState(
                 activeLine = null,
-                fallbackPrimary = "Go Music · 暂无播放曲目",
+                fallbackPrimary = "${settings.effectiveAppName} · 暂无播放曲目",
                 secondaryText = "点击歌词可拖动位置或展开控制栏",
                 positionMs = 0L,
             )
@@ -596,7 +596,9 @@ class DesktopLyricsService : Service() {
 private class FloatingKaraokeView(context: Context) : View(context) {
 
     private var activeLine: LyricLine? = null
-    private var primaryText: String = "Go Music"
+    private var primaryText: String = runCatching {
+        GoMusicApp.instance.repository.settings.value.effectiveAppName
+    }.getOrDefault("Go Music")
     private var secondaryText: String = ""
     private var positionMs: Long = 0L
 

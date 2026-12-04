@@ -2,6 +2,7 @@ package com.gomusicdl.android
 
 import com.gomusicdl.android.data.AppAppearanceManager
 import com.gomusicdl.android.model.AppIconPreset
+import com.gomusicdl.android.model.AppSettings
 import com.gomusicdl.android.model.SplashCoverMode
 import java.io.File
 import org.junit.Assert.assertEquals
@@ -42,5 +43,23 @@ class AppAppearanceTest {
         } finally {
             tmp.delete()
         }
+    }
+
+    @Test
+    fun normalizesAndResolvesCustomAppDisplayName() {
+        assertEquals("", AppAppearanceManager.normalizeAppDisplayName(""))
+        assertEquals("", AppAppearanceManager.normalizeAppDisplayName("   "))
+        assertEquals("", AppAppearanceManager.normalizeAppDisplayName("Go Music"))
+        assertEquals("云听音乐", AppAppearanceManager.normalizeAppDisplayName("  云听音乐 \n "))
+        assertEquals("我的 随身听", AppAppearanceManager.normalizeAppDisplayName("我的\t  随身听"))
+        assertEquals(
+            AppAppearanceManager.MAX_APP_NAME_LENGTH,
+            AppAppearanceManager.normalizeAppDisplayName("A".repeat(40)).length,
+        )
+
+        assertEquals("Go Music", AppAppearanceManager.resolveEffectiveAppName(""))
+        assertEquals("云听音乐", AppAppearanceManager.resolveEffectiveAppName("云听音乐"))
+        assertEquals("Go Music", AppSettings().effectiveAppName)
+        assertEquals("私人点歌台", AppSettings(customAppName = "私人点歌台").effectiveAppName)
     }
 }

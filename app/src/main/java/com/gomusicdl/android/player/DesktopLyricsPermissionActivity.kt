@@ -49,6 +49,7 @@ class DesktopLyricsPermissionActivity : ComponentActivity() {
                     notificationsAllowed = notificationsAllowed,
                     triedOverlaySettings = triedOverlaySettings,
                     activationFailed = activationFailed,
+                    appDisplayName = settings.effectiveAppName,
                     onOverlaySettings = {
                         enableOnGrant = true
                         triedOverlaySettings = true

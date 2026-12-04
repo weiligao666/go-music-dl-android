@@ -283,7 +283,8 @@ class MusicAggregator {
         if (targetUrl.startsWith("http") &&
             (targetUrl.contains("163cn.tv") || targetUrl.contains("b23.tv") ||
                 targetUrl.contains("c6.y.qq.com") || targetUrl.contains("qishui.douyin.com/s/") ||
-                targetUrl.contains("t1.kugou.com"))
+                Regex("https?://t\\d*\\.kugou\\.com/", RegexOption.IGNORE_CASE).containsMatchIn(targetUrl) ||
+                Regex("https?://[tcs]\\.kuwo\\.cn/", RegexOption.IGNORE_CASE).containsMatchIn(targetUrl))
         ) {
             targetUrl = resolveRedirectUrl(targetUrl) ?: targetUrl
         }
@@ -334,9 +335,9 @@ class MusicAggregator {
         }
 
         if (targetUrl.contains("kugou.com")) {
-            Regex("special/single/(\\d+)").find(targetUrl)?.groupValues?.get(1)?.let { sid ->
-                return@withContext providers[MusicSource.KUGOU]?.getPlaylistDetail(sid)?.let {
-                    ParsedLinkResult.TrackCollection(it.first, it.second)
+            extractKugouPlaylistIdFromUrl(targetUrl)?.let { pid ->
+                providers[MusicSource.KUGOU]?.getPlaylistDetail(pid)?.let {
+                    return@withContext ParsedLinkResult.TrackCollection(it.first, it.second)
                 }
             }
             Regex("album/(\\d+)").find(targetUrl)?.groupValues?.get(1)?.let { aid ->
@@ -347,10 +348,18 @@ class MusicAggregator {
             Regex("(?i)hash=([a-f0-9]{32})").find(targetUrl)?.groupValues?.get(1)?.let { h ->
                 return@withContext providers[MusicSource.KUGOU]?.getSongById(h)?.let { ParsedLinkResult.SingleSong(it) }
             }
+            // Kugou mobile App share pages (e.g. t1.kugou.com -> m.kugou.com/share/zlist.html?chain=...)
+            if (targetUrl.startsWith("http")) {
+                extractKugouPlaylistIdFromShareHtml(targetUrl)?.let { pid ->
+                    providers[MusicSource.KUGOU]?.getPlaylistDetail(pid)?.let {
+                        return@withContext ParsedLinkResult.TrackCollection(it.first, it.second)
+                    }
+                }
+            }
         }
 
         if (targetUrl.contains("kuwo.cn")) {
-            Regex("playlist_detail/(\\d+)").find(targetUrl)?.groupValues?.get(1)?.let { pid ->
+            extractKuwoPlaylistIdFromUrl(targetUrl)?.let { pid ->
                 return@withContext providers[MusicSource.KUWO]?.getPlaylistDetail(pid)?.let {
                     ParsedLinkResult.TrackCollection(it.first, it.second)
                 }
@@ -404,14 +413,88 @@ class MusicAggregator {
         null
     }
 
-    private fun resolveRedirectUrl(shortUrl: String): String? {
-        return try {
-            HttpClientFactory.getResponse(shortUrl, okHttp = HttpClientFactory.noRedirectClient).use { resp ->
-                resp.header("Location")
-            }
-        } catch (_: Exception) {
-            null
+    suspend fun parsePlaylistLink(
+        rawInput: String,
+        preferredSource: MusicSource? = null,
+    ): Pair<Playlist, List<Song>>? = withContext(Dispatchers.IO) {
+        val text = rawInput.trim()
+        if (text.isEmpty()) return@withContext null
+
+        val parsed = parseLink(text)
+        if (parsed is ParsedLinkResult.TrackCollection && !parsed.playlist.isAlbum) {
+            return@withContext parsed.playlist to parsed.songs
         }
+
+        // Bare Kugou global_collection_id (e.g. collection_3_1049244401_2005_0)
+        Regex("(collection_\\d+_\\d+_\\d+_\\d+)").find(text)?.groupValues?.get(1)?.let { gcid ->
+            providers[MusicSource.KUGOU]?.getPlaylistDetail(gcid)?.let { return@withContext it }
+        }
+
+        // Bare numeric playlist ID when user binds directly under a chosen platform
+        if (preferredSource != null && text.all { it.isDigit() } && text.length >= 2) {
+            runCatching { providers[preferredSource]?.getPlaylistDetail(text) }.getOrNull()?.let {
+                return@withContext it
+            }
+        }
+
+        null
+    }
+
+    internal fun extractKugouPlaylistIdFromUrl(url: String): String? {
+        Regex("[?&](?:global_collection_id|gcid|global_specialid)=([A-Za-z0-9_]+)", RegexOption.IGNORE_CASE)
+            .find(url)?.groupValues?.get(1)?.let { return it }
+        Regex("special/single/(\\d+)").find(url)?.groupValues?.get(1)?.let { return it }
+        Regex("[?&]specialid=(\\d+)", RegexOption.IGNORE_CASE).find(url)?.groupValues?.get(1)?.let { return it }
+        val uid = Regex("[?&](?:uid|userid|list_create_userid)=(\\d+)", RegexOption.IGNORE_CASE).find(url)?.groupValues?.get(1)
+        val listId = Regex("[?&](?:listid|list_create_listid)=(\\d+)", RegexOption.IGNORE_CASE).find(url)?.groupValues?.get(1)
+        if (!uid.isNullOrBlank() && !listId.isNullOrBlank()) {
+            return "collection_3_${uid}_${listId}_0"
+        }
+        return null
+    }
+
+    internal fun extractKuwoPlaylistIdFromUrl(url: String): String? {
+        Regex("playlist_detail/(\\d+)", RegexOption.IGNORE_CASE).find(url)?.groupValues?.get(1)?.let { return it }
+        Regex("/playlist/(\\d+)", RegexOption.IGNORE_CASE).find(url)?.groupValues?.get(1)?.let { return it }
+        Regex("[?&](?:pid|listid|c_id)=(\\d+)", RegexOption.IGNORE_CASE).find(url)?.groupValues?.get(1)?.let { return it }
+        if (url.contains("playlist", ignoreCase = true) ||
+            url.contains("newh5app", ignoreCase = true) ||
+            url.contains("h5app", ignoreCase = true) ||
+            url.contains("share", ignoreCase = true)
+        ) {
+            Regex("[?&]id=(\\d+)", RegexOption.IGNORE_CASE).find(url)?.groupValues?.get(1)?.let { return it }
+        }
+        return null
+    }
+
+    private fun extractKugouPlaylistIdFromShareHtml(url: String): String? {
+        return runCatching {
+            val html = HttpClientFactory.getString(
+                url,
+                headers = mapOf("User-Agent" to HttpClientFactory.UA_MOBILE_KUGOU),
+                randomIp = true,
+            )
+            Regex("\"(?:global_collection_id|global_specialid|gcid)\"\\s*:\\s*\"([A-Za-z0-9_]+)\"")
+                .find(html)?.groupValues?.get(1)
+                ?: Regex("(collection_\\d+_\\d+_\\d+_\\d+)").find(html)?.groupValues?.get(1)
+                ?: Regex("\"?specialid\"?\\s*[:=]\\s*\"?(\\d{3,})\"?").find(html)?.groupValues?.get(1)
+        }.getOrNull()
+    }
+
+    private fun resolveRedirectUrl(shortUrl: String): String? {
+        var current = shortUrl
+        repeat(3) {
+            val next = try {
+                HttpClientFactory.getResponse(current, okHttp = HttpClientFactory.noRedirectClient).use { resp ->
+                    resp.header("Location")
+                }
+            } catch (_: Exception) {
+                null
+            }
+            if (next.isNullOrBlank() || next == current) return current
+            current = if (next.startsWith("http")) next else current
+        }
+        return current
     }
 
     private fun normalizeTitle(raw: String): String =

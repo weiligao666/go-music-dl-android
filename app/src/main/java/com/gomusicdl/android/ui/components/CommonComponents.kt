@@ -38,6 +38,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -287,6 +288,8 @@ fun SongRow(
 fun PlaylistRowCard(
     playlist: Playlist,
     onClick: () -> Unit,
+    badgeText: String = "",
+    onRemove: (() -> Unit)? = null,
 ) {
     Row(
         modifier = Modifier
@@ -309,6 +312,7 @@ fun PlaylistRowCard(
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 SourcePill(playlist.source)
                 if (playlist.isAlbum) TagPill("专辑", MaterialTheme.colorScheme.primary)
+                if (badgeText.isNotBlank()) TagPill(badgeText, MaterialTheme.colorScheme.tertiary)
                 Text(
                     text = buildString {
                         if (playlist.creator.isNotBlank()) append(playlist.creator)
@@ -321,6 +325,16 @@ fun PlaylistRowCard(
                     overflow = TextOverflow.Ellipsis,
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+        if (onRemove != null) {
+            IconButton(onClick = onRemove, modifier = Modifier.size(36.dp)) {
+                Icon(
+                    imageVector = Icons.Default.Delete,
+                    contentDescription = "移除绑定歌单",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(18.dp),
                 )
             }
         }
@@ -534,7 +548,15 @@ fun QrLoginDialog(
     state: QrLoginUiState,
     onRefresh: () -> Unit,
     onDismiss: () -> Unit,
+    onSaveAndOpenApp: (() -> Unit)? = null,
 ) {
+    val openAppLabel = when (state.source) {
+        MusicSource.KUGOU -> "保存二维码并打开酷狗 App"
+        MusicSource.NETEASE -> "保存二维码并打开网易云"
+        MusicSource.QQ -> "保存二维码并打开 QQ"
+        MusicSource.BILIBILI -> "保存二维码并打开 B 站"
+        else -> "保存二维码到相册"
+    }
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("${state.source.displayName} 扫码登录") },
@@ -542,7 +564,7 @@ fun QrLoginDialog(
             Column(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(12.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 if (state.isLoading) {
                     Box(modifier = Modifier.size(210.dp), contentAlignment = Alignment.Center) {
@@ -568,6 +590,21 @@ fun QrLoginDialog(
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
+                if (!state.isLoading && state.bitmap != null && onSaveAndOpenApp != null) {
+                    FilledTonalButton(
+                        onClick = onSaveAndOpenApp,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Icon(Icons.Default.Download, null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(openAppLabel)
+                    }
+                    Text(
+                        text = "单台手机可存图后在官方 App「扫一扫 → 相册」扫码，授权后切回本软件即自动登录",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
             }
         },
         confirmButton = {

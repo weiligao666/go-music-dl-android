@@ -1,17 +1,27 @@
 package com.gomusicdl.android.ui
 
+import android.content.ContentValues
+import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Canvas
 import android.graphics.Color
+import android.media.MediaScannerConnection
 import android.net.Uri
+import android.os.Build
+import android.os.Environment
 import android.os.PowerManager
+import android.provider.MediaStore
 import android.provider.Settings
+import java.io.File
+import java.io.FileOutputStream
 import androidx.core.app.NotificationManagerCompat
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.gomusicdl.android.GoMusicApp
 import com.gomusicdl.android.data.AppAppearanceManager
 import com.gomusicdl.android.data.LocalMusicScanner
+import com.gomusicdl.android.data.PinShortcutResult
 import com.gomusicdl.android.engine.CryptoUtils
 import com.gomusicdl.android.engine.ParsedLinkResult
 import com.gomusicdl.android.player.AudioCacheManager
@@ -113,6 +123,7 @@ data class MainUiState(
     val selectedCategoryId: String = "",
     val categoryPlaylists: List<Playlist> = emptyList(),
     val userPlaylists: List<Playlist> = emptyList(),
+    val isBindingPlaylist: Boolean = false,
     val discoverMessage: String = "",
 
     // Detail overlay
@@ -150,6 +161,7 @@ class AppViewModel : ViewModel() {
     val ui: StateFlow<MainUiState> = _ui.asStateFlow()
 
     private var qrPollJob: Job? = null
+    private var detailRequestSeq: Long = 0L
 
     init {
         loadDiscoverData(MusicSource.NETEASE, DiscoverSubTab.TOPLISTS)
@@ -451,27 +463,211 @@ class AppViewModel : ViewModel() {
                 }
                 DiscoverSubTab.USER_PLAYLISTS -> {
                     val hasCookie = !repository.cookies.value[source.id].isNullOrBlank()
-                    if (!hasCookie) {
-                        _ui.update {
-                            it.copy(
-                                isDiscoverLoading = false,
-                                userPlaylists = emptyList(),
-                                discoverMessage = "请先在「设置 -> 多平台账号登录」登录 ${source.displayName} 账号",
-                            )
-                        }
-                        return@launch
-                    }
-                    val pls = aggregator.getUserPlaylists(source.id)
+                    val boundForSource = repository.boundPlaylists.value.filter { it.source == source.id }
+                    val remotePls = if (hasCookie) aggregator.getUserPlaylists(source.id) else emptyList()
+                    val merged = mergeUserAndBoundPlaylists(remotePls, boundForSource)
+                    val msg = buildUserPlaylistMessage(source, hasCookie, remotePls.isEmpty(), merged.isEmpty())
                     _ui.update {
                         it.copy(
                             isDiscoverLoading = false,
-                            userPlaylists = pls,
-                            discoverMessage = if (pls.isEmpty()) "未获取到个人歌单，请检查 Cookie 是否有效" else "",
+                            userPlaylists = merged,
+                            discoverMessage = msg,
                         )
                     }
                 }
             }
         }
+    }
+
+    private fun mergeUserAndBoundPlaylists(remote: List<Playlist>, bound: List<Playlist>): List<Playlist> {
+        val seenIds = HashSet<String>()
+        val seenGcids = HashSet<String>()
+        val out = mutableListOf<Playlist>()
+        // Keep bound playlists tagged so users can always unbind them
+        val boundIds = bound.map { it.id }.toSet()
+        remote.forEach { pl ->
+            val gcid = pl.extra["gcid"].orEmpty()
+            val marked = if (pl.id in boundIds || (gcid.isNotEmpty() && gcid in boundIds)) {
+                pl.copy(extra = pl.extra + ("bound" to "true"))
+            } else {
+                pl
+            }
+            if (seenIds.add(marked.id)) {
+                if (gcid.isNotEmpty()) seenGcids.add(gcid)
+                out.add(marked)
+            }
+        }
+        bound.forEach { pl ->
+            val gcid = pl.extra["gcid"].orEmpty().ifBlank { if (pl.id.startsWith("collection_")) pl.id else "" }
+            val duplicateByGcid = gcid.isNotEmpty() && gcid in seenGcids
+            if (!duplicateByGcid && seenIds.add(pl.id)) {
+                out.add(pl.copy(extra = pl.extra + ("bound" to "true")))
+            }
+        }
+        return out
+    }
+
+    private fun buildUserPlaylistMessage(
+        source: MusicSource,
+        hasCookie: Boolean,
+        remoteEmpty: Boolean,
+        mergedEmpty: Boolean,
+    ): String {
+        if (!hasCookie) {
+            return when (source) {
+                MusicSource.KUGOU -> if (mergedEmpty) {
+                    "推荐点击下方「扫码登录酷狗」直拉个人云歌单，也可免登录直接点击「绑定歌单链接」。"
+                } else {
+                    "当前展示已绑定歌单；扫码登录酷狗后可同步拉取账号云歌单。"
+                }
+                MusicSource.KUWO -> if (mergedEmpty) {
+                    "酷我支持账号拉取或免登录绑定歌单分享链接：在酷我 App 将歌单设为公开、复制分享链接粘进来即可。"
+                } else {
+                    "当前展示已绑定歌单；可继续绑定更多公开歌单链接或登录酷我账号尝试直拉。"
+                }
+                else -> if (mergedEmpty) {
+                    "请先登录 ${source.displayName} 账号，或点击上方「绑定歌单链接」免登录添加。"
+                } else {
+                    ""
+                }
+            }
+        }
+        if (remoteEmpty) {
+            return when (source) {
+                MusicSource.KUGOU -> "当前酷狗凭证未拉取到云歌单（网页 Cookie 权限较低，易被拦截），建议使用「扫码登录酷狗」或「绑定歌单链接」。"
+                MusicSource.KUWO -> "酷我账号接口未返回歌单（部分私密歌单受平台限制），请点上方「绑定歌单链接」粘贴公开歌单链接作为兜底。"
+                else -> if (mergedEmpty) "未获取到个人歌单，请检查登录状态是否有效，或尝试「绑定歌单链接」。" else ""
+            }
+        }
+        return ""
+    }
+
+    fun bindPlaylistFromLink(
+        rawInput: String,
+        preferredSource: MusicSource = _ui.value.discoverSource,
+        onComplete: (Boolean) -> Unit = {},
+    ) {
+        val text = rawInput.trim()
+        if (text.isEmpty()) {
+            showToast("请先粘贴歌单分享链接或歌单 ID")
+            onComplete(false)
+            return
+        }
+        _ui.update { it.copy(isBindingPlaylist = true) }
+        viewModelScope.launch {
+            val resolved = aggregator.parsePlaylistLink(text, preferredSource)
+            _ui.update { it.copy(isBindingPlaylist = false) }
+            if (resolved == null) {
+                showToast("未能解析该歌单链接，请确认歌单已设为公开并复制完整分享链接")
+                onComplete(false)
+                return@launch
+            }
+            val (pl, songs) = resolved
+            val saved = pl.copy(
+                trackCount = songs.size.takeIf { it > 0 } ?: pl.trackCount,
+                cover = pl.cover.ifBlank { songs.firstOrNull()?.cover.orEmpty() },
+                extra = pl.extra + ("bound" to "true"),
+            )
+            repository.addBoundPlaylist(saved)
+            val targetSrc = MusicSource.fromId(saved.source)
+            if (targetSrc != null && targetSrc.supportsUserPlaylists) {
+                loadDiscoverData(targetSrc, DiscoverSubTab.USER_PLAYLISTS)
+            } else if (_ui.value.discoverSubTab == DiscoverSubTab.USER_PLAYLISTS) {
+                loadDiscoverData(_ui.value.discoverSource, DiscoverSubTab.USER_PLAYLISTS)
+            }
+            showToast("已绑定「${saved.name}」（共 ${saved.trackCount} 首）")
+            onComplete(true)
+        }
+    }
+
+    fun removeBoundPlaylist(playlist: Playlist) {
+        repository.removeBoundPlaylist(playlist.source, playlist.id)
+        showToast("已移除绑定歌单「${playlist.name}」")
+        if (_ui.value.discoverSubTab == DiscoverSubTab.USER_PLAYLISTS) {
+            loadDiscoverData(_ui.value.discoverSource, DiscoverSubTab.USER_PLAYLISTS)
+        }
+    }
+
+    fun saveQrAndOpenApp(source: MusicSource, bitmap: Bitmap) {
+        viewModelScope.launch {
+            val saved = withContext(Dispatchers.IO) { saveQrBitmapToGallery(source, bitmap) }
+            val launched = launchExternalMusicApp(source)
+            val appName = when (source) {
+                MusicSource.KUGOU -> "酷狗音乐"
+                MusicSource.NETEASE -> "网易云音乐"
+                MusicSource.QQ -> "QQ / QQ 音乐"
+                MusicSource.BILIBILI -> "哔哩哔哩"
+                else -> source.displayName
+            }
+            when {
+                saved && launched -> showToast("二维码已存相册，请在 $appName「扫一扫 → 相册」选图登录")
+                saved && !launched -> showToast("二维码已保存到相册，请手动打开 $appName 扫码登录")
+                !saved && launched -> showToast("保存图片失败，已为你打开 $appName（可截屏后从相册扫码）")
+                else -> showToast("保存二维码失败，请截屏后打开 $appName 相册扫码")
+            }
+        }
+    }
+
+    private fun saveQrBitmapToGallery(source: MusicSource, bitmap: Bitmap): Boolean = runCatching {
+        val pad = 48
+        val padded = Bitmap.createBitmap(bitmap.width + pad * 2, bitmap.height + pad * 2, Bitmap.Config.ARGB_8888)
+        Canvas(padded).apply {
+            drawColor(Color.WHITE)
+            drawBitmap(bitmap, pad.toFloat(), pad.toFloat(), null)
+        }
+        val fileName = "gomusic_qr_${source.id}_${System.currentTimeMillis()}.png"
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val values = ContentValues().apply {
+                    put(MediaStore.Images.Media.DISPLAY_NAME, fileName)
+                    put(MediaStore.Images.Media.MIME_TYPE, "image/png")
+                    put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/GoMusic")
+                    put(MediaStore.Images.Media.IS_PENDING, 1)
+                }
+                val resolver = app.contentResolver
+                val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: return@runCatching false
+                resolver.openOutputStream(uri)?.use { out ->
+                    padded.compress(Bitmap.CompressFormat.PNG, 100, out)
+                } ?: return@runCatching false
+                values.clear()
+                values.put(MediaStore.Images.Media.IS_PENDING, 0)
+                resolver.update(uri, values, null, null)
+                true
+            } else {
+                @Suppress("DEPRECATION")
+                val picDir = File(
+                    Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES),
+                    "GoMusic",
+                ).apply { mkdirs() }
+                val outFile = File(picDir, fileName)
+                FileOutputStream(outFile).use { out ->
+                    padded.compress(Bitmap.CompressFormat.PNG, 100, out)
+                }
+                MediaScannerConnection.scanFile(app, arrayOf(outFile.absolutePath), arrayOf("image/png"), null)
+                true
+            }
+        } finally {
+            padded.recycle()
+        }
+    }.getOrDefault(false)
+
+    private fun launchExternalMusicApp(source: MusicSource): Boolean {
+        val packages = when (source) {
+            MusicSource.KUGOU -> listOf("com.kugou.android", "com.kugou.android.lite")
+            MusicSource.NETEASE -> listOf("com.netease.cloudmusic")
+            MusicSource.QQ -> listOf("com.tencent.mobileqq", "com.tencent.qqmusic", "com.tencent.tim")
+            MusicSource.BILIBILI -> listOf("tv.danmaku.bili")
+            else -> emptyList()
+        }
+        val pm = app.packageManager
+        for (pkg in packages) {
+            val launch = pm.getLaunchIntentForPackage(pkg) ?: continue
+            launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            if (runCatching { app.startActivity(launch) }.isSuccess) {
+                return true
+            }
+        }
+        return false
     }
 
     fun selectCategory(categoryId: String) {
@@ -521,6 +717,7 @@ class AppViewModel : ViewModel() {
 
     // --- Detail Pages ---
     fun openTopList(topList: TopList) {
+        val reqId = ++detailRequestSeq
         _ui.update {
             it.copy(
                 detailPage = DetailPageState(
@@ -536,6 +733,7 @@ class AppViewModel : ViewModel() {
         }
         viewModelScope.launch {
             val songs = aggregator.getTopListSongs(topList.source, topList.id)
+            if (reqId != detailRequestSeq) return@launch
             _ui.update { st ->
                 st.detailPage?.let { d ->
                     st.copy(
@@ -552,6 +750,7 @@ class AppViewModel : ViewModel() {
     }
 
     fun openPlaylistOrAlbum(playlist: Playlist) {
+        val reqId = ++detailRequestSeq
         _ui.update {
             it.copy(
                 detailPage = DetailPageState(
@@ -570,6 +769,18 @@ class AppViewModel : ViewModel() {
                 aggregator.getAlbumDetail(playlist.source, playlist.id)
             } else {
                 aggregator.getPlaylistDetail(playlist.source, playlist.id)
+            }
+            if (reqId != detailRequestSeq) return@launch
+            if (pair != null && playlist.extra["bound"] == "true") {
+                repository.updateBoundPlaylistMeta(
+                    playlist.copy(
+                        name = pair.first.name.ifBlank { playlist.name },
+                        cover = pair.first.cover.ifBlank { playlist.cover },
+                        trackCount = pair.second.size.takeIf { it > 0 } ?: pair.first.trackCount.takeIf { it > 0 } ?: playlist.trackCount,
+                        creator = pair.first.creator.ifBlank { playlist.creator },
+                        description = pair.first.description.ifBlank { playlist.description },
+                    )
+                )
             }
             _ui.update { st ->
                 val cur = st.detailPage ?: return@update st
@@ -593,6 +804,7 @@ class AppViewModel : ViewModel() {
     }
 
     fun openLocalCollection(col: LocalCollection) {
+        detailRequestSeq++
         val songs = repository.getCollectionSongs(col.id)
         _ui.update {
             it.copy(
@@ -612,6 +824,7 @@ class AppViewModel : ViewModel() {
     }
 
     fun openFavorites() {
+        detailRequestSeq++
         val songs = repository.favorites.value
         _ui.update {
             it.copy(
@@ -629,6 +842,7 @@ class AppViewModel : ViewModel() {
     }
 
     fun openRecentPlayed() {
+        detailRequestSeq++
         val songs = repository.recentPlayed.value
         _ui.update {
             it.copy(
@@ -646,6 +860,7 @@ class AppViewModel : ViewModel() {
     }
 
     fun openVirtualList(title: String, songs: List<Song>) {
+        detailRequestSeq++
         _ui.update {
             it.copy(
                 detailPage = DetailPageState(
@@ -662,6 +877,7 @@ class AppViewModel : ViewModel() {
     }
 
     fun closeDetailPage() {
+        detailRequestSeq++
         _ui.value.detailPage?.let { detail ->
             if (detail.isReordering && detail.isPersistedList) {
                 persistDetailSongs(detail, detail.songs)
@@ -989,7 +1205,44 @@ class AppViewModel : ViewModel() {
         }
     }
 
-    // --- App Icon & Launch Splash Customization ---
+    // --- App Name, Icon & Launch Splash Customization ---
+
+    fun setCustomAppName(rawName: String): String {
+        val normalized = AppAppearanceManager.normalizeAppDisplayName(rawName)
+        repository.updateSettings { it.copy(customAppName = normalized) }
+        val effective = AppAppearanceManager.resolveEffectiveAppName(normalized)
+        showToast(
+            if (normalized.isEmpty()) {
+                "已恢复默认名称「${AppSettings.DEFAULT_APP_NAME}」"
+            } else {
+                "已将软件内与多任务卡片名称改为「$effective」"
+            }
+        )
+        return effective
+    }
+
+    fun resetCustomAppName() {
+        repository.updateSettings { it.copy(customAppName = "") }
+        showToast("已恢复默认名称「${AppSettings.DEFAULT_APP_NAME}」")
+    }
+
+    fun createCustomDesktopShortcut(rawName: String) {
+        val normalized = AppAppearanceManager.normalizeAppDisplayName(rawName)
+        if (repository.settings.value.customAppName != normalized) {
+            repository.updateSettings { it.copy(customAppName = normalized) }
+        }
+        val effective = AppAppearanceManager.resolveEffectiveAppName(normalized)
+        val iconPreset = repository.settings.value.appIconPreset
+        when (AppAppearanceManager.pinCustomLauncherShortcut(app, effective, iconPreset)) {
+            PinShortcutResult.REQUESTED -> showToast(
+                "已请求在桌面生成「$effective」图标（若桌面未自动出现，请在系统应用权限中允许「创建桌面快捷方式」）"
+            )
+            PinShortcutResult.NOT_SUPPORTED -> showToast(
+                "当前系统桌面未开放快捷方式创建，请先在系统应用权限中开启「创建桌面快捷方式」"
+            )
+            PinShortcutResult.FAILED -> showToast("生成桌面图标失败，请稍后重试")
+        }
+    }
 
     fun selectAppearanceBundle(preset: AppIconPreset) {
         val splashMode = when (preset) {

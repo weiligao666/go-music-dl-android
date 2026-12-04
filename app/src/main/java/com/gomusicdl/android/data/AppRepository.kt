@@ -11,6 +11,7 @@ import com.gomusicdl.android.model.DownloadTask
 import com.gomusicdl.android.model.LocalCollection
 import com.gomusicdl.android.model.MusicSource
 import com.gomusicdl.android.model.PlayMode
+import com.gomusicdl.android.model.Playlist
 import com.gomusicdl.android.model.SavedPlaybackState
 import com.gomusicdl.android.model.Song
 import com.gomusicdl.android.model.SplashCoverMode
@@ -47,6 +48,9 @@ class AppRepository(private val context: Context) {
 
     private val _collections = MutableStateFlow(loadCollections())
     val collections: StateFlow<List<LocalCollection>> = _collections.asStateFlow()
+
+    private val _boundPlaylists = MutableStateFlow(loadBoundPlaylists())
+    val boundPlaylists: StateFlow<List<Playlist>> = _boundPlaylists.asStateFlow()
 
     fun updateSettings(transform: (AppSettings) -> AppSettings) {
         val previous = _settings.value
@@ -97,6 +101,7 @@ class AppRepository(private val context: Context) {
             appIconPreset = AppIconPreset.fromValue(prefs.getString("app_icon_preset", "girl")),
             splashCoverMode = SplashCoverMode.fromValue(prefs.getString("splash_cover_mode", "girl")),
             customSplashPath = prefs.getString("custom_splash_path", "").orEmpty(),
+            customAppName = prefs.getString("custom_app_name", "").orEmpty(),
             webDav = WebDavConfig(
                 enabled = prefs.getBoolean("webdav_enabled", false),
                 url = prefs.getString("webdav_url", "").orEmpty(),
@@ -135,6 +140,7 @@ class AppRepository(private val context: Context) {
             .putString("app_icon_preset", s.appIconPreset.value)
             .putString("splash_cover_mode", s.splashCoverMode.value)
             .putString("custom_splash_path", s.customSplashPath)
+            .putString("custom_app_name", s.customAppName)
             .putBoolean("webdav_enabled", s.webDav.enabled)
             .putString("webdav_url", s.webDav.url)
             .putString("webdav_user", s.webDav.username)
@@ -312,6 +318,90 @@ class AppRepository(private val context: Context) {
             )
         }
         File(dataDir, "collections.json").writeText(arr.toString())
+    }
+
+    // --- Bound Platform Playlists (通过分享链接绑定的平台歌单) ---
+
+    fun addBoundPlaylist(playlist: Playlist) {
+        val marked = playlist.copy(extra = playlist.extra + ("bound" to "true"))
+        val key = "${marked.source}::${marked.id}"
+        val next = listOf(marked) + _boundPlaylists.value.filterNot { "${it.source}::${it.id}" == key }
+        _boundPlaylists.value = next
+        saveBoundPlaylists(next)
+    }
+
+    fun removeBoundPlaylist(sourceId: String, playlistId: String) {
+        val key = "$sourceId::$playlistId"
+        val next = _boundPlaylists.value.filterNot { "${it.source}::${it.id}" == key }
+        if (next.size != _boundPlaylists.value.size) {
+            _boundPlaylists.value = next
+            saveBoundPlaylists(next)
+        }
+    }
+
+    fun updateBoundPlaylistMeta(playlist: Playlist) {
+        val key = "${playlist.source}::${playlist.id}"
+        if (_boundPlaylists.value.none { "${it.source}::${it.id}" == key }) return
+        val marked = playlist.copy(extra = playlist.extra + ("bound" to "true"))
+        val next = _boundPlaylists.value.map { if ("${it.source}::${it.id}" == key) marked else it }
+        _boundPlaylists.value = next
+        saveBoundPlaylists(next)
+    }
+
+    private fun loadBoundPlaylists(): List<Playlist> {
+        val file = File(dataDir, "bound_playlists.json")
+        if (!file.exists()) return emptyList()
+        return runCatching {
+            val arr = JSONArray(file.readText())
+            (0 until arr.length()).mapNotNull { idx ->
+                val obj = arr.optJSONObject(idx) ?: return@mapNotNull null
+                val id = obj.optString("id").trim()
+                val src = obj.optString("source").trim()
+                if (id.isEmpty() || src.isEmpty()) return@mapNotNull null
+                val extraMap = mutableMapOf<String, String>("bound" to "true")
+                obj.optJSONObject("extra")?.let { ex ->
+                    for (k in ex.keys()) extraMap[k] = ex.optString(k)
+                }
+                Playlist(
+                    id = id,
+                    name = obj.optString("name"),
+                    cover = obj.optString("cover"),
+                    trackCount = obj.optInt("trackCount"),
+                    playCount = obj.optLong("playCount"),
+                    creator = obj.optString("creator"),
+                    description = obj.optString("description"),
+                    source = src,
+                    link = obj.optString("link"),
+                    isAlbum = obj.optBoolean("isAlbum", false),
+                    extra = extraMap,
+                )
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    private fun saveBoundPlaylists(list: List<Playlist>) {
+        runCatching {
+            val arr = JSONArray()
+            list.forEach { p ->
+                val extraObj = JSONObject()
+                (p.extra + ("bound" to "true")).forEach { (k, v) -> extraObj.put(k, v) }
+                arr.put(
+                    JSONObject()
+                        .put("id", p.id)
+                        .put("name", p.name)
+                        .put("cover", p.cover)
+                        .put("trackCount", p.trackCount)
+                        .put("playCount", p.playCount)
+                        .put("creator", p.creator)
+                        .put("description", p.description)
+                        .put("source", p.source)
+                        .put("link", p.link)
+                        .put("isAlbum", p.isAlbum)
+                        .put("extra", extraObj)
+                )
+            }
+            File(dataDir, "bound_playlists.json").writeText(arr.toString())
+        }
     }
 
     private fun loadSongList(filename: String): List<Song> {

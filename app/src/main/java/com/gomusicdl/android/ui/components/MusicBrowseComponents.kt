@@ -114,8 +114,13 @@ internal fun <T> BrowseTabs(
 }
 
 @Composable
-internal fun DiscoverHero(subtitle: String, modifier: Modifier = Modifier) {
+internal fun DiscoverHero(
+    subtitle: String,
+    modifier: Modifier = Modifier,
+    brandName: String = "Go Music",
+) {
     val colors = MaterialTheme.colorScheme
+    val brandTag = "${brandName.trim().ifBlank { "Go Music" }.uppercase(java.util.Locale.ROOT)}  /  DISCOVER"
     Row(
         modifier = modifier
             .fillMaxWidth()
@@ -127,7 +132,7 @@ internal fun DiscoverHero(subtitle: String, modifier: Modifier = Modifier) {
     ) {
         Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
             Text(
-                text = "GO MUSIC  /  DISCOVER",
+                text = brandTag,
                 color = colors.onPrimaryContainer,
                 style = MaterialTheme.typography.labelSmall,
                 fontWeight = FontWeight.SemiBold,

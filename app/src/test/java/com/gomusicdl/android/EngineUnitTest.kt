@@ -3,10 +3,13 @@ package com.gomusicdl.android
 import com.gomusicdl.android.data.AudioMetadataTagger
 import com.gomusicdl.android.data.AudioTagMetadata
 import com.gomusicdl.android.engine.CryptoUtils
+import com.gomusicdl.android.engine.KugouProvider
+import com.gomusicdl.android.engine.KuwoProvider
 import com.gomusicdl.android.engine.LyricParser
 import com.gomusicdl.android.engine.MusicAggregator
 import com.gomusicdl.android.model.AudioQuality
 import com.gomusicdl.android.model.MusicSource
+import org.json.JSONArray
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -314,5 +317,109 @@ class EngineUnitTest {
             tmpIn.delete()
             tmpOut.delete()
         }
+    }
+
+    @Test
+    fun testKugouAndKuwoUserPlaylistsAndShareLinkParsing() {
+        assertTrue(MusicSource.KUGOU.supportsUserPlaylists)
+        assertTrue(MusicSource.KUWO.supportsUserPlaylists)
+
+        val (aesKey, cipherB64) = CryptoUtils.kugouPlaylistAesEncrypt("""{"hello":"world"}""")
+        val decrypted = CryptoUtils.kugouPlaylistAesDecrypt(CryptoUtils.base64Decode(cipherB64), aesKey)
+        assertEquals("""{"hello":"world"}""", decrypted)
+
+        val kugou = KugouProvider()
+        val kgUserJson = """
+            {
+              "status": 1,
+              "error_code": 0,
+              "data": {
+                "info": [
+                  {"listid": 100, "name": "通勤摇滚", "type": 0, "count": 18, "global_collection_id": "collection_3_999_100_0", "pic": "http://c1.kgimg.com/{size}/a.jpg", "is_drop": 0},
+                  {"listid": 2, "name": "我喜欢", "type": 0, "count": 42, "global_collection_id": "collection_3_999_2_0", "pic": "", "is_drop": 0},
+                  {"listid": 101, "name": "已删歌单", "type": 0, "count": 5, "is_drop": 1}
+                ]
+              }
+            }
+        """.trimIndent()
+        val kgPlaylists = kugou.parseKugouUserPlaylistsJson(kgUserJson, "999")
+        assertEquals(2, kgPlaylists.size)
+        assertEquals("我喜欢", kgPlaylists[0].name)
+        assertEquals("cloud:2:0:collection_3_999_2_0", kgPlaylists[0].id)
+        assertEquals("通勤摇滚", kgPlaylists[1].name)
+        assertEquals("https://c1.kgimg.com/400/a.jpg", kgPlaylists[1].cover)
+
+        val kgTracksArr = JSONArray(
+            """
+            [
+              {
+                "hash": "24E89719264E73D48C1C26AC2A47C5F5",
+                "name": "Josh Turner、Ricky Skaggs - For The Love Of God",
+                "timelen": 247040,
+                "album_id": "965221",
+                "albuminfo": {"name": "Punching Bag", "id": 965221},
+                "singerinfo": [{"name": "Josh Turner"}, {"name": "Ricky Skaggs"}],
+                "cover": "http://imge.kugou.com/stdmusic/{size}/cover.jpg",
+                "relate_goods": [
+                  {"hash": "24E89719264E73D48C1C26AC2A47C5F5", "size": 3953344, "bitrate": 128, "level": 2},
+                  {"hash": "11D6B0AFDD7E8C9FA9F610DEF2C9CF05", "size": 9882931, "bitrate": 320, "level": 4},
+                  {"hash": "C9D26628EC808CFD8784B85EEA1AA900", "size": 28908383, "bitrate": 935, "level": 5}
+                ]
+              }
+            ]
+            """.trimIndent()
+        )
+        val kgSongs = kugou.parseCloudTrackArray(kgTracksArr)
+        assertEquals(1, kgSongs.size)
+        assertEquals("C9D26628EC808CFD8784B85EEA1AA900", kgSongs[0].id)
+        assertEquals("For The Love Of God", kgSongs[0].name)
+        assertEquals("Josh Turner、Ricky Skaggs", kgSongs[0].artist)
+        assertEquals("Punching Bag", kgSongs[0].album)
+        assertEquals(247, kgSongs[0].duration)
+        assertEquals("flac", kgSongs[0].ext)
+
+        val kuwo = KuwoProvider()
+        val kwUserJson = """
+            {
+              "plist": [
+                {"id": 1232153429, "title": "我喜欢听", "type": "MYFAVORITE", "musicnum": 3, "hidden": 0, "pic": ""},
+                {"id": 3465662001, "title": "开车歌单", "type": "GENERAL", "musicnum": 20, "hidden": 0, "pic": "http://img1.kuwo.cn/star/albumcover/120/a.jpg"},
+                {"id": 1302253973, "title": "", "type": "RADIO", "musicnum": 0, "hidden": 0},
+                {"id": 1239687318, "title": "默认列表", "type": "MOBI_DEFAULT", "musicnum": 0, "hidden": 1}
+              ]
+            }
+        """.trimIndent()
+        val kwPlaylists = kuwo.parseKuwoUserPlaylistsJson(kwUserJson, "888")
+        assertEquals(2, kwPlaylists.size)
+        assertEquals("1232153429", kwPlaylists[0].id)
+        assertEquals("我喜欢听", kwPlaylists[0].name)
+        assertEquals("3465662001", kwPlaylists[1].id)
+        assertEquals("https://img1.kuwo.cn/star/albumcover/500/a.jpg", kwPlaylists[1].cover)
+
+        val agg = MusicAggregator()
+        assertEquals(
+            "collection_3_1049244401_2005_0",
+            agg.extractKugouPlaylistIdFromUrl("https://m.kugou.com/share/zlist.html?global_collection_id=collection_3_1049244401_2005_0"),
+        )
+        assertEquals(
+            "collection_3_12345_2_0",
+            agg.extractKugouPlaylistIdFromUrl("https://m.kugou.com/share/zlist.html?uid=12345&listid=2"),
+        )
+        assertEquals(
+            "3339907",
+            agg.extractKugouPlaylistIdFromUrl("https://www.kugou.com/yy/special/single/3339907.html"),
+        )
+        assertEquals(
+            "1082685104",
+            agg.extractKuwoPlaylistIdFromUrl("https://m.kuwo.cn/newh5app/playlist_detail/1082685104"),
+        )
+        assertEquals(
+            "3465662001",
+            agg.extractKuwoPlaylistIdFromUrl("https://www.kuwo.cn/playlist_detail/3465662001"),
+        )
+        assertEquals(
+            "910553346",
+            agg.extractKuwoPlaylistIdFromUrl("https://m.kuwo.cn/h5app/share?pid=910553346"),
+        )
     }
 }

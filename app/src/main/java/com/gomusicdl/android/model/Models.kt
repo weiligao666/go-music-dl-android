@@ -54,7 +54,7 @@ enum class MusicSource(
         supportsQrLogin = true,
         loginUrl = "https://www.kugou.com",
         cookieDomain = "www.kugou.com",
-        cookieHint = "支持免登录播放普通音质；登录或扫码获取 token/userid/KUGOU_API_MID 后支持 FLAC 无损和个人歌单。",
+        cookieHint = "支持免登录播放普通音质；推荐使用「扫码登录」获取完整客户端凭证以拉取个人云歌单与无损音质，也可在「我的平台歌单」直接绑定分享链接。",
     ),
     KUWO(
         id = "kuwo",
@@ -63,9 +63,10 @@ enum class MusicSource(
         defaultEnabled = true,
         supportsTopList = true,
         supportsCategories = true,
+        supportsUserPlaylists = true,
         loginUrl = "https://www.kuwo.cn",
         cookieDomain = "www.kuwo.cn",
-        cookieHint = "免登录即可搜索、试听与下载（含无损与逐字歌词）。",
+        cookieHint = "免登录即可搜索、试听与下载（含无损与逐字歌词）；登录账号或在「发现 → 我的平台歌单」绑定分享链接即可查看个人歌单。",
     ),
     MIGU(
         id = "migu",
@@ -521,11 +522,15 @@ data class AppSettings(
     val appIconPreset: AppIconPreset = AppIconPreset.GIRL,
     val splashCoverMode: SplashCoverMode = SplashCoverMode.GIRL,
     val customSplashPath: String = "",
+    val customAppName: String = "",
     val webDav: WebDavConfig = WebDavConfig(),
     val sodaSignerUrl: String = "",
     val sodaSignerToken: String = "",
     val selectedSearchSources: Set<String> = MusicSource.defaultSearchSources.map { it.id }.toSet(),
 ) {
+    val effectiveAppName: String
+        get() = customAppName.trim().ifBlank { DEFAULT_APP_NAME }
+
     val desktopLyricsCardStep: DesktopLyricsCardStep
         get() = when {
             !desktopLyricsEnabled -> DesktopLyricsCardStep.HIDDEN
@@ -533,4 +538,8 @@ data class AppSettings(
             desktopLyricsCloseOnNextTap -> DesktopLyricsCardStep.UNLOCKED
             else -> DesktopLyricsCardStep.SHOWN
         }
+
+    companion object {
+        const val DEFAULT_APP_NAME = "Go Music"
+    }
 }

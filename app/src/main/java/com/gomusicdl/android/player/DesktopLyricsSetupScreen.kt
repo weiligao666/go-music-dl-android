@@ -28,11 +28,13 @@ internal fun DesktopLyricsSetupScreen(
     notificationsAllowed: Boolean,
     triedOverlaySettings: Boolean,
     activationFailed: Boolean,
+    appDisplayName: String = "Go Music",
     onOverlaySettings: () -> Unit,
     onAppSettings: () -> Unit,
     onNotifications: () -> Unit,
     onClose: () -> Unit,
 ) {
+    val systemAppLookupName = if (appDisplayName == "Go Music") "Go Music" else "Go Music（系统应用列表保持默认名）"
     Surface(Modifier.fillMaxSize()) {
         Column(
             modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(24.dp),
@@ -46,14 +48,14 @@ internal fun DesktopLyricsSetupScreen(
                 Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text("悬浮窗 · ${if (overlayAllowed) "已允许" else "必需 · 未允许"}", style = MaterialTheme.typography.titleMedium)
                     if (!overlayAllowed) {
-                        Text("打开系统设置，找到 Go Music，打开「允许显示在其他应用上层」或「显示悬浮窗」，然后返回。")
+                        Text("打开系统设置，找到 $systemAppLookupName，打开「允许显示在其他应用上层」或「显示悬浮窗」，然后返回。")
                         Button(onClick = onOverlaySettings, modifier = Modifier.fillMaxWidth()) { Text("去开启悬浮窗") }
                         if (triedOverlaySettings) Text("尚未检测到权限。若系统只显示应用列表，请点进 Go Music 再打开开关。")
                         Text("小米 / 澎湃 OS：若列表里没找到，尝试在应用信息或系统设置中搜索「悬浮窗」，或在「其他权限」中查找「显示悬浮窗」。部分版本菜单名称不同。",
                             style = MaterialTheme.typography.bodySmall)
                         OutlinedButton(onClick = onAppSettings, modifier = Modifier.fillMaxWidth()) { Text("找不到入口？打开应用信息") }
                     } else {
-                        Text(if (activationFailed) "系统已授予权限，但悬浮窗未启动。请返回 Go Music 重试。" else "悬浮窗权限已就绪，可使用媒体卡片上的「词」。")
+                        Text(if (activationFailed) "系统已授予权限，但悬浮窗未启动。请返回 $appDisplayName 重试。" else "悬浮窗权限已就绪，可使用媒体卡片上的「词」。")
                     }
                 }
             }

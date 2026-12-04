@@ -25,8 +25,10 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Login
 import androidx.compose.material.icons.automirrored.filled.Logout
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.AddToHomeScreen
 import androidx.compose.material.icons.filled.Cancel
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.CloudUpload
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.DeleteSweep
@@ -79,6 +81,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import com.gomusicdl.android.R
+import com.gomusicdl.android.data.AppAppearanceManager
 import com.gomusicdl.android.model.AppIconPreset
 import com.gomusicdl.android.model.AppSettings
 import com.gomusicdl.android.model.AudioQuality
@@ -499,23 +502,86 @@ fun SettingsScreen(
             }
         }
 
-        // 0.5 App Icon & Launch Splash Cover Customization
+        // 0.5 App Display Name, Icon & Launch Splash Cover Customization
         item {
             val hasCustomSplash = remember(settings.customSplashPath) {
                 settings.customSplashPath.isNotBlank() && File(settings.customSplashPath).let { it.exists() && it.length() > 0L }
             }
             val pendingIconSwitch = settings.appIconPreset != activeLauncherIcon
+            var appNameInput by remember(settings.customAppName) { mutableStateOf(settings.customAppName) }
+            val previewAppName = AppAppearanceManager.resolveEffectiveAppName(appNameInput)
 
             Card(shape = RoundedCornerShape(16.dp), modifier = Modifier.fillMaxWidth()) {
                 Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        Text("图标与启动封面", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                        Text("名称、图标与启动封面", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
                         Text(
-                            "支持内置套系一键联动，也可单独搭配桌面图标与启动封面",
+                            "自定义软件显示名与桌面快捷方式，支持内置套系与启动封面搭配",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
+
+                    // Custom App Display Name & Pinned Custom-Named Desktop Icon
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("软件显示名称（任意输入）", style = MaterialTheme.typography.labelLarge)
+                        OutlinedTextField(
+                            value = appNameInput,
+                            onValueChange = { next ->
+                                appNameInput = next.take(AppAppearanceManager.MAX_APP_NAME_LENGTH)
+                            },
+                            label = { Text("自定义名称（留空默认 Go Music）") },
+                            placeholder = { Text(AppSettings.DEFAULT_APP_NAME) },
+                            singleLine = true,
+                            trailingIcon = {
+                                if (appNameInput.isNotEmpty()) {
+                                    IconButton(onClick = { appNameInput = "" }) {
+                                        Icon(Icons.Default.Clear, contentDescription = "清空输入")
+                                    }
+                                }
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            FilledTonalButton(
+                                onClick = {
+                                    val applied = vm.setCustomAppName(appNameInput)
+                                    appNameInput = if (applied == AppSettings.DEFAULT_APP_NAME) "" else applied
+                                },
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Text("应用改名", fontSize = 13.sp)
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    appNameInput = ""
+                                    vm.resetCustomAppName()
+                                },
+                                enabled = settings.customAppName.isNotBlank() || appNameInput.isNotBlank(),
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Text("恢复默认", fontSize = 13.sp)
+                            }
+                        }
+                        Button(
+                            onClick = { vm.createCustomDesktopShortcut(appNameInput) },
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Icon(Icons.Default.AddToHomeScreen, contentDescription = null, modifier = Modifier.size(17.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("一键生成「$previewAppName」桌面图标", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                        Text(
+                            text = "应用后立即更新软件内名称与后台多任务卡片标题；点上方按钮可在桌面添加当前图标 + 自定义名称的新启动图标。安装包默认名保持 Go Music。",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+
+                    HorizontalDivider(thickness = 0.5.dp)
 
                     // One-tap preset bundles (Icon + Animated Splash together)
                     Text("一键套系（图标 + 启动动图）", style = MaterialTheme.typography.labelLarge)
@@ -1099,7 +1165,10 @@ fun SettingsScreen(
         item {
             Card(shape = RoundedCornerShape(14.dp), modifier = Modifier.fillMaxWidth()) {
                 Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text("关于 Go Music v${com.gomusicdl.android.BuildConfig.VERSION_NAME}", fontWeight = FontWeight.Bold)
+                    Text("关于 ${settings.effectiveAppName} v${com.gomusicdl.android.BuildConfig.VERSION_NAME}", fontWeight = FontWeight.Bold)
+                    if (settings.effectiveAppName != AppSettings.DEFAULT_APP_NAME) {
+                        Text("安装包默认名：${AppSettings.DEFAULT_APP_NAME}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+                    }
                     Text("参考 go-music-dl (v1.0.15) 与 music-lib 架构打造的原生 Android 手机版多平台音乐搜索、试听与下载软件。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     Text("引擎：Kotlin + Jetpack Compose + Media3 边听边存 + 网易云同款桌面悬浮逐字歌词 + 原生封面标签 + 12 平台曲库直连", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
