@@ -3,6 +3,8 @@ package com.gomusicdl.android.engine
 import com.gomusicdl.android.model.AudioQuality
 import com.gomusicdl.android.model.MusicSource
 import com.gomusicdl.android.model.ParsedLyrics
+import com.gomusicdl.android.model.PlatformListenStat
+import com.gomusicdl.android.model.PlatformListenSyncStatus
 import com.gomusicdl.android.model.Playlist
 import com.gomusicdl.android.model.PlaylistCategory
 import com.gomusicdl.android.model.QRLoginResult
@@ -512,6 +514,132 @@ class KugouProvider(initialCookie: String = "") : MusicProvider {
             if (parsed.isNotEmpty()) return parsed
         }
         return emptyList()
+    }
+
+    override fun getUserListenStat(): PlatformListenStat {
+        val nowMs = System.currentTimeMillis()
+        val auth = extractKugouAuth()
+            ?: return PlatformListenStat(
+                sourceId = source.id,
+                lastSyncedAtMs = nowMs,
+                status = PlatformListenSyncStatus.NEED_LOGIN,
+                message = "请先使用「扫码登录」酷狗账号，获取客户端凭证后即可同步云端累计听歌时长",
+            )
+        val effectiveDfid = resolveDfid(auth)
+        val uidLong = auth.userid.toLongOrNull() ?: 0L
+        if (uidLong <= 0L) {
+            return PlatformListenStat(
+                sourceId = source.id,
+                lastSyncedAtMs = nowMs,
+                status = PlatformListenSyncStatus.NEED_LOGIN,
+                message = "酷狗账号 ID 无效，请重新扫码登录",
+            )
+        }
+        val clientTime = nowMs / 1000L
+        val gradeVer = "10597"
+        val key = CryptoUtils.md5Hex(LITE_APP_ID + CryptoUtils.KUGOU_LITE_SIGN + gradeVer + clientTime)
+        val proof = JSONObject()
+            .put("clienttime", clientTime)
+            .put("userid", uidLong)
+            .toString()
+        val encryptedProof = CryptoUtils.kugouRawRsaEncryptLite(proof)
+        val bodyJson = JSONObject().apply {
+            put("mid", auth.mid)
+            put("type", 1)
+            put("uuid", auth.guid.ifBlank { "-" })
+            put("userid", uidLong)
+            put("p", encryptedProof)
+            put("appid", LITE_APP_ID)
+            put("clientver", gradeVer)
+            put("clienttime", clientTime)
+            put("key", key)
+        }.toString()
+
+        val url = "https://gateway.kugou.com/v2/get_grade_info?dfid=${HttpClientFactory.urlEncode(effectiveDfid)}"
+        val headers = buildMap {
+            put("x-router", "userinfo.user.kugou.com")
+            put("User-Agent", "Android15-1070-$gradeVer-201-0-get_user_grade_info-wifi")
+            put("KG-Rec", "1")
+            put("KG-RC", "1")
+            if (cookie.isNotBlank()) put("Cookie", cookie)
+        }
+        return try {
+            val rawBytes = HttpClientFactory.postRaw(
+                url = url,
+                rawBody = bodyJson,
+                contentType = "text/plain; charset=ISO-8859-1",
+                headers = headers,
+                randomIp = true,
+            )
+            parseKugouGradeInfoJson(String(rawBytes, Charsets.UTF_8), auth.userid, nowMs)
+        } catch (e: Exception) {
+            PlatformListenStat(
+                sourceId = source.id,
+                accountName = "酷狗 $uidLong",
+                lastSyncedAtMs = nowMs,
+                status = PlatformListenSyncStatus.ERROR,
+                message = "酷狗听歌时长同步失败：${e.message ?: "网络异常"}",
+            )
+        }
+    }
+
+    internal fun parseKugouGradeInfoJson(
+        raw: String,
+        userId: String,
+        nowMs: Long = System.currentTimeMillis(),
+    ): PlatformListenStat {
+        val trimmed = raw.trim()
+        if (!trimmed.startsWith("{")) {
+            return PlatformListenStat(
+                sourceId = source.id,
+                lastSyncedAtMs = nowMs,
+                status = PlatformListenSyncStatus.ERROR,
+                message = "酷狗返回格式异常，请稍后重试或手动校准",
+            )
+        }
+        val root = JSONObject(trimmed)
+        val status = root.optInt("status", 0)
+        val errCode = root.optInt("error_code", root.optInt("errcode", 0))
+        val dataObj = root.optJSONObject("data")
+            ?: root.optString("data").trim().takeIf { it.startsWith("{") }?.let(::JSONObject)
+        if (status != 1 || errCode != 0 || dataObj == null) {
+            val msg = root.firstStr("error", "errmsg", "msg")
+            val isAuthError = errCode in setOf(20018, 20019, 10004, 10005, 10006)
+            return PlatformListenStat(
+                sourceId = source.id,
+                accountName = if (userId.isNotBlank()) "酷狗 $userId" else "",
+                lastSyncedAtMs = nowMs,
+                status = if (isAuthError) PlatformListenSyncStatus.NEED_LOGIN else PlatformListenSyncStatus.ERROR,
+                message = if (isAuthError) {
+                    "酷狗凭证已过期，请重新扫码登录"
+                } else {
+                    "酷狗未返回云端时长${if (msg.isNotBlank()) "（$msg）" else ""}，可重试或手动校准"
+                },
+            )
+        }
+        val totalSec = dataObj.optLong("d_sec", -1L)
+        val grade = dataObj.optInt("p_grade", 0)
+        val levelText = if (grade > 0) "Lv.$grade" else ""
+        return if (totalSec >= 0L) {
+            PlatformListenStat(
+                sourceId = source.id,
+                syncedSeconds = totalSec,
+                levelText = levelText,
+                accountName = if (userId.isNotBlank()) "酷狗 $userId" else "",
+                lastSyncedAtMs = nowMs,
+                status = PlatformListenSyncStatus.SYNCED,
+                message = "已同步酷狗云端累计听歌时长",
+            )
+        } else {
+            PlatformListenStat(
+                sourceId = source.id,
+                levelText = levelText,
+                accountName = if (userId.isNotBlank()) "酷狗 $userId" else "",
+                lastSyncedAtMs = nowMs,
+                status = PlatformListenSyncStatus.PARTIAL,
+                message = "酷狗暂未返回累计时长字段，可点击右侧「校准」手动填入",
+            )
+        }
     }
 
     private data class KugouAuth(

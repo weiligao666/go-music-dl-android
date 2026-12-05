@@ -3,11 +3,14 @@ package com.gomusicdl.android.engine
 import com.gomusicdl.android.model.AudioQuality
 import com.gomusicdl.android.model.MusicSource
 import com.gomusicdl.android.model.ParsedLyrics
+import com.gomusicdl.android.model.PlatformListenStat
+import com.gomusicdl.android.model.PlatformListenSyncStatus
 import com.gomusicdl.android.model.Playlist
 import com.gomusicdl.android.model.PlaylistCategory
 import com.gomusicdl.android.model.ResolvedStream
 import com.gomusicdl.android.model.Song
 import com.gomusicdl.android.model.TopList
+import com.gomusicdl.android.model.parseChineseDurationToSeconds
 import org.json.JSONObject
 import kotlin.random.Random
 
@@ -297,6 +300,107 @@ class KuwoProvider(initialCookie: String = "") : MusicProvider {
             if (parsed.isNotEmpty()) return parsed
         }
         return emptyList()
+    }
+
+    override fun getUserListenStat(): PlatformListenStat {
+        val nowMs = System.currentTimeMillis()
+        val (uid, sid) = extractUidAndSid()
+        if (cookie.isBlank() || uid.isEmpty()) {
+            return PlatformListenStat(
+                sourceId = source.id,
+                lastSyncedAtMs = nowMs,
+                status = PlatformListenSyncStatus.NEED_LOGIN,
+                message = "未登录酷我账号；因酷我暂无公开累计时长接口，也可直接点右侧「校准」录入历史时长",
+            )
+        }
+        val cookieMap = HttpClientFactory.parseCookieMap(cookie)
+        val csrf = cookieMap["kw_token"].orEmpty().ifBlank { cookieMap["Hm_Iuvt_cdb524f42f23cer9b268564v7y735ewrq2324"].orEmpty() }
+        val webHeaders = headers("https://www.kuwo.cn/").toMutableMap().apply {
+            if (csrf.isNotBlank()) put("csrf", csrf)
+        }
+        val userInfoRaw = runCatching {
+            HttpClientFactory.getString("https://www.kuwo.cn/api/www/user/info", headers = webHeaders, randomIp = true)
+        }.getOrNull()
+
+        val signListRaw = if (sid.isNotBlank()) {
+            runCatching {
+                val url = "https://integralapi.kuwo.cn/api/v1/online/sign/v1/earningSignIn/newUserSignList" +
+                    "?loginUid=${HttpClientFactory.urlEncode(uid)}&loginSid=${HttpClientFactory.urlEncode(sid)}&appUid=${HttpClientFactory.urlEncode(uid)}"
+                HttpClientFactory.getString(
+                    url = url,
+                    headers = headers("https://h5app.kuwo.cn/"),
+                    randomIp = true,
+                )
+            }.getOrNull()
+        } else {
+            null
+        }
+        return parseKuwoListenStatJson(userInfoRaw, signListRaw, uid, nowMs)
+    }
+
+    internal fun parseKuwoListenStatJson(
+        userInfoRaw: String?,
+        signListRaw: String?,
+        uid: String,
+        nowMs: Long = System.currentTimeMillis(),
+    ): PlatformListenStat {
+        var nickname = ""
+        var totalSeconds = 0L
+
+        fun scanObj(obj: JSONObject?) {
+            if (obj == null) return
+            if (nickname.isBlank()) {
+                nickname = obj.firstStr("nickname", "uname", "name", "username")
+            }
+            val secKeys = listOf("totalListenTime", "total_listen_time", "totalDuration", "listenDuration")
+            for (k in secKeys) {
+                val v = obj.optLong(k, -1L)
+                if (v > totalSeconds) totalSeconds = v
+            }
+            val minKeys = listOf("totalListenMin", "total_listen_min")
+            for (k in minKeys) {
+                val v = obj.optLong(k, -1L)
+                if (v > 0L && v * 60L > totalSeconds) totalSeconds = v * 60L
+            }
+            val textVal = obj.firstStr("listenTimeDesc", "totalListenDesc")
+            if (textVal.isNotBlank()) {
+                parseChineseDurationToSeconds(textVal)?.let { if (it > totalSeconds) totalSeconds = it }
+            }
+        }
+
+        userInfoRaw?.trim()?.takeIf { it.startsWith("{") }?.let { raw ->
+            runCatching {
+                val root = JSONObject(raw)
+                scanObj(root.optJSONObject("data"))
+                scanObj(root)
+            }
+        }
+        signListRaw?.trim()?.takeIf { it.startsWith("{") }?.let { raw ->
+            runCatching {
+                val root = JSONObject(raw)
+                scanObj(root.optJSONObject("data"))
+            }
+        }
+
+        val displayAccount = nickname.ifBlank { if (uid.isNotBlank()) "酷我 $uid" else "" }
+        return if (totalSeconds > 0L) {
+            PlatformListenStat(
+                sourceId = source.id,
+                syncedSeconds = totalSeconds,
+                accountName = displayAccount,
+                lastSyncedAtMs = nowMs,
+                status = PlatformListenSyncStatus.SYNCED,
+                message = "已同步酷我云端听歌时长",
+            )
+        } else {
+            PlatformListenStat(
+                sourceId = source.id,
+                accountName = displayAccount,
+                lastSyncedAtMs = nowMs,
+                status = PlatformListenSyncStatus.UNSUPPORTED,
+                message = "酷我官方暂无公开的累计总听歌时长接口，请点击右侧「校准」填入酷我 App 个人页时长即可参与累加",
+            )
+        }
     }
 
     private fun extractUidAndSid(): Pair<String, String> {

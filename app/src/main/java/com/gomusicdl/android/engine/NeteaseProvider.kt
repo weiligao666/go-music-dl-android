@@ -3,6 +3,8 @@ package com.gomusicdl.android.engine
 import com.gomusicdl.android.model.AudioQuality
 import com.gomusicdl.android.model.MusicSource
 import com.gomusicdl.android.model.ParsedLyrics
+import com.gomusicdl.android.model.PlatformListenStat
+import com.gomusicdl.android.model.PlatformListenSyncStatus
 import com.gomusicdl.android.model.Playlist
 import com.gomusicdl.android.model.PlaylistCategory
 import com.gomusicdl.android.model.QRLoginResult
@@ -535,6 +537,105 @@ class NeteaseProvider(initialCookie: String = "") : MusicProvider {
         return out
     }
 
+    override fun getUserListenStat(): PlatformListenStat {
+        val nowMs = System.currentTimeMillis()
+        if (cookie.isBlank() || HttpClientFactory.parseCookieMap(cookie)["MUSIC_U"].isNullOrBlank()) {
+            return PlatformListenStat(
+                sourceId = source.id,
+                lastSyncedAtMs = nowMs,
+                status = PlatformListenSyncStatus.NEED_LOGIN,
+                message = "未登录网易云账号，登录后可同步云端累计听歌时长",
+            )
+        }
+        val acct = runCatching { postWeApi(USER_ACCOUNT_API, JSONObject().put("csrf_token", "")) }.getOrNull()
+        val profile = acct?.optJSONObject("profile")
+        val uid = profile?.optLong("userId") ?: 0L
+        val nickname = profile?.str("nickname").orEmpty()
+        if (uid <= 0L) {
+            return PlatformListenStat(
+                sourceId = source.id,
+                lastSyncedAtMs = nowMs,
+                status = PlatformListenSyncStatus.NEED_LOGIN,
+                message = "网易云登录态已失效，请重新登录后同步",
+            )
+        }
+        val totalJson = runCatching { postWeApi(LISTEN_DATA_TOTAL_API, JSONObject().put("csrf_token", "")) }.getOrNull()
+        val detailJson = runCatching { postWeApi("$USER_DETAIL_API/$uid", JSONObject().put("csrf_token", "")) }.getOrNull()
+        val initialDuration = totalJson?.takeIf { it.optInt("code") == 200 }
+            ?.optJSONObject("data")?.optLong("totalDuration", 0L) ?: 0L
+        val yearReportJson = if (initialDuration <= 0L) {
+            runCatching { postWeApi(LISTEN_DATA_YEAR_REPORT_API, JSONObject().put("csrf_token", "")) }.getOrNull()
+        } else {
+            null
+        }
+        return parseNeteaseListenStatJson(
+            totalJson = totalJson,
+            yearReportJson = yearReportJson,
+            userDetailJson = detailJson,
+            fallbackNickname = nickname,
+            nowMs = nowMs,
+        )
+    }
+
+    internal fun parseNeteaseListenStatJson(
+        totalJson: JSONObject?,
+        yearReportJson: JSONObject?,
+        userDetailJson: JSONObject?,
+        fallbackNickname: String = "",
+        nowMs: Long = System.currentTimeMillis(),
+    ): PlatformListenStat {
+        val totalFromTotalApi = totalJson?.takeIf { it.optInt("code") == 200 }
+            ?.optJSONObject("data")
+            ?.optLong("totalDuration", 0L)
+            ?.coerceAtLeast(0L)
+            ?: 0L
+
+        var totalFromYearApi = 0L
+        if (yearReportJson != null && yearReportJson.optInt("code") == 200) {
+            yearReportJson.optJSONObject("data")?.optJSONArray("yearItems")?.forEachObject { item ->
+                totalFromYearApi += item.optLong("playDuration", 0L).coerceAtLeast(0L)
+            }
+        }
+
+        val effectiveSyncedSec = if (totalFromTotalApi > 0L) totalFromTotalApi else totalFromYearApi
+        val detailOk = userDetailJson != null && userDetailJson.optInt("code") == 200
+        val listenSongs = if (detailOk) userDetailJson!!.optLong("listenSongs", 0L).coerceAtLeast(0L) else 0L
+        val level = if (detailOk) userDetailJson!!.optInt("level", 0) else 0
+        val nickname = (if (detailOk) userDetailJson!!.optJSONObject("profile")?.str("nickname").orEmpty() else "")
+            .ifBlank { fallbackNickname }
+        val levelText = if (level > 0) "Lv.$level" else ""
+
+        return when {
+            effectiveSyncedSec > 0L -> PlatformListenStat(
+                sourceId = source.id,
+                syncedSeconds = effectiveSyncedSec,
+                listenSongsCount = listenSongs,
+                levelText = levelText,
+                accountName = nickname,
+                lastSyncedAtMs = nowMs,
+                status = PlatformListenSyncStatus.SYNCED,
+                message = if (totalFromTotalApi > 0L) "已同步网易云云端累计听歌时长" else "已按网易云历年听歌汇总同步时长",
+            )
+            detailOk && (listenSongs > 0L || level > 0) -> PlatformListenStat(
+                sourceId = source.id,
+                syncedSeconds = 0L,
+                listenSongsCount = listenSongs,
+                levelText = levelText,
+                accountName = nickname,
+                lastSyncedAtMs = nowMs,
+                status = PlatformListenSyncStatus.PARTIAL,
+                message = "已识别账号（累计听歌 $listenSongs 首），但听歌足迹总时长接口未返回数据，可手动校准",
+            )
+            else -> PlatformListenStat(
+                sourceId = source.id,
+                accountName = nickname,
+                lastSyncedAtMs = nowMs,
+                status = PlatformListenSyncStatus.ERROR,
+                message = "网易云听歌时长拉取失败，请检查网络或重新登录后重试",
+            )
+        }
+    }
+
     override fun createQrLogin(): QRLoginSession? {
         val (text, _) = HttpClientFactory.postForm(
             url = QR_KEY_API,
@@ -662,6 +763,9 @@ class NeteaseProvider(initialCookie: String = "") : MusicProvider {
         private const val CATEGORY_API = "https://music.163.com/weapi/playlist/catalogue"
         private const val CATEGORY_PLAYLIST_API = "https://music.163.com/weapi/playlist/list"
         private const val USER_ACCOUNT_API = "https://music.163.com/weapi/nuser/account/get"
+        private const val USER_DETAIL_API = "https://music.163.com/weapi/v1/user/detail"
+        private const val LISTEN_DATA_TOTAL_API = "https://music.163.com/weapi/content/activity/listen/data/total"
+        private const val LISTEN_DATA_YEAR_REPORT_API = "https://music.163.com/weapi/content/activity/listen/data/year/report"
         private const val USER_PLAYLIST_API = "https://music.163.com/weapi/user/playlist"
         private const val QR_KEY_API = "https://interface.music.163.com/api/login/qrcode/unikey"
         private const val QR_CHECK_API = "https://interface.music.163.com/api/login/qrcode/client/login"

@@ -31,9 +31,12 @@ import com.gomusicdl.android.model.AppIconPreset
 import com.gomusicdl.android.model.AppSettings
 import com.gomusicdl.android.model.AudioQuality
 import com.gomusicdl.android.model.DetailListKind
+import com.gomusicdl.android.model.ListeningStats
 import com.gomusicdl.android.model.LocalCollection
 import com.gomusicdl.android.model.MusicSource
+import com.gomusicdl.android.model.PlatformListenSyncStatus
 import com.gomusicdl.android.model.Playlist
+import com.gomusicdl.android.model.formatListenDuration
 import com.gomusicdl.android.model.PlaylistCategory
 import com.gomusicdl.android.model.PlaylistSortOrder
 import com.gomusicdl.android.model.PlaylistSorter
@@ -133,6 +136,7 @@ data class MainUiState(
     val localSongs: List<Song> = emptyList(),
     val isScanningLocal: Boolean = false,
     val audioCacheBytes: Long = 0L,
+    val syncingListenSources: Set<String> = emptySet(),
 
     // Modals
     val showNowPlaying: Boolean = false,
@@ -1072,6 +1076,9 @@ class AppViewModel : ViewModel() {
         if (_ui.value.discoverSubTab == DiscoverSubTab.USER_PLAYLISTS && _ui.value.discoverSource.id == sourceId) {
             loadDiscoverData(_ui.value.discoverSource, DiscoverSubTab.USER_PLAYLISTS)
         }
+        if (cookie.isNotBlank() && src != null && src in ListeningStats.SYNCED_LISTEN_SOURCES) {
+            syncSinglePlatformListenStat(src, silentToast = true)
+        }
     }
 
     fun onWebLoginSuccess(sourceId: String, cookie: String) {
@@ -1079,6 +1086,9 @@ class AppViewModel : ViewModel() {
         repository.setCookie(sourceId, cookie)
         aggregator.updateCookie(sourceId, cookie)
         val src = MusicSource.fromId(sourceId)
+        if (src != null && src in ListeningStats.SYNCED_LISTEN_SOURCES) {
+            syncSinglePlatformListenStat(src, silentToast = true)
+        }
         showToast("${src?.displayName ?: sourceId} 网页登录成功！")
         if (_ui.value.discoverSubTab == DiscoverSubTab.USER_PLAYLISTS && _ui.value.discoverSource.id == sourceId) {
             loadDiscoverData(_ui.value.discoverSource, DiscoverSubTab.USER_PLAYLISTS)
@@ -1326,6 +1336,77 @@ class AppViewModel : ViewModel() {
             }
             showToast("已清除自定义启动封面")
         }
+    }
+
+    // --- Listening Duration Sync & Calibration (本机听歌时长 + 四平台累加) ---
+
+    fun syncAllFourPlatformListenStats() {
+        val allIds = ListeningStats.SYNCED_LISTEN_SOURCES.map { it.id }.toSet()
+        if (_ui.value.syncingListenSources.containsAll(allIds)) return
+        _ui.update { it.copy(syncingListenSources = it.syncingListenSources + allIds) }
+        viewModelScope.launch {
+            try {
+                val results = aggregator.syncAllFourPlatformListenStats()
+                results.forEach { repository.updatePlatformListenStat(it) }
+                val syncedCount = results.count { it.status == PlatformListenSyncStatus.SYNCED }
+                val needLoginCount = results.count { it.status == PlatformListenSyncStatus.NEED_LOGIN }
+                val manualCount = results.count {
+                    it.status == PlatformListenSyncStatus.PARTIAL || it.status == PlatformListenSyncStatus.UNSUPPORTED
+                }
+                val summary = buildString {
+                    append("四平台同步完成：云端成功 $syncedCount 个")
+                    if (manualCount > 0) append("，可手动校准 $manualCount 个")
+                    if (needLoginCount > 0) append("，未登录 $needLoginCount 个")
+                }
+                showToast(summary)
+            } finally {
+                _ui.update { it.copy(syncingListenSources = it.syncingListenSources - allIds) }
+            }
+        }
+    }
+
+    fun syncSinglePlatformListenStat(source: MusicSource, silentToast: Boolean = false) {
+        if (source.id in _ui.value.syncingListenSources) return
+        _ui.update { it.copy(syncingListenSources = it.syncingListenSources + source.id) }
+        viewModelScope.launch {
+            try {
+                val stat = aggregator.syncPlatformListenStat(source)
+                repository.updatePlatformListenStat(stat)
+                if (!silentToast) {
+                    val toast = when (stat.status) {
+                        PlatformListenSyncStatus.SYNCED -> "${source.shortName} 已同步：${formatListenDuration(stat.syncedSeconds)}"
+                        else -> "${source.shortName}：${stat.message.ifBlank { stat.status.label }}"
+                    }
+                    showToast(toast)
+                }
+            } finally {
+                _ui.update { it.copy(syncingListenSources = it.syncingListenSources - source.id) }
+            }
+        }
+    }
+
+    fun setManualPlatformListenDuration(source: MusicSource, hours: Long, minutes: Long) {
+        val totalSeconds = (hours.coerceAtLeast(0L) * 3600L) + (minutes.coerceAtLeast(0L) * 60L)
+        repository.setManualPlatformListenSeconds(source.id, totalSeconds)
+        showToast("已设置 ${source.shortName} 听歌时长：${formatListenDuration(totalSeconds)}")
+    }
+
+    fun clearManualPlatformListenDuration(source: MusicSource) {
+        repository.setManualPlatformListenSeconds(source.id, -1L)
+        showToast("已清除 ${source.shortName} 手动校准，恢复使用云端同步值")
+    }
+
+    fun setPlatformListenIncluded(source: MusicSource, included: Boolean) {
+        repository.setPlatformIncludedInTotal(source.id, included)
+    }
+
+    fun setLocalListenIncluded(included: Boolean) {
+        repository.setLocalIncludedInTotal(included)
+    }
+
+    fun resetLocalListenStats() {
+        repository.resetLocalListenStats()
+        showToast("已清空 Go Music 本机听歌时长记录")
     }
 
     fun downloadSong(song: Song, quality: AudioQuality = repository.settings.value.defaultQuality) {

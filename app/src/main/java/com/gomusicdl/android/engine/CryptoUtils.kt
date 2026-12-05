@@ -392,6 +392,26 @@ object CryptoUtils {
         return toHexLower(cipher.doFinal(plainJson.toByteArray(Charsets.UTF_8))).uppercase()
     }
 
+    /**
+     * KuGou Lite raw RSA encryption (zero-padded 128-byte block -> m^e mod n, 256-char uppercase hex).
+     * Used by userinfo.user.kugou.com/v2/get_grade_info and usercenter endpoints.
+     */
+    fun kugouRawRsaEncryptLite(plainJson: String): String {
+        val keyBytes = base64Decode(KUGOU_DEV_RSA_PUBKEY)
+        val pubKey = KeyFactory.getInstance("RSA")
+            .generatePublic(X509EncodedKeySpec(keyBytes)) as java.security.interfaces.RSAPublicKey
+        val source = plainJson.toByteArray(Charsets.UTF_8)
+        val blockSize = (pubKey.modulus.bitLength() + 7) / 8
+        require(source.size <= blockSize) { "KuGou RSA payload too long: ${source.size}" }
+        val padded = ByteArray(blockSize)
+        source.copyInto(padded)
+        return BigInteger(1, padded)
+            .modPow(pubKey.publicExponent, pubKey.modulus)
+            .toString(16)
+            .padStart(blockSize * 2, '0')
+            .uppercase()
+    }
+
     fun decryptKrcBase64(b64: String): String {
         val raw = base64Decode(b64)
         require(raw.size >= 4) { "KRC payload too short" }

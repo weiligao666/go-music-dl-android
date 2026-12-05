@@ -7,6 +7,7 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.net.Uri
 import android.os.PowerManager
+import android.os.SystemClock
 import android.util.Log
 import androidx.core.content.ContextCompat
 import androidx.media3.common.MediaItem
@@ -24,6 +25,7 @@ import com.gomusicdl.android.engine.HttpClientFactory
 import com.gomusicdl.android.engine.MusicAggregator
 import com.gomusicdl.android.engine.heartTrackKey
 import com.gomusicdl.android.model.AudioQuality
+import com.gomusicdl.android.model.ListeningSessionClock
 import com.gomusicdl.android.model.ParsedLyrics
 import com.gomusicdl.android.model.PlayMode
 import com.gomusicdl.android.model.ResolvedStream
@@ -142,6 +144,28 @@ class PlayerController(
     private var pendingResumeSongKey: String? = null
     private var pendingResumePositionMs: Long = 0L
     private var lastPersistMs: Long = 0L
+    private val listenClock = ListeningSessionClock()
+
+    private fun updateListeningClock(
+        isPlaying: Boolean,
+        sourceId: String?,
+        forcePersist: Boolean = false,
+    ) {
+        val flushed = listenClock.onState(
+            isPlaying = isPlaying,
+            sourceId = sourceId,
+            elapsedRealtimeMs = SystemClock.elapsedRealtime(),
+        )
+        if (flushed != null) {
+            repository.addLocalListenSeconds(
+                deltaSeconds = flushed.second,
+                sourceId = flushed.first,
+                forcePersist = forcePersist,
+            )
+        } else if (forcePersist) {
+            repository.flushListeningStats()
+        }
+    }
 
     private val screenReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -201,6 +225,7 @@ class PlayerController(
     }
 
     internal fun releaseControllerForIdleTaskRemoval() {
+        updateListeningClock(isPlaying = false, sourceId = _state.value.currentSong?.source, forcePersist = true)
         controllerReconnectJob?.cancel()
         controllerReconnectJob = null
         cancelPendingPlayback()
@@ -225,6 +250,7 @@ class PlayerController(
         // A callback from an older connection must not clear a replacement.
         if (controller !== mc) return
         controller = null
+        updateListeningClock(isPlaying = false, sourceId = _state.value.currentSong?.source, forcePersist = true)
         val wasActive = _state.value.let { it.isPlaying || it.isBuffering || it.isResolving }
         cancelPendingPlayback()
         _state.update {
@@ -278,6 +304,7 @@ class PlayerController(
                         mc.removeMediaItems(0, mc.currentMediaItemIndex)
                     }
                     syncRepeatMode(mc)
+                    updateListeningClock(isPlaying = mc.isPlaying, sourceId = next.song.source, forcePersist = true)
                     repository.recordPlayed(next.song)
                     loadLyrics(next.song)
                     persistPlaybackStateAsync()
@@ -295,12 +322,18 @@ class PlayerController(
                 if (controller !== mc) return
                 if (matchesCurrentSong(mc)) {
                     syncControllerState(mc)
+                    updateListeningClock(
+                        isPlaying = isPlaying,
+                        sourceId = _state.value.currentSong?.source,
+                        forcePersist = !isPlaying,
+                    )
                     if (isPlaying) {
                         heartQueue?.skippedInARow = 0
                         autoSkipCount = 0
                         tickerWake.trySend(Unit)
                     }
                 } else if (!isPlaying) {
+                    updateListeningClock(isPlaying = false, sourceId = _state.value.currentSong?.source, forcePersist = true)
                     _state.update { it.copy(isPlaying = false) }
                 }
                 if (!isPlaying) persistPlaybackStateAsync()
@@ -505,6 +538,7 @@ class PlayerController(
     }
 
     private fun pausePlayback() {
+        updateListeningClock(isPlaying = false, sourceId = _state.value.currentSong?.source, forcePersist = true)
         cancelPendingPlayback()
         controller?.takeIf { it.isConnected }?.let { mc ->
             mc.pause()
@@ -527,7 +561,10 @@ class PlayerController(
                         _state.update { it.copy(positionMs = pos, durationMs = dur) }
                     }
                     if (st.isPlaying) {
+                        updateListeningClock(isPlaying = true, sourceId = st.currentSong.source)
                         maybePreloadNextTrack(mc, st, pos, dur)
+                    } else {
+                        updateListeningClock(isPlaying = false, sourceId = st.currentSong.source)
                     }
                     val now = System.currentTimeMillis()
                     if (st.isPlaying && now - lastPersistMs >= 5000L) {

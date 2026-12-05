@@ -210,6 +210,7 @@ private fun GoMusicRoot(
     val favorites by vm.repository.favorites.collectAsState()
     val recentPlayed by vm.repository.recentPlayed.collectAsState()
     val collections by vm.repository.collections.collectAsState()
+    val listeningStats by vm.repository.listeningStats.collectAsState()
     val downloadTasks by vm.downloadManager.tasks.collectAsState()
     val playback by vm.playerController.state.collectAsState()
 
@@ -306,6 +307,9 @@ private fun GoMusicRoot(
                         favorites = favorites,
                         recentPlayed = recentPlayed,
                         collections = collections,
+                        listeningStats = listeningStats,
+                        cookies = cookies,
+                        onWebLogin = onWebLogin,
                         vm = vm,
                     )
                     MainTab.SETTINGS -> SettingsScreen(

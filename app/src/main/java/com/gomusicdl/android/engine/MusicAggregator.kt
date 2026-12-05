@@ -2,8 +2,11 @@ package com.gomusicdl.android.engine
 
 import com.gomusicdl.android.model.AppSettings
 import com.gomusicdl.android.model.AudioQuality
+import com.gomusicdl.android.model.ListeningStats
 import com.gomusicdl.android.model.MusicSource
 import com.gomusicdl.android.model.ParsedLyrics
+import com.gomusicdl.android.model.PlatformListenStat
+import com.gomusicdl.android.model.PlatformListenSyncStatus
 import com.gomusicdl.android.model.Playlist
 import com.gomusicdl.android.model.PlaylistCategory
 import com.gomusicdl.android.model.QRLoginResult
@@ -260,6 +263,31 @@ class MusicAggregator {
 
     suspend fun getUserPlaylists(sourceId: String): List<Playlist> = withContext(Dispatchers.IO) {
         runCatching { providerFor(sourceId)?.getUserPlaylists().orEmpty() }.getOrDefault(emptyList())
+    }
+
+    suspend fun syncPlatformListenStat(source: MusicSource): PlatformListenStat = withContext(Dispatchers.IO) {
+        val nowMs = System.currentTimeMillis()
+        runCatching {
+            providers[source]?.getUserListenStat() ?: PlatformListenStat(
+                sourceId = source.id,
+                lastSyncedAtMs = nowMs,
+                status = PlatformListenSyncStatus.UNSUPPORTED,
+                message = "${source.displayName} 暂不支持自动同步，可手动校准",
+            )
+        }.getOrElse { e ->
+            PlatformListenStat(
+                sourceId = source.id,
+                lastSyncedAtMs = nowMs,
+                status = PlatformListenSyncStatus.ERROR,
+                message = "同步失败：${e.message ?: "网络异常"}",
+            )
+        }
+    }
+
+    suspend fun syncAllFourPlatformListenStats(): List<PlatformListenStat> = coroutineScope {
+        ListeningStats.SYNCED_LISTEN_SOURCES.map { src ->
+            async(Dispatchers.IO) { syncPlatformListenStat(src) }
+        }.awaitAll()
     }
 
     suspend fun createQrLogin(sourceId: String): QRLoginSession? = withContext(Dispatchers.IO) {

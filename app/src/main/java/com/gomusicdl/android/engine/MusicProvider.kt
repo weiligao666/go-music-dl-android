@@ -3,6 +3,7 @@ package com.gomusicdl.android.engine
 import com.gomusicdl.android.model.AudioQuality
 import com.gomusicdl.android.model.MusicSource
 import com.gomusicdl.android.model.ParsedLyrics
+import com.gomusicdl.android.model.PlatformListenStat
 import com.gomusicdl.android.model.Playlist
 import com.gomusicdl.android.model.PlaylistCategory
 import com.gomusicdl.android.model.QRLoginResult
@@ -51,6 +52,8 @@ interface MusicProvider {
     fun getCategoryPlaylists(categoryId: String, page: Int = 1, limit: Int = 24): List<Playlist> = emptyList()
 
     fun getUserPlaylists(page: Int = 1, limit: Int = 30): List<Playlist> = emptyList()
+
+    fun getUserListenStat(): PlatformListenStat? = null
 
     fun createQrLogin(): QRLoginSession? = null
 

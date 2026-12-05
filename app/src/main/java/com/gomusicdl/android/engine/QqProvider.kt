@@ -3,7 +3,10 @@ package com.gomusicdl.android.engine
 import com.gomusicdl.android.model.AudioQuality
 import com.gomusicdl.android.model.MusicSource
 import com.gomusicdl.android.model.ParsedLyrics
+import com.gomusicdl.android.model.PlatformListenStat
+import com.gomusicdl.android.model.PlatformListenSyncStatus
 import com.gomusicdl.android.model.Playlist
+import com.gomusicdl.android.model.parseChineseDurationToSeconds
 import com.gomusicdl.android.model.PlaylistCategory
 import com.gomusicdl.android.model.QRLoginResult
 import com.gomusicdl.android.model.QRLoginSession
@@ -678,6 +681,251 @@ class QqProvider(initialCookie: String = "") : MusicProvider {
             )
         }
         return out
+    }
+
+    override fun getUserListenStat(): PlatformListenStat {
+        val nowMs = System.currentTimeMillis()
+        if (cookie.isBlank()) {
+            return PlatformListenStat(
+                sourceId = source.id,
+                lastSyncedAtMs = nowMs,
+                status = PlatformListenSyncStatus.NEED_LOGIN,
+                message = "未登录 QQ 音乐账号，登录后可尝试同步听歌时长，或点击右侧「校准」手动录入",
+            )
+        }
+        val map = HttpClientFactory.parseCookieMap(cookie)
+        val uin = extractUin()
+        val musicKey = listOf(map["qqmusic_key"], map["qm_keyst"], map["musickey"])
+            .firstOrNull { !it.isNullOrBlank() }
+            ?.trim()
+            .orEmpty()
+        if (uin == "0" && musicKey.isBlank()) {
+            return PlatformListenStat(
+                sourceId = source.id,
+                lastSyncedAtMs = nowMs,
+                status = PlatformListenSyncStatus.NEED_LOGIN,
+                message = "QQ 音乐 Cookie 缺少登录票据，请重新登录后同步",
+            )
+        }
+        val payload = JSONObject().apply {
+            put(
+                "comm",
+                JSONObject().apply {
+                    put("ct", 24)
+                    put("cv", 0)
+                    put("platform", "yqq")
+                    put("format", "json")
+                    if (uin != "0") put("uin", uin)
+                    if (musicKey.isNotBlank()) put("authst", musicKey)
+                }
+            )
+            put(
+                "profileReport",
+                JSONObject()
+                    .put("module", "music.recommend.UserProfileSettingSvr")
+                    .put("method", "GetProfileReport")
+                    .put("param", JSONObject())
+            )
+            put(
+                "listenDetail",
+                JSONObject()
+                    .put("module", "music.listening.ListeningSvr")
+                    .put("method", "QueryListeningDetail")
+                    .put("param", JSONObject())
+            )
+        }
+        val musicuRaw = runCatching {
+            HttpClientFactory.postJson(
+                url = "https://u.y.qq.com/cgi-bin/musicu.fcg",
+                jsonBody = payload.toString(),
+                headers = headers(referer = "https://y.qq.com/"),
+                randomIp = true,
+            )
+        }.getOrNull()
+
+        val homepageRaw = if (uin != "0") {
+            runCatching {
+                val url = "https://c.y.qq.com/rsc/fcgi-bin/fcg_get_profile_homepage.fcg?cid=205360838&userid=$uin&reqfrom=1&format=json"
+                HttpClientFactory.getString(
+                    url = url,
+                    headers = headers(referer = "https://y.qq.com/portal/profile.html"),
+                    randomIp = true,
+                )
+            }.getOrNull()
+        } else {
+            null
+        }
+        return parseQqListenStatJson(musicuRaw, homepageRaw, uin, nowMs)
+    }
+
+    internal fun parseQqListenStatJson(
+        musicuRaw: String?,
+        homepageRaw: String?,
+        uin: String = "",
+        nowMs: Long = System.currentTimeMillis(),
+    ): PlatformListenStat {
+        var nickname = ""
+        var syncedSeconds = 0L
+        var listenSongs = 0L
+        var loginExpired = false
+        var listenCode = -1
+
+        musicuRaw?.trim()?.takeIf { it.startsWith("{") }?.let { raw ->
+            runCatching {
+                val root = JSONObject(raw)
+                val listenReq = root.optJSONObject("listenDetail")
+                if (listenReq != null) {
+                    listenCode = listenReq.optInt("code", -1)
+                    if (listenCode == 1000) loginExpired = true
+                    if (listenCode == 0) {
+                        val d = listenReq.optJSONObject("data")
+                        if (d != null) {
+                            extractDurationSecondsFromJson(d)?.let { if (it > syncedSeconds) syncedSeconds = it }
+                        }
+                    }
+                }
+                val profileReq = root.optJSONObject("profileReport")
+                if (profileReq != null) {
+                    val pCode = profileReq.optInt("code", -1)
+                    if (pCode == 1000) loginExpired = true
+                    if (pCode == 0) {
+                        val d = profileReq.optJSONObject("data")
+                        val card = d?.optJSONObject("UserInfoCard")
+                        val cardNick = card?.firstStr("NickName", "nickName", "nick").orEmpty()
+                        if (cardNick.isNotBlank()) nickname = cardNick
+                        val reportArr = d?.optJSONObject("ListeningReport")?.optJSONArray("Report")
+                        if (reportArr != null) {
+                            extractDurationSecondsFromArray(reportArr)?.let {
+                                if (it > syncedSeconds) syncedSeconds = it
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        homepageRaw?.let { raw ->
+            runCatching {
+                val unwrapped = HttpClientFactory.unwrapJsonp(raw).trim()
+                if (unwrapped.startsWith("{")) {
+                    val root = JSONObject(unwrapped)
+                    if (root.optInt("code", 0) == 1000) {
+                        loginExpired = true
+                    } else {
+                        val data = root.optJSONObject("data")
+                        val creator = data?.optJSONObject("creator")
+                        if (nickname.isBlank()) {
+                            nickname = creator?.firstStr("nick", "nickname").orEmpty()
+                        }
+                        if (creator != null) {
+                            val nums = creator.optJSONObject("nums")
+                            val songs = nums?.optLong("favsongnum", 0L) ?: 0L
+                            if (songs > listenSongs) listenSongs = songs
+                            extractDurationSecondsFromJson(creator)?.let {
+                                if (it > syncedSeconds) syncedSeconds = it
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        val displayAccount = nickname.ifBlank { if (uin.isNotBlank() && uin != "0") "QQ $uin" else "" }
+        return when {
+            syncedSeconds > 0L -> PlatformListenStat(
+                sourceId = source.id,
+                syncedSeconds = syncedSeconds,
+                listenSongsCount = listenSongs,
+                accountName = displayAccount,
+                lastSyncedAtMs = nowMs,
+                status = PlatformListenSyncStatus.SYNCED,
+                message = "已同步 QQ 音乐云端听歌时长",
+            )
+            loginExpired && nickname.isBlank() -> PlatformListenStat(
+                sourceId = source.id,
+                accountName = displayAccount,
+                lastSyncedAtMs = nowMs,
+                status = PlatformListenSyncStatus.NEED_LOGIN,
+                message = "QQ 音乐登录态已过期，请重新登录后重试",
+            )
+            nickname.isNotBlank() || listenCode == 10007 -> PlatformListenStat(
+                sourceId = source.id,
+                listenSongsCount = listenSongs,
+                accountName = displayAccount,
+                lastSyncedAtMs = nowMs,
+                status = PlatformListenSyncStatus.PARTIAL,
+                message = "已识别 QQ 账号，但 QQ 音乐接口暂未开放累计总时长读取，请点右侧「校准」填入 QQ 音乐个人页时长参与累加",
+            )
+            else -> PlatformListenStat(
+                sourceId = source.id,
+                accountName = displayAccount,
+                lastSyncedAtMs = nowMs,
+                status = PlatformListenSyncStatus.ERROR,
+                message = "QQ 音乐时长接口暂不可用，可点击右侧「校准」手动填入历史时长",
+            )
+        }
+    }
+
+    private fun extractDurationSecondsFromArray(arr: JSONArray): Long? {
+        var best = 0L
+        for (i in 0 until arr.length()) {
+            val item = arr.opt(i) ?: continue
+            val candidate = when (item) {
+                is JSONObject -> extractDurationSecondsFromJson(item)
+                is JSONArray -> extractDurationSecondsFromArray(item)
+                is String -> parseChineseDurationToSeconds(item)
+                else -> null
+            }
+            if (candidate != null && candidate > best) best = candidate
+        }
+        return best.takeIf { it > 0L }
+    }
+
+    private fun extractDurationSecondsFromJson(obj: JSONObject, depth: Int = 0): Long? {
+        if (depth > 4) return null
+        val secKeys = listOf(
+            "total_listen_time", "totalListenTime", "total_time", "totalTime",
+            "total_duration", "totalDuration", "listen_time", "listenTime",
+            "listen_duration", "listenDuration", "play_time", "playTime",
+        )
+        for (k in secKeys) {
+            if (obj.has(k) && !obj.isNull(k)) {
+                val v = obj.optLong(k, -1L)
+                if (v > 0L) return v
+            }
+        }
+        val minKeys = listOf("total_min", "totalMin", "listen_min", "listenMin", "total_minutes", "listen_minutes")
+        for (k in minKeys) {
+            if (obj.has(k) && !obj.isNull(k)) {
+                val v = obj.optLong(k, -1L)
+                if (v > 0L) return v * 60L
+            }
+        }
+        val msKeys = listOf("total_time_ms", "listen_time_ms", "total_duration_ms")
+        for (k in msKeys) {
+            if (obj.has(k) && !obj.isNull(k)) {
+                val v = obj.optLong(k, -1L)
+                if (v >= 1000L) return v / 1000L
+            }
+        }
+        var best = 0L
+        for (k in obj.keys()) {
+            val v = obj.opt(k) ?: continue
+            val candidate = when (v) {
+                is String -> {
+                    val looksLikeListenText = v.contains("听") || v.contains("时长") ||
+                        k.contains("time", ignoreCase = true) || k.contains("duration", ignoreCase = true) ||
+                        k.contains("title", ignoreCase = true) || k.contains("desc", ignoreCase = true) ||
+                        k.contains("text", ignoreCase = true) || k.contains("sub", ignoreCase = true)
+                    if (looksLikeListenText) parseChineseDurationToSeconds(v) else null
+                }
+                is JSONObject -> extractDurationSecondsFromJson(v, depth + 1)
+                is JSONArray -> extractDurationSecondsFromArray(v)
+                else -> null
+            }
+            if (candidate != null && candidate > best) best = candidate
+        }
+        return best.takeIf { it > 0L }
     }
 
     // --- QQ QR Login with persistent in-memory session jar ---

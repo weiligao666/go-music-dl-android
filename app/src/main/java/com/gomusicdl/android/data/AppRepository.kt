@@ -8,9 +8,12 @@ import com.gomusicdl.android.model.DesktopLyricsCardStep
 import com.gomusicdl.android.model.DownloadDirMode
 import com.gomusicdl.android.model.DownloadStatus
 import com.gomusicdl.android.model.DownloadTask
+import com.gomusicdl.android.model.ListeningStats
 import com.gomusicdl.android.model.LocalCollection
 import com.gomusicdl.android.model.MusicSource
 import com.gomusicdl.android.model.PlayMode
+import com.gomusicdl.android.model.PlatformListenStat
+import com.gomusicdl.android.model.PlatformListenSyncStatus
 import com.gomusicdl.android.model.Playlist
 import com.gomusicdl.android.model.SavedPlaybackState
 import com.gomusicdl.android.model.Song
@@ -51,6 +54,12 @@ class AppRepository(private val context: Context) {
 
     private val _boundPlaylists = MutableStateFlow(loadBoundPlaylists())
     val boundPlaylists: StateFlow<List<Playlist>> = _boundPlaylists.asStateFlow()
+
+    private val _listeningStats = MutableStateFlow(loadListeningStats())
+    val listeningStats: StateFlow<ListeningStats> = _listeningStats.asStateFlow()
+
+    @Volatile
+    private var lastListeningSaveMs: Long = 0L
 
     fun updateSettings(transform: (AppSettings) -> AppSettings) {
         val previous = _settings.value
@@ -401,6 +410,161 @@ class AppRepository(private val context: Context) {
                 )
             }
             File(dataDir, "bound_playlists.json").writeText(arr.toString())
+        }
+    }
+
+    // --- Listening Duration Stats (本机听歌时长 + 四平台同步累加) ---
+
+    @Synchronized
+    fun addLocalListenSeconds(
+        deltaSeconds: Long,
+        sourceId: String,
+        nowMs: Long = System.currentTimeMillis(),
+        forcePersist: Boolean = false,
+    ) {
+        if (deltaSeconds <= 0L) {
+            if (forcePersist) saveListeningStats(_listeningStats.value)
+            return
+        }
+        val dateKey = ListeningStats.dateKeyFor(nowMs)
+        val next = _listeningStats.value.withLocalDelta(deltaSeconds, sourceId, dateKey)
+        _listeningStats.value = next
+        if (forcePersist || nowMs - lastListeningSaveMs >= 10_000L) {
+            lastListeningSaveMs = nowMs
+            saveListeningStats(next)
+        }
+    }
+
+    @Synchronized
+    fun flushListeningStats() {
+        lastListeningSaveMs = System.currentTimeMillis()
+        saveListeningStats(_listeningStats.value)
+    }
+
+    @Synchronized
+    fun updatePlatformListenStat(stat: PlatformListenStat) {
+        val next = _listeningStats.value.withPlatformStat(stat)
+        _listeningStats.value = next
+        lastListeningSaveMs = System.currentTimeMillis()
+        saveListeningStats(next)
+    }
+
+    @Synchronized
+    fun setManualPlatformListenSeconds(sourceId: String, manualSeconds: Long) {
+        val next = _listeningStats.value.withManualPlatformSeconds(sourceId, manualSeconds)
+        _listeningStats.value = next
+        lastListeningSaveMs = System.currentTimeMillis()
+        saveListeningStats(next)
+    }
+
+    @Synchronized
+    fun setPlatformIncludedInTotal(sourceId: String, included: Boolean) {
+        val next = _listeningStats.value.withPlatformIncluded(sourceId, included)
+        _listeningStats.value = next
+        lastListeningSaveMs = System.currentTimeMillis()
+        saveListeningStats(next)
+    }
+
+    @Synchronized
+    fun setLocalIncludedInTotal(included: Boolean) {
+        val next = _listeningStats.value.copy(includeLocalInTotal = included)
+        _listeningStats.value = next
+        lastListeningSaveMs = System.currentTimeMillis()
+        saveListeningStats(next)
+    }
+
+    @Synchronized
+    fun resetLocalListenStats() {
+        val next = _listeningStats.value.copy(
+            localTotalSeconds = 0L,
+            todayDate = ListeningStats.dateKeyFor(),
+            todayLocalSeconds = 0L,
+            localBySourceSeconds = emptyMap(),
+        )
+        _listeningStats.value = next
+        lastListeningSaveMs = System.currentTimeMillis()
+        saveListeningStats(next)
+    }
+
+    private fun loadListeningStats(): ListeningStats {
+        val file = File(dataDir, "listening_stats.json")
+        if (!file.exists()) return ListeningStats()
+        return runCatching {
+            val obj = JSONObject(file.readText())
+            val bySource = linkedMapOf<String, Long>()
+            obj.optJSONObject("localBySourceSeconds")?.let { mapObj ->
+                for (k in mapObj.keys()) {
+                    val v = mapObj.optLong(k, 0L)
+                    if (v > 0L) bySource[k] = v
+                }
+            }
+            val platforms = ListeningStats.defaultPlatforms().toMutableMap()
+            obj.optJSONObject("platforms")?.let { pObj ->
+                for (k in pObj.keys()) {
+                    val item = pObj.optJSONObject(k) ?: continue
+                    val srcId = item.optString("sourceId", k).trim()
+                    if (srcId.isEmpty()) continue
+                    platforms[srcId] = PlatformListenStat(
+                        sourceId = srcId,
+                        syncedSeconds = item.optLong("syncedSeconds", 0L).coerceAtLeast(0L),
+                        manualSeconds = item.optLong("manualSeconds", -1L),
+                        includeInTotal = item.optBoolean("includeInTotal", true),
+                        listenSongsCount = item.optLong("listenSongsCount", 0L).coerceAtLeast(0L),
+                        levelText = item.optString("levelText"),
+                        accountName = item.optString("accountName"),
+                        lastSyncedAtMs = item.optLong("lastSyncedAtMs", 0L),
+                        status = PlatformListenSyncStatus.fromId(item.optString("status")),
+                        message = item.optString("message"),
+                    )
+                }
+            }
+            ListeningStats(
+                localTotalSeconds = obj.optLong("localTotalSeconds", 0L).coerceAtLeast(0L),
+                todayDate = obj.optString("todayDate"),
+                todayLocalSeconds = obj.optLong("todayLocalSeconds", 0L).coerceAtLeast(0L),
+                localBySourceSeconds = bySource,
+                includeLocalInTotal = obj.optBoolean("includeLocalInTotal", true),
+                platforms = platforms,
+            )
+        }.getOrDefault(ListeningStats())
+    }
+
+    @Synchronized
+    private fun saveListeningStats(stats: ListeningStats) {
+        runCatching {
+            val bySourceObj = JSONObject()
+            stats.localBySourceSeconds.forEach { (k, v) -> if (v > 0L) bySourceObj.put(k, v) }
+            val platformsObj = JSONObject()
+            stats.orderedPlatforms().forEach { p ->
+                platformsObj.put(
+                    p.sourceId,
+                    JSONObject()
+                        .put("sourceId", p.sourceId)
+                        .put("syncedSeconds", p.syncedSeconds)
+                        .put("manualSeconds", p.manualSeconds)
+                        .put("includeInTotal", p.includeInTotal)
+                        .put("listenSongsCount", p.listenSongsCount)
+                        .put("levelText", p.levelText)
+                        .put("accountName", p.accountName)
+                        .put("lastSyncedAtMs", p.lastSyncedAtMs)
+                        .put("status", p.status.id)
+                        .put("message", p.message)
+                )
+            }
+            val root = JSONObject()
+                .put("localTotalSeconds", stats.localTotalSeconds)
+                .put("todayDate", stats.todayDate)
+                .put("todayLocalSeconds", stats.todayLocalSeconds)
+                .put("localBySourceSeconds", bySourceObj)
+                .put("includeLocalInTotal", stats.includeLocalInTotal)
+                .put("platforms", platformsObj)
+            val tmp = File(dataDir, "listening_stats.json.tmp")
+            val target = File(dataDir, "listening_stats.json")
+            tmp.writeText(root.toString())
+            if (!tmp.renameTo(target)) {
+                target.writeText(root.toString())
+                tmp.delete()
+            }
         }
     }
 
