@@ -34,6 +34,7 @@ import com.gomusicdl.android.R
 import com.gomusicdl.android.model.AppSettings
 import com.gomusicdl.android.model.DesktopLyricsCardStep
 import com.gomusicdl.android.model.LyricLine
+import com.gomusicdl.android.model.LyricSecondaryMode
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -74,6 +75,7 @@ class DesktopLyricsService : Service() {
     private val colorButtons = mutableListOf<Pair<Long, TextView>>()
     private var selectedColor: Long? = null
     private var playPauseBtn: TextView? = null
+    private var secondaryModeBtn: TextView? = null
     private var lyricsCanvasView: FloatingKaraokeView? = null
     private var layoutParams: WindowManager.LayoutParams? = null
 
@@ -192,10 +194,22 @@ class DesktopLyricsService : Service() {
         val btnPrev = createToolbarButton("⏮︎", "上一首") { app.playerController.playPrevious() }
         val btnPlay = createToolbarButton("▶︎", "播放或暂停") { app.playerController.togglePlayPause() }
         val btnNext = createToolbarButton("⏭︎", "下一首") { app.playerController.playNext() }
-        val btnTranslation = createToolbarButton("双行", "切换歌词双行显示") {
-            app.repository.updateSettings { it.copy(desktopLyricsShowTranslation = !it.desktopLyricsShowTranslation) }
+        val btnTranslation = createToolbarButton("译", "切换歌词副行显示（译/音/全/关）") {
+            app.repository.updateSettings { st ->
+                val nextMode = when (st.desktopLyricsSecondaryMode) {
+                    LyricSecondaryMode.TRANSLATION -> LyricSecondaryMode.ROMAJI
+                    LyricSecondaryMode.ROMAJI -> LyricSecondaryMode.BOTH
+                    LyricSecondaryMode.BOTH -> LyricSecondaryMode.OFF
+                    LyricSecondaryMode.OFF -> LyricSecondaryMode.TRANSLATION
+                }
+                st.copy(
+                    desktopLyricsSecondaryMode = nextMode,
+                    desktopLyricsShowTranslation = nextMode != LyricSecondaryMode.OFF,
+                )
+            }
         }
         playPauseBtn = btnPlay
+        secondaryModeBtn = btnTranslation
         listOf(btnLock, btnPrev, btnPlay, btnNext, btnTranslation).forEach {
             playbackRow.addView(it, LinearLayout.LayoutParams(0, dp(48), 1f))
         }
@@ -406,10 +420,14 @@ class DesktopLyricsService : Service() {
                 }
             }
         }
+        secondaryModeBtn?.let { btn ->
+            val label = settings.desktopLyricsSecondaryMode.shortLabel
+            if (btn.text != label) btn.text = label
+        }
         lyricsCanvasView?.updateAppearance(
             fontSizeSp = settings.desktopLyricsFontSizeSp,
             highlightColor = settings.desktopLyricsColor.toInt(),
-            showSecondLine = settings.desktopLyricsShowTranslation,
+            showSecondLine = settings.desktopLyricsSecondaryMode != LyricSecondaryMode.OFF,
         )
     }
 
@@ -446,32 +464,43 @@ class DesktopLyricsService : Service() {
         }
 
         val lines = playback.lyrics.lines
+        val effectivePos = playback.effectiveLyricPositionMs
+        val secMode = settings.desktopLyricsSecondaryMode
         if (lines.isEmpty()) {
             lyricsCanvasView?.updateLyricState(
                 activeLine = null,
                 fallbackPrimary = song.name,
-                secondaryText = if (settings.desktopLyricsShowTranslation) song.artist.ifBlank { "暂无同步歌词" } else "",
-                positionMs = playback.positionMs,
+                secondaryText = if (secMode != LyricSecondaryMode.OFF) song.artist.ifBlank { "暂无同步歌词" } else "",
+                positionMs = effectivePos,
             )
             return
         }
 
-        val idx = playback.lyrics.activeLineIndex(playback.positionMs)
+        val idx = playback.lyrics.activeLineIndex(effectivePos)
         val activeLine = if (idx in lines.indices) lines[idx] else lines.first()
-        val secondary = if (!settings.desktopLyricsShowTranslation) {
-            ""
-        } else if (activeLine.translation.isNotBlank()) {
-            activeLine.translation
-        } else {
-            val nextIdx = if (idx < 0) 1 else idx + 1
-            lines.getOrNull(nextIdx)?.text.orEmpty()
+        val nextLineText = lines.getOrNull(if (idx < 0) 1 else idx + 1)?.text.orEmpty()
+        val secondary = when (secMode) {
+            LyricSecondaryMode.OFF -> ""
+            LyricSecondaryMode.TRANSLATION -> activeLine.translation.ifBlank {
+                activeLine.romaji.ifBlank { nextLineText }
+            }
+            LyricSecondaryMode.ROMAJI -> activeLine.romaji.ifBlank {
+                activeLine.translation.ifBlank { nextLineText }
+            }
+            LyricSecondaryMode.BOTH -> when {
+                activeLine.romaji.isNotBlank() && activeLine.translation.isNotBlank() ->
+                    "${activeLine.romaji} · ${activeLine.translation}"
+                activeLine.romaji.isNotBlank() -> activeLine.romaji
+                activeLine.translation.isNotBlank() -> activeLine.translation
+                else -> nextLineText
+            }
         }
 
         lyricsCanvasView?.updateLyricState(
             activeLine = activeLine,
             fallbackPrimary = activeLine.text,
             secondaryText = secondary,
-            positionMs = playback.positionMs,
+            positionMs = effectivePos,
         )
     }
 
@@ -507,6 +536,7 @@ class DesktopLyricsService : Service() {
         controlBar = null
         colorButtons.clear()
         playPauseBtn = null
+        secondaryModeBtn = null
         lyricsCanvasView = null
         layoutParams = null
         selectedColor = null

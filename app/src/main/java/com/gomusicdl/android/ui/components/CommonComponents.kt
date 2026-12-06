@@ -351,8 +351,8 @@ fun MiniPlayerBar(
 ) {
     val song = state.currentSong ?: return
     val progress = if (state.durationMs > 0L) (state.positionMs.toFloat() / state.durationMs.toFloat()).coerceIn(0f, 1f) else 0f
-    val activeLyricText = remember(state.lyrics, state.positionMs) {
-        val idx = state.lyrics.activeLineIndex(state.positionMs)
+    val activeLyricText = remember(state.lyrics, state.positionMs, state.lyricOffsetMs) {
+        val idx = state.lyrics.activeLineIndex(state.effectiveLyricPositionMs)
         state.lyrics.lines.getOrNull(idx)?.text.orEmpty()
     }
     Surface(
@@ -431,19 +431,26 @@ fun MiniPlayerBar(
 
 @Composable
 fun AddToCollectionDialog(
-    song: Song,
+    songs: List<Song>,
     collections: List<LocalCollection>,
     onDismiss: () -> Unit,
     onAddToExisting: (Long) -> Unit,
     onCreateAndAdd: (String) -> Unit,
 ) {
+    val first = songs.firstOrNull() ?: return
     var newName by remember { mutableStateOf("") }
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("收藏到自建歌单") },
+        title = { Text(if (songs.size > 1) "批量收藏到自建歌单 (${songs.size} 首)" else "收藏到自建歌单") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("歌曲：${song.name} - ${song.artist}", style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(
+                    text = if (songs.size == 1) "歌曲：${first.name} - ${first.artist}"
+                    else "已选 ${songs.size} 首歌曲（含：${first.name} 等）",
+                    style = MaterialTheme.typography.bodySmall,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     OutlinedTextField(
                         value = newName,

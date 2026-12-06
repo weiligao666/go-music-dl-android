@@ -18,19 +18,25 @@ import java.io.FileOutputStream
 import androidx.core.app.NotificationManagerCompat
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.gomusicdl.android.BuildConfig
 import com.gomusicdl.android.GoMusicApp
 import com.gomusicdl.android.data.AppAppearanceManager
+import com.gomusicdl.android.data.AppBackupPayload
+import com.gomusicdl.android.data.BackupManager
 import com.gomusicdl.android.data.LocalMusicScanner
 import com.gomusicdl.android.data.PinShortcutResult
+import com.gomusicdl.android.data.RestoreMergeMode
 import com.gomusicdl.android.engine.CryptoUtils
 import com.gomusicdl.android.engine.ParsedLinkResult
 import com.gomusicdl.android.player.AudioCacheManager
 import com.gomusicdl.android.player.DesktopLyricsService
 import com.gomusicdl.android.player.LyricsOverlayState
+import com.gomusicdl.android.player.NetworkQualityPolicy
 import com.gomusicdl.android.model.AppIconPreset
 import com.gomusicdl.android.model.AppSettings
 import com.gomusicdl.android.model.AudioQuality
 import com.gomusicdl.android.model.DetailListKind
+import com.gomusicdl.android.model.EqPreset
 import com.gomusicdl.android.model.ListeningStats
 import com.gomusicdl.android.model.LocalCollection
 import com.gomusicdl.android.model.MusicSource
@@ -84,6 +90,10 @@ data class DetailPageState(
     val listKind: DetailListKind = DetailListKind.ONLINE,
     val sortOrder: PlaylistSortOrder = PlaylistSortOrder.DEFAULT,
     val isReordering: Boolean = false,
+    val searchVisible: Boolean = false,
+    val searchQuery: String = "",
+    val batchMode: Boolean = false,
+    val selectedSongKeys: Set<String> = emptySet(),
 ) {
     val isPersistedList: Boolean
         get() = listKind == DetailListKind.LOCAL_COLLECTION ||
@@ -141,10 +151,16 @@ data class MainUiState(
     // Modals
     val showNowPlaying: Boolean = false,
     val showQueueSheet: Boolean = false,
-    val songForCollectionDialog: Song? = null,
+    val showEqualizerSheet: Boolean = false,
+    val songsForCollectionDialog: List<Song> = emptyList(),
     val songForSwitchSource: Song? = null,
     val alternativeSources: List<Song> = emptyList(),
     val isLoadingAlternatives: Boolean = false,
+    val lyricSearchCandidates: List<Song> = emptyList(),
+    val isSearchingLyrics: Boolean = false,
+    val pendingBackupRestore: AppBackupPayload? = null,
+    val pendingBackupSourceLabel: String = "",
+    val isBackupBusy: Boolean = false,
     val qrLogin: QrLoginUiState? = null,
     val overlayAllowed: Boolean = false,
     val notificationsAllowed: Boolean = false,
@@ -187,6 +203,18 @@ class AppViewModel : ViewModel() {
             _ui.update { it.copy(audioCacheBytes = bytes) }
             showToast("已清理试听磁盘缓存")
         }
+    }
+
+    fun setAudioCacheMaxMb(maxMb: Int) {
+        val clamped = maxMb.coerceIn(128, 4096)
+        repository.updateSettings { it.copy(audioCacheMaxMb = clamped) }
+        viewModelScope.launch(Dispatchers.IO) {
+            AudioCacheManager.updateCacheLimitMb(app, clamped)
+            val bytes = AudioCacheManager.getCacheSizeBytes(app)
+            _ui.update { it.copy(audioCacheBytes = bytes) }
+        }
+        val label = if (clamped >= 1024) "${clamped / 1024} GB" else "$clamped MB"
+        showToast("试听缓存上限已调整为 $label")
     }
 
     fun showToast(msg: String) {
@@ -405,9 +433,8 @@ class AppViewModel : ViewModel() {
     fun downloadSelectedSearchSongs() {
         val selected = _ui.value.songResults.filter { it.uniqueKey in _ui.value.selectedSongKeys }
         if (selected.isEmpty()) return
-        downloadManager.enqueueBatch(selected)
+        enqueueBatchWithNetworkNotice(selected)
         _ui.update { it.copy(batchMode = false, selectedSongKeys = emptySet()) }
-        showToast("已将 ${selected.size} 首歌曲加入下载队列")
     }
 
     // --- Discover ---
@@ -1022,6 +1049,194 @@ class AppViewModel : ViewModel() {
         showToast("已导入「${detail.title}」到自建歌单")
     }
 
+    // --- Detail Page Search, Batch Selection, Dedup & Rename ---
+
+    fun setDetailSearchVisible(visible: Boolean) {
+        _ui.update { st ->
+            st.detailPage?.let { cur ->
+                st.copy(
+                    detailPage = cur.copy(
+                        searchVisible = visible,
+                        searchQuery = if (visible) cur.searchQuery else "",
+                    )
+                )
+            } ?: st
+        }
+    }
+
+    fun updateDetailSearchQuery(query: String) {
+        _ui.update { st ->
+            st.detailPage?.let { cur ->
+                st.copy(detailPage = cur.copy(searchQuery = query))
+            } ?: st
+        }
+    }
+
+    fun toggleDetailBatchMode(enabled: Boolean? = null) {
+        _ui.update { st ->
+            st.detailPage?.let { cur ->
+                val target = enabled ?: !cur.batchMode
+                st.copy(
+                    detailPage = cur.copy(
+                        batchMode = target,
+                        isReordering = if (target) false else cur.isReordering,
+                        selectedSongKeys = if (target) cur.selectedSongKeys else emptySet(),
+                    )
+                )
+            } ?: st
+        }
+    }
+
+    fun toggleDetailSongSelected(song: Song) {
+        _ui.update { st ->
+            st.detailPage?.let { cur ->
+                val next = cur.selectedSongKeys.toMutableSet()
+                if (!next.add(song.uniqueKey)) next.remove(song.uniqueKey)
+                st.copy(detailPage = cur.copy(selectedSongKeys = next))
+            } ?: st
+        }
+    }
+
+    fun selectAllVisibleDetailSongs(visibleSongs: List<Song>) {
+        val visibleKeys = visibleSongs.map { it.uniqueKey }.toSet()
+        if (visibleKeys.isEmpty()) return
+        _ui.update { st ->
+            st.detailPage?.let { cur ->
+                val allSelected = visibleKeys.all { it in cur.selectedSongKeys }
+                val next = if (allSelected) {
+                    cur.selectedSongKeys - visibleKeys
+                } else {
+                    cur.selectedSongKeys + visibleKeys
+                }
+                st.copy(detailPage = cur.copy(selectedSongKeys = next))
+            } ?: st
+        }
+    }
+
+    fun downloadSelectedDetailSongs() {
+        val detail = _ui.value.detailPage ?: return
+        val selected = detail.songs.filter { it.uniqueKey in detail.selectedSongKeys && !it.isLocal }
+        if (selected.isEmpty()) {
+            showToast("所选曲目中没有可下载的在线歌曲")
+            return
+        }
+        enqueueBatchWithNetworkNotice(selected)
+        toggleDetailBatchMode(false)
+    }
+
+    fun addSelectedDetailSongsToQueueNext() {
+        val detail = _ui.value.detailPage ?: return
+        val selected = detail.songs.filter { it.uniqueKey in detail.selectedSongKeys }
+        if (selected.isEmpty()) return
+        val added = playerController.addBatchToQueueNext(selected)
+        toggleDetailBatchMode(false)
+        showToast(if (added > 0) "已将 $added 首加入下一首待播" else "所选曲目已在播放中")
+    }
+
+    fun openBatchAddSelectedDetailToCollection() {
+        val detail = _ui.value.detailPage ?: return
+        val selected = detail.songs.filter { it.uniqueKey in detail.selectedSongKeys }
+        if (selected.isEmpty()) return
+        openBatchAddToCollection(selected)
+    }
+
+    fun removeSelectedFromDetail() {
+        val detail = _ui.value.detailPage ?: return
+        if (!detail.isPersistedList || detail.selectedSongKeys.isEmpty()) return
+        val keys = detail.selectedSongKeys
+        val removedCount = when (detail.listKind) {
+            DetailListKind.LOCAL_COLLECTION -> {
+                detail.localCollectionId?.let { repository.removeSongsFromCollection(it, keys) } ?: 0
+            }
+            DetailListKind.FAVORITES -> repository.removeFavoritesBatch(keys)
+            DetailListKind.RECENT -> repository.removeRecentPlayedBatch(keys)
+            DetailListKind.ONLINE -> 0
+        }
+        val remaining = detail.songs.filterNot { it.uniqueKey in keys }
+        val newSub = when (detail.listKind) {
+            DetailListKind.LOCAL_COLLECTION -> "自建歌单 · 共 ${remaining.size} 首"
+            else -> "共 ${remaining.size} 首"
+        }
+        _ui.update { st ->
+            st.detailPage?.let { cur ->
+                st.copy(
+                    detailPage = cur.copy(
+                        songs = remaining,
+                        originalSongs = remaining,
+                        subtitle = newSub,
+                        batchMode = false,
+                        selectedSongKeys = emptySet(),
+                    )
+                )
+            } ?: st
+        }
+        showToast("已移出 $removedCount 首歌曲")
+    }
+
+    fun renameDetailCollection(newName: String) {
+        val detail = _ui.value.detailPage ?: return
+        val colId = detail.localCollectionId ?: return
+        val cleaned = newName.trim()
+        if (cleaned.isEmpty()) {
+            showToast("歌单名称不能为空")
+            return
+        }
+        if (repository.renameCollection(colId, cleaned)) {
+            _ui.update { st ->
+                st.detailPage?.let { cur -> st.copy(detailPage = cur.copy(title = cleaned)) } ?: st
+            }
+            showToast("歌单已重命名为「$cleaned」")
+        }
+    }
+
+    fun renameLocalCollection(collectionId: Long, newName: String) {
+        val cleaned = newName.trim()
+        if (cleaned.isEmpty()) {
+            showToast("歌单名称不能为空")
+            return
+        }
+        if (repository.renameCollection(collectionId, cleaned)) {
+            _ui.update { st ->
+                val cur = st.detailPage
+                if (cur != null && cur.localCollectionId == collectionId) {
+                    st.copy(detailPage = cur.copy(title = cleaned))
+                } else st
+            }
+            showToast("歌单已重命名为「$cleaned」")
+        }
+    }
+
+    fun deduplicateDetailSongs() {
+        val detail = _ui.value.detailPage ?: return
+        if (detail.songs.size <= 1) return
+        val deduped = PlaylistSorter.deduplicateSongs(detail.songs)
+        val removed = detail.songs.size - deduped.size
+        if (removed <= 0) {
+            showToast("当前歌单没有检测到重复歌曲")
+            return
+        }
+        if (detail.isPersistedList) {
+            persistDetailSongs(detail, deduped)
+        }
+        val newSub = when (detail.listKind) {
+            DetailListKind.LOCAL_COLLECTION -> "自建歌单 · 共 ${deduped.size} 首"
+            DetailListKind.FAVORITES, DetailListKind.RECENT -> "共 ${deduped.size} 首"
+            DetailListKind.ONLINE -> "${detail.subtitle.substringBefore(" · 共")} · 共 ${deduped.size} 首"
+        }
+        _ui.update { st ->
+            st.detailPage?.let { cur ->
+                st.copy(
+                    detailPage = cur.copy(
+                        songs = deduped,
+                        originalSongs = if (cur.isPersistedList) deduped else cur.originalSongs,
+                        subtitle = newSub,
+                    )
+                )
+            } ?: st
+        }
+        showToast(if (detail.isPersistedList) "已智能去重 $removed 首并保存" else "已智能去重 $removed 首")
+    }
+
     // --- Local Music ---
     fun scanLocalMusic() {
         _ui.update { it.copy(isScanningLocal = true) }
@@ -1040,12 +1255,275 @@ class AppViewModel : ViewModel() {
         _ui.update { it.copy(showQueueSheet = show) }
     }
 
+    fun setShowEqualizerSheet(show: Boolean) {
+        _ui.update { it.copy(showEqualizerSheet = show) }
+    }
+
     fun openAddToCollection(song: Song) {
-        _ui.update { it.copy(songForCollectionDialog = song) }
+        _ui.update { it.copy(songsForCollectionDialog = listOf(song)) }
+    }
+
+    fun openBatchAddToCollection(songs: List<Song>) {
+        if (songs.isEmpty()) return
+        _ui.update { it.copy(songsForCollectionDialog = songs) }
     }
 
     fun closeAddToCollection() {
-        _ui.update { it.copy(songForCollectionDialog = null) }
+        _ui.update { it.copy(songsForCollectionDialog = emptyList()) }
+    }
+
+    fun addDialogSongsToCollection(collectionId: Long) {
+        val songs = _ui.value.songsForCollectionDialog
+        if (songs.isEmpty()) return
+        val added = repository.addSongsToCollection(collectionId, songs)
+        closeAddToCollection()
+        toggleDetailBatchMode(false)
+        showToast(
+            if (songs.size == 1) {
+                if (added > 0) "已收藏到歌单" else "该歌曲已在歌单中"
+            } else {
+                "已收藏 $added 首到歌单"
+            }
+        )
+    }
+
+    fun createCollectionWithDialogSongs(name: String) {
+        val songs = _ui.value.songsForCollectionDialog
+        if (songs.isEmpty()) return
+        repository.createCollection(name, songs = songs)
+        closeAddToCollection()
+        toggleDetailBatchMode(false)
+        showToast("已新建歌单「$name」并加入 ${songs.size} 首")
+    }
+
+    // --- Equalizer & Sound FX ---
+
+    fun setEqEnabled(enabled: Boolean) {
+        repository.updateSettings { it.copy(eqEnabled = enabled) }
+    }
+
+    fun selectEqPreset(preset: EqPreset) {
+        repository.updateSettings {
+            it.copy(
+                eqEnabled = true,
+                eqPreset = preset,
+                eqBandLevelsMb = if (preset == EqPreset.CUSTOM) it.normalizedEqBands else preset.bandLevelsMb,
+            )
+        }
+    }
+
+    fun setEqBandLevel(bandIndex: Int, levelMb: Int) {
+        if (bandIndex !in 0..4) return
+        repository.updateSettings { s ->
+            val next = s.normalizedEqBands.toMutableList()
+            next[bandIndex] = levelMb.coerceIn(-1200, 1200)
+            s.copy(
+                eqEnabled = true,
+                eqPreset = EqPreset.CUSTOM,
+                eqBandLevelsMb = next,
+            )
+        }
+    }
+
+    fun setBassBoostStrength(strength: Int) {
+        repository.updateSettings { it.copy(bassBoostStrength = strength.coerceIn(0, 1000)) }
+    }
+
+    fun resetEqualizer() {
+        repository.updateSettings {
+            it.copy(
+                eqPreset = EqPreset.FLAT,
+                eqBandLevelsMb = EqPreset.FLAT.bandLevelsMb,
+                bassBoostStrength = 0,
+            )
+        }
+        showToast("已重置均衡器曲线与重低音")
+    }
+
+    // --- Manual Lyric Search & Replace ---
+
+    fun searchLyricCandidates(keyword: String) {
+        val q = keyword.trim()
+        if (q.isEmpty()) return
+        _ui.update { it.copy(isSearchingLyrics = true, lyricSearchCandidates = emptyList()) }
+        viewModelScope.launch {
+            val results = aggregator.searchLyricCandidates(q)
+            _ui.update { it.copy(isSearchingLyrics = false, lyricSearchCandidates = results) }
+        }
+    }
+
+    fun applyManualLyricCandidate(candidate: Song, onApplied: (Boolean) -> Unit = {}) {
+        viewModelScope.launch {
+            val ok = playerController.applyManualLyricCandidate(candidate)
+            showToast(if (ok) "已更换歌词并按曲记忆" else "该候选曲目暂无可用歌词，请换一条试试")
+            onApplied(ok)
+        }
+    }
+
+    fun clearManualLyricOverride() {
+        playerController.clearManualLyricOverride()
+        showToast("已恢复当前歌曲默认歌词")
+    }
+
+    // --- Backup, Restore & M3U8 Playlist Sync ---
+
+    fun exportBackupToUri(uri: Uri, includeSensitive: Boolean) {
+        if (_ui.value.isBackupBusy) return
+        _ui.update { it.copy(isBackupBusy = true) }
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                runCatching {
+                    val snapshot = BackupManager.buildSnapshot(repository, BuildConfig.VERSION_NAME, includeSensitive)
+                    val json = BackupManager.encodeBackupJson(snapshot, includeSensitive)
+                    app.contentResolver.openOutputStream(uri)?.use { out ->
+                        out.write(json.toByteArray(Charsets.UTF_8))
+                    } ?: throw IllegalStateException("无法写入目标文件")
+                    snapshot.summarize()
+                }
+            }
+            _ui.update { it.copy(isBackupBusy = false) }
+            res.onSuccess { summary ->
+                showToast("备份已导出：喜欢 ${summary.favoritesCount} 首 · 自建歌单 ${summary.collectionsCount} 个")
+            }.onFailure { err ->
+                showToast("导出备份失败：${err.message ?: "写入出错"}")
+            }
+        }
+    }
+
+    fun importBackupFromUri(uri: Uri) {
+        if (_ui.value.isBackupBusy) return
+        _ui.update { it.copy(isBackupBusy = true) }
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                runCatching {
+                    val text = app.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
+                        ?: throw IllegalStateException("无法读取所选文件")
+                    BackupManager.decodeBackupJson(text, repository.settings.value).getOrThrow()
+                }
+            }
+            _ui.update { it.copy(isBackupBusy = false) }
+            res.onSuccess { payload ->
+                _ui.update {
+                    it.copy(
+                        pendingBackupRestore = payload,
+                        pendingBackupSourceLabel = "本地 JSON 备份文件",
+                    )
+                }
+            }.onFailure { err ->
+                showToast("解析备份失败：${err.message ?: "格式错误"}")
+            }
+        }
+    }
+
+    fun backupToWebDav(includeSensitive: Boolean) {
+        if (_ui.value.isBackupBusy) return
+        val cfg = repository.settings.value.webDav
+        if (cfg.url.isBlank()) {
+            showToast("请先在上方填写 WebDAV 服务器地址与账号")
+            return
+        }
+        _ui.update { it.copy(isBackupBusy = true) }
+        viewModelScope.launch {
+            val snapshot = withContext(Dispatchers.IO) {
+                BackupManager.buildSnapshot(repository, BuildConfig.VERSION_NAME, includeSensitive)
+            }
+            val json = withContext(Dispatchers.Default) {
+                BackupManager.encodeBackupJson(snapshot, includeSensitive)
+            }
+            val res = BackupManager.uploadBackupToWebDav(cfg, json)
+            _ui.update { it.copy(isBackupBusy = false) }
+            res.onSuccess { msg ->
+                repository.setLastWebDavBackupMs(System.currentTimeMillis())
+                showToast(msg)
+            }.onFailure { err ->
+                showToast(err.message ?: "WebDAV 备份失败")
+            }
+        }
+    }
+
+    fun fetchBackupFromWebDav() {
+        if (_ui.value.isBackupBusy) return
+        val cfg = repository.settings.value.webDav
+        if (cfg.url.isBlank()) {
+            showToast("请先在上方填写 WebDAV 服务器地址与账号")
+            return
+        }
+        _ui.update { it.copy(isBackupBusy = true) }
+        viewModelScope.launch {
+            val rawRes = BackupManager.downloadBackupFromWebDav(cfg)
+            val decoded = rawRes.mapCatching { text ->
+                BackupManager.decodeBackupJson(text, repository.settings.value).getOrThrow()
+            }
+            _ui.update { it.copy(isBackupBusy = false) }
+            decoded.onSuccess { payload ->
+                _ui.update {
+                    it.copy(
+                        pendingBackupRestore = payload,
+                        pendingBackupSourceLabel = "WebDAV 云端备份",
+                    )
+                }
+            }.onFailure { err ->
+                showToast(err.message ?: "拉取 WebDAV 备份失败")
+            }
+        }
+    }
+
+    fun confirmApplyBackupRestore(mode: RestoreMergeMode, restoreCookies: Boolean) {
+        val payload = _ui.value.pendingBackupRestore ?: return
+        _ui.update { it.copy(pendingBackupRestore = null, pendingBackupSourceLabel = "") }
+        viewModelScope.launch {
+            val summary = withContext(Dispatchers.IO) {
+                BackupManager.applyRestore(repository, payload, mode, restoreCookies)
+            }
+            aggregator.updateCookies(repository.cookies.value)
+            AudioCacheManager.updateCacheLimitMb(app, repository.settings.value.audioCacheMaxMb)
+            val modeTag = if (mode == RestoreMergeMode.MERGE) "合并恢复" else "覆盖恢复"
+            showToast("$modeTag 完成：喜欢 ${summary.favoritesCount} 首 · 自建歌单 ${summary.collectionsCount} 个")
+        }
+    }
+
+    fun dismissPendingBackupRestore() {
+        _ui.update { it.copy(pendingBackupRestore = null, pendingBackupSourceLabel = "") }
+    }
+
+    fun exportDetailPlaylistToM3u8Uri(uri: Uri) {
+        val detail = _ui.value.detailPage ?: return
+        if (detail.songs.isEmpty()) return
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                runCatching {
+                    val content = BackupManager.exportPlaylistToM3u8(detail.title, detail.songs)
+                    app.contentResolver.openOutputStream(uri)?.use { out ->
+                        out.write(content.toByteArray(Charsets.UTF_8))
+                    } ?: throw IllegalStateException("无法写入 M3U8 文件")
+                    detail.songs.size
+                }
+            }
+            res.onSuccess { count ->
+                showToast("已导出「${detail.title}」（$count 首）为 M3U8 歌单")
+            }.onFailure { err ->
+                showToast("导出 M3U8 失败：${err.message ?: "写入出错"}")
+            }
+        }
+    }
+
+    fun importM3u8FromUri(uri: Uri) {
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                runCatching {
+                    val text = app.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
+                        ?: throw IllegalStateException("无法读取 M3U8 文件")
+                    val (name, songs) = BackupManager.parseM3u8(text)
+                    require(songs.isNotEmpty()) { "M3U8 文件中未解析到任何歌曲条目" }
+                    repository.createCollection(name, "导入自 M3U8 歌单", songs)
+                }
+            }
+            res.onSuccess { col ->
+                showToast("已导入歌单「${col.name}」（共 ${col.trackCount} 首）")
+            }.onFailure { err ->
+                showToast("导入 M3U8 失败：${err.message ?: "格式错误"}")
+            }
+        }
     }
 
     fun openSwitchSource(song: Song) {
@@ -1410,8 +1888,22 @@ class AppViewModel : ViewModel() {
     }
 
     fun downloadSong(song: Song, quality: AudioQuality = repository.settings.value.defaultQuality) {
+        if (NetworkQualityPolicy.shouldBlockDownloadForContext(app, repository.settings.value)) {
+            showToast("已开启「仅 Wi-Fi 下载」，当前为移动网络，请连接 Wi-Fi 后下载")
+            return
+        }
         downloadManager.enqueue(song, quality)
         showToast("已加入下载队列：${song.name}")
+    }
+
+    fun enqueueBatchWithNetworkNotice(songs: List<Song>, quality: AudioQuality = repository.settings.value.defaultQuality) {
+        if (songs.isEmpty()) return
+        if (NetworkQualityPolicy.shouldBlockDownloadForContext(app, repository.settings.value)) {
+            showToast("已开启「仅 Wi-Fi 下载」，当前为移动网络，请连接 Wi-Fi 后再批量下载")
+            return
+        }
+        downloadManager.enqueueBatch(songs, quality)
+        showToast("已将 ${songs.size} 首歌曲加入下载队列")
     }
 
     private fun generateQrBitmap(content: String, size: Int): Bitmap? = runCatching {

@@ -233,6 +233,36 @@ class MusicAggregator {
         ParsedLyrics()
     }
 
+    /** Fetches lyrics specifically for the chosen candidate song (used by manual lyric replacement). */
+    suspend fun getLyricsExact(song: Song): ParsedLyrics = withContext(Dispatchers.IO) {
+        val exact = runCatching { providerFor(song.source)?.getLyrics(song) }.getOrNull()
+        if (exact != null && !exact.isEmpty) return@withContext exact
+        getLyrics(song)
+    }
+
+    /** Searches top lyric-rich platforms (NetEase, QQ, Kugou, Kuwo) for manual lyric replacement candidates. */
+    suspend fun searchLyricCandidates(keyword: String, limitPerSource: Int = 6): List<Song> = withContext(Dispatchers.IO) {
+        val q = keyword.trim()
+        if (q.isEmpty()) return@withContext emptyList()
+        val sources = listOf(MusicSource.NETEASE, MusicSource.KUGOU, MusicSource.QQ, MusicSource.KUWO)
+        val lists = coroutineScope {
+            sources.map { src ->
+                async {
+                    runCatching { providers[src]?.searchSongs(q, limitPerSource, page = 1).orEmpty() }
+                        .getOrDefault(emptyList())
+                }
+            }.awaitAll()
+        }
+        val interleaved = mutableListOf<Song>()
+        val maxLen = lists.maxOfOrNull { it.size } ?: 0
+        for (i in 0 until maxLen) {
+            for (list in lists) {
+                if (i < list.size) interleaved.add(list[i])
+            }
+        }
+        interleaved.distinctBy { it.uniqueKey }
+    }
+
     suspend fun getPlaylistDetail(sourceId: String, playlistId: String): Pair<Playlist, List<Song>>? =
         withContext(Dispatchers.IO) {
             runCatching { providerFor(sourceId)?.getPlaylistDetail(playlistId) }.getOrNull()

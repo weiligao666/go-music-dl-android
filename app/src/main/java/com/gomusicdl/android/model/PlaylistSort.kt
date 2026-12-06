@@ -160,4 +160,87 @@ object PlaylistSorter {
             "${song.uniqueKey}#$count"
         }
     }
+
+    /**
+     * Filters songs within a playlist by space-separated tokens matching name, artist, album, or source.
+     */
+    fun filterSongs(songs: List<Song>, rawQuery: String): List<Song> {
+        val tokens = rawQuery.trim()
+            .lowercase(Locale.ROOT)
+            .split(Regex("\\s+"))
+            .filter { it.isNotEmpty() }
+        if (tokens.isEmpty()) return songs
+        return songs.filter { song ->
+            val src = MusicSource.fromId(song.source)
+            val haystack = buildString {
+                append(song.name).append(' ')
+                append(song.artist).append(' ')
+                append(song.album).append(' ')
+                append(song.source).append(' ')
+                if (src != null) {
+                    append(src.shortName).append(' ')
+                    append(src.displayName)
+                }
+            }.lowercase(Locale.ROOT)
+            tokens.all { haystack.contains(it) }
+        }
+    }
+
+    private fun normalizeDedupText(raw: String): String =
+        raw.lowercase(Locale.ROOT)
+            .replace(Regex("\\([^)]*\\)|（[^）]*）|\\[[^]]*]"), "")
+            .replace(Regex("[^\\p{L}\\p{Nd}]"), "")
+
+    private fun qualityScore(song: Song): Int {
+        var score = 0
+        if (song.isLocal) score += 200
+        val ext = song.ext.lowercase(Locale.ROOT)
+        score += when (ext) {
+            "wav" -> 120
+            "flac" -> 110
+            "m4a" -> 60
+            "mp3" -> 50
+            else -> 20
+        }
+        score += (song.bitrate / 10).coerceAtMost(120)
+        if (!song.isVip) score += 15
+        if (song.cover.isNotBlank()) score += 5
+        return score
+    }
+
+    /**
+     * Removes exact duplicates and cross-platform same-track duplicates (same normalized title + artist),
+     * preserving original list order and keeping the higher-quality entry when merging duplicates.
+     */
+    fun deduplicateSongs(songs: List<Song>): List<Song> {
+        if (songs.size <= 1) return songs
+        val result = ArrayList<Song>(songs.size)
+        val byUniqueKey = HashMap<String, Int>()
+        val byNormSig = HashMap<String, Int>()
+
+        for (song in songs) {
+            val existingByKey = byUniqueKey[song.uniqueKey]
+            if (existingByKey != null) {
+                if (qualityScore(song) > qualityScore(result[existingByKey])) {
+                    result[existingByKey] = song
+                }
+                continue
+            }
+            val normName = normalizeDedupText(song.name)
+            val normArtist = normalizeDedupText(song.artist)
+            val sig = if (normName.isNotEmpty() && normArtist.isNotEmpty()) "$normName::$normArtist" else ""
+            val existingBySig = if (sig.isNotEmpty()) byNormSig[sig] else null
+            if (existingBySig != null) {
+                if (qualityScore(song) > qualityScore(result[existingBySig])) {
+                    result[existingBySig] = song
+                }
+                continue
+            }
+            val newIdx = result.size
+            result.add(song)
+            byUniqueKey[song.uniqueKey] = newIdx
+            if (sig.isNotEmpty()) byNormSig[sig] = newIdx
+        }
+        return result
+    }
 }

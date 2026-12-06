@@ -40,14 +40,20 @@ import androidx.compose.material.icons.filled.AddLink
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CheckBox
 import androidx.compose.material.icons.filled.Clear
+import androidx.compose.material.icons.filled.CleaningServices
+import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.DragHandle
+import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.FileUpload
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
+import androidx.compose.material.icons.filled.MyLocation
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.PlaylistAdd
 import androidx.compose.material.icons.filled.QrCode2
+import androidx.compose.material.icons.filled.QueueMusic
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.VerticalAlignTop
@@ -744,18 +750,35 @@ fun DetailPageOverlay(
     detail: DetailPageState,
     playback: PlaybackUiState,
     favorites: List<Song>,
+    onExportM3u8: () -> Unit,
     vm: AppViewModel,
 ) {
     val favKeys = remember(favorites) { favorites.map { it.uniqueKey }.toSet() }
-    val rowKeys = remember(detail.songs) { PlaylistSorter.stableRowKeys(detail.songs) }
+    val filteredSongs = remember(detail.songs, detail.searchQuery, detail.isReordering) {
+        if (detail.isReordering || detail.searchQuery.isBlank()) detail.songs
+        else PlaylistSorter.filterSongs(detail.songs, detail.searchQuery)
+    }
+    val rowKeys = remember(filteredSongs) { PlaylistSorter.stableRowKeys(filteredSongs) }
     val listState = rememberLazyListState()
     val scope = rememberCoroutineScope()
     var sortMenuExpanded by remember { mutableStateOf(false) }
+    var showRenameDialog by remember { mutableStateOf(false) }
+    var renameInput by remember(detail.localCollectionId, detail.title) { mutableStateOf(detail.title) }
     var draggedKey by remember { mutableStateOf<String?>(null) }
     var draggedIndex by remember { mutableIntStateOf(-1) }
     var dragOffsetY by remember { mutableFloatStateOf(0f) }
     val latestKeys by rememberUpdatedState(rowKeys)
-    val latestSongCount by rememberUpdatedState(detail.songs.size)
+    val latestSongCount by rememberUpdatedState(filteredSongs.size)
+
+    val currentPlayingKey = playback.currentSong?.uniqueKey
+    val currentIndexInVisible = remember(filteredSongs, currentPlayingKey) {
+        if (currentPlayingKey == null) -1
+        else filteredSongs.indexOfFirst { it.uniqueKey == currentPlayingKey }
+    }
+    val currentIndexInAll = remember(detail.songs, currentPlayingKey) {
+        if (currentPlayingKey == null) -1
+        else detail.songs.indexOfFirst { it.uniqueKey == currentPlayingKey }
+    }
 
     LaunchedEffect(detail.isReordering) {
         if (!detail.isReordering) {
@@ -763,6 +786,34 @@ fun DetailPageOverlay(
             draggedIndex = -1
             dragOffsetY = 0f
         }
+    }
+
+    if (showRenameDialog && detail.localCollectionId != null) {
+        AlertDialog(
+            onDismissRequest = { showRenameDialog = false },
+            title = { Text("重命名自建歌单") },
+            text = {
+                OutlinedTextField(
+                    value = renameInput,
+                    onValueChange = { renameInput = it.take(40) },
+                    label = { Text("歌单名称") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = renameInput.isNotBlank(),
+                    onClick = {
+                        vm.renameDetailCollection(renameInput)
+                        showRenameDialog = false
+                    },
+                ) { Text("保存") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showRenameDialog = false }) { Text("取消") }
+            },
+        )
     }
 
     Surface(
@@ -773,14 +824,22 @@ fun DetailPageOverlay(
             TopAppBar(
                 title = {
                     Text(
-                        if (detail.isReordering) "调整歌曲顺序" else detail.title,
+                        when {
+                            detail.isReordering -> "调整歌曲顺序"
+                            detail.batchMode -> "已选 ${detail.selectedSongKeys.size} 首"
+                            else -> detail.title
+                        },
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
                 },
                 navigationIcon = {
                     IconButton(onClick = {
-                        if (detail.isReordering) vm.setDetailReordering(false) else vm.closeDetailPage()
+                        when {
+                            detail.isReordering -> vm.setDetailReordering(false)
+                            detail.batchMode -> vm.toggleDetailBatchMode(false)
+                            else -> vm.closeDetailPage()
+                        }
                     }) {
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回")
                     }
@@ -792,74 +851,191 @@ fun DetailPageOverlay(
                             Spacer(Modifier.width(4.dp))
                             Text("完成", fontWeight = FontWeight.Bold)
                         }
+                    } else if (detail.batchMode) {
+                        val allVisibleSelected = filteredSongs.isNotEmpty() &&
+                            filteredSongs.all { it.uniqueKey in detail.selectedSongKeys }
+                        TextButton(onClick = { vm.selectAllVisibleDetailSongs(filteredSongs) }) {
+                            Text(if (allVisibleSelected) "取消全选" else "全选(${filteredSongs.size})")
+                        }
+                        TextButton(onClick = { vm.toggleDetailBatchMode(false) }) {
+                            Text("完成", fontWeight = FontWeight.Bold)
+                        }
                     } else {
-                        if (detail.songs.size > 1) {
+                        if (detail.songs.isNotEmpty()) {
+                            IconButton(onClick = { vm.setDetailSearchVisible(!detail.searchVisible) }) {
+                                Icon(
+                                    Icons.Default.Search,
+                                    contentDescription = "歌单内搜索",
+                                    tint = if (detail.searchVisible || detail.searchQuery.isNotBlank()) {
+                                        MaterialTheme.colorScheme.primary
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurface
+                                    },
+                                )
+                            }
+                            if (currentIndexInAll >= 0) {
+                                IconButton(onClick = {
+                                    if (currentIndexInVisible >= 0) {
+                                        scope.launch {
+                                            listState.animateScrollToItem((currentIndexInVisible - 2).coerceAtLeast(0))
+                                        }
+                                        vm.showToast("已定位至第 ${currentIndexInVisible + 1} 首正在播放的歌曲")
+                                    } else {
+                                        vm.updateDetailSearchQuery("")
+                                        scope.launch {
+                                            listState.animateScrollToItem((currentIndexInAll - 2).coerceAtLeast(0))
+                                        }
+                                        vm.showToast("已清空筛选并定位到当前播放歌曲")
+                                    }
+                                }) {
+                                    Icon(
+                                        Icons.Default.MyLocation,
+                                        contentDescription = "定位当前播放",
+                                        tint = MaterialTheme.colorScheme.primary,
+                                    )
+                                }
+                            }
+                            IconButton(onClick = { vm.toggleDetailBatchMode(true) }) {
+                                Icon(Icons.Default.CheckBox, contentDescription = "批量多选")
+                            }
+                        }
+                        if (detail.songs.isNotEmpty()) {
                             Box {
-                                TextButton(onClick = { sortMenuExpanded = true }) {
-                                    Icon(Icons.AutoMirrored.Filled.Sort, contentDescription = "歌曲排序", modifier = Modifier.size(18.dp))
-                                    Spacer(Modifier.width(4.dp))
-                                    Text("排序")
+                                IconButton(onClick = { sortMenuExpanded = true }) {
+                                    Icon(Icons.AutoMirrored.Filled.Sort, contentDescription = "排序与更多")
                                 }
                                 DropdownMenu(
                                     expanded = sortMenuExpanded,
                                     onDismissRequest = { sortMenuExpanded = false },
                                 ) {
-                                    DropdownMenuItem(
-                                        text = { Text("手动调整顺序", fontWeight = FontWeight.SemiBold) },
-                                        leadingIcon = { Icon(Icons.Default.DragHandle, null) },
-                                        onClick = {
-                                            sortMenuExpanded = false
-                                            vm.setDetailReordering(true)
-                                        },
-                                    )
-                                    HorizontalDivider()
-                                    val menuOrders = buildList {
-                                        add(PlaylistSortOrder.NAME_ASC)
-                                        add(PlaylistSortOrder.NAME_DESC)
-                                        add(PlaylistSortOrder.ARTIST_ASC)
-                                        add(PlaylistSortOrder.ALBUM_ASC)
-                                        add(PlaylistSortOrder.DURATION_ASC)
-                                        add(PlaylistSortOrder.DURATION_DESC)
-                                        add(PlaylistSortOrder.SOURCE_ASC)
-                                        add(PlaylistSortOrder.REVERSE)
-                                        add(PlaylistSortOrder.SHUFFLE)
-                                        if (!detail.isPersistedList && detail.sortOrder != PlaylistSortOrder.DEFAULT) {
-                                            add(PlaylistSortOrder.DEFAULT)
-                                        }
-                                    }
-                                    menuOrders.forEach { order ->
-                                        val selected = detail.sortOrder == order &&
-                                            order != PlaylistSortOrder.REVERSE &&
-                                            order != PlaylistSortOrder.SHUFFLE &&
-                                            order != PlaylistSortOrder.DEFAULT
+                                    if (detail.songs.size > 1) {
                                         DropdownMenuItem(
-                                            text = {
-                                                Text(
-                                                    order.label,
-                                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
-                                                    color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
-                                                )
-                                            },
-                                            trailingIcon = if (selected) {
-                                                { Icon(Icons.Default.Check, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp)) }
-                                            } else null,
+                                            text = { Text("手动调整顺序", fontWeight = FontWeight.SemiBold) },
+                                            leadingIcon = { Icon(Icons.Default.DragHandle, null) },
                                             onClick = {
                                                 sortMenuExpanded = false
-                                                vm.sortDetailSongs(order)
+                                                vm.setDetailSearchVisible(false)
+                                                vm.setDetailReordering(true)
+                                            },
+                                        )
+                                        DropdownMenuItem(
+                                            text = { Text("智能去重（移除同曲重复）") },
+                                            leadingIcon = { Icon(Icons.Default.CleaningServices, null) },
+                                            onClick = {
+                                                sortMenuExpanded = false
+                                                vm.deduplicateDetailSongs()
                                             },
                                         )
                                     }
+                                    if (detail.localCollectionId != null) {
+                                        DropdownMenuItem(
+                                            text = { Text("重命名歌单") },
+                                            leadingIcon = { Icon(Icons.Default.Edit, null) },
+                                            onClick = {
+                                                sortMenuExpanded = false
+                                                renameInput = detail.title
+                                                showRenameDialog = true
+                                            },
+                                        )
+                                    } else {
+                                        DropdownMenuItem(
+                                            text = { Text("导入为自建歌单") },
+                                            leadingIcon = { Icon(Icons.Default.PlaylistAdd, null) },
+                                            onClick = {
+                                                sortMenuExpanded = false
+                                                vm.importDetailToLocalCollection()
+                                            },
+                                        )
+                                    }
+                                    DropdownMenuItem(
+                                        text = { Text("导出为 .m3u8 歌单") },
+                                        leadingIcon = { Icon(Icons.Default.FileUpload, null) },
+                                        onClick = {
+                                            sortMenuExpanded = false
+                                            onExportM3u8()
+                                        },
+                                    )
+                                    if (detail.songs.size > 1) {
+                                        HorizontalDivider()
+                                        val menuOrders = buildList {
+                                            add(PlaylistSortOrder.NAME_ASC)
+                                            add(PlaylistSortOrder.NAME_DESC)
+                                            add(PlaylistSortOrder.ARTIST_ASC)
+                                            add(PlaylistSortOrder.ALBUM_ASC)
+                                            add(PlaylistSortOrder.DURATION_ASC)
+                                            add(PlaylistSortOrder.DURATION_DESC)
+                                            add(PlaylistSortOrder.SOURCE_ASC)
+                                            add(PlaylistSortOrder.REVERSE)
+                                            add(PlaylistSortOrder.SHUFFLE)
+                                            if (!detail.isPersistedList && detail.sortOrder != PlaylistSortOrder.DEFAULT) {
+                                                add(PlaylistSortOrder.DEFAULT)
+                                            }
+                                        }
+                                        menuOrders.forEach { order ->
+                                            val selected = detail.sortOrder == order &&
+                                                order != PlaylistSortOrder.REVERSE &&
+                                                order != PlaylistSortOrder.SHUFFLE &&
+                                                order != PlaylistSortOrder.DEFAULT
+                                            DropdownMenuItem(
+                                                text = {
+                                                    Text(
+                                                        order.label,
+                                                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+                                                        color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                                                    )
+                                                },
+                                                trailingIcon = if (selected) {
+                                                    { Icon(Icons.Default.Check, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp)) }
+                                                } else null,
+                                                onClick = {
+                                                    sortMenuExpanded = false
+                                                    vm.sortDetailSongs(order)
+                                                },
+                                            )
+                                        }
+                                    }
                                 }
-                            }
-                        }
-                        if (detail.localCollectionId == null && detail.songs.isNotEmpty()) {
-                            IconButton(onClick = vm::importDetailToLocalCollection) {
-                                Icon(Icons.Default.PlaylistAdd, contentDescription = "导入自建歌单")
                             }
                         }
                     }
                 },
             )
+
+            // Inline playlist search bar
+            if (detail.searchVisible && !detail.isReordering) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    OutlinedTextField(
+                        value = detail.searchQuery,
+                        onValueChange = vm::updateDetailSearchQuery,
+                        placeholder = { Text("搜索歌单内歌名 / 歌手 / 专辑 / 平台...", fontSize = 13.sp) },
+                        leadingIcon = { Icon(Icons.Default.Search, null, modifier = Modifier.size(18.dp)) },
+                        trailingIcon = {
+                            if (detail.searchQuery.isNotEmpty()) {
+                                IconButton(onClick = { vm.updateDetailSearchQuery("") }) {
+                                    Icon(Icons.Default.Clear, contentDescription = "清空搜索", modifier = Modifier.size(18.dp))
+                                }
+                            }
+                        },
+                        singleLine = true,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.weight(1f),
+                    )
+                    if (detail.searchQuery.isNotBlank()) {
+                        Text(
+                            text = "${filteredSongs.size}/${detail.songs.size}",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.primary,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
+                }
+            }
 
             if (detail.isReordering) {
                 Surface(
@@ -877,7 +1053,7 @@ fun DetailPageOverlay(
                         modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
                     )
                 }
-            } else {
+            } else if (!detail.batchMode && detail.searchQuery.isBlank()) {
                 // Header Card
                 Row(
                     modifier = Modifier
@@ -921,8 +1097,9 @@ fun DetailPageOverlay(
                         }
                         OutlinedButton(
                             onClick = {
-                                vm.downloadManager.enqueueBatch(detail.songs.filterNot { it.isLocal })
-                                vm.showToast("已将 ${detail.songs.count { !it.isLocal }} 首加入下载队列")
+                                val online = detail.songs.filterNot { it.isLocal }
+                                if (online.isEmpty()) vm.showToast("当前歌单全是本地歌曲")
+                                else vm.enqueueBatchWithNetworkNotice(online)
                             },
                             modifier = Modifier.weight(1f),
                         ) {
@@ -937,19 +1114,22 @@ fun DetailPageOverlay(
             HorizontalDivider(thickness = 0.5.dp)
 
             if (detail.isLoading) {
-                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                Box(modifier = Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
                     CircularProgressIndicator()
                 }
-            } else if (detail.songs.isEmpty()) {
-                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    Text("暂无歌曲数据", color = MaterialTheme.colorScheme.onSurfaceVariant)
+            } else if (filteredSongs.isEmpty()) {
+                Box(modifier = Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                    Text(
+                        if (detail.searchQuery.isNotBlank()) "未找到包含「${detail.searchQuery}」的歌曲" else "暂无歌曲数据",
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                 }
             } else {
                 LazyColumn(
                     state = listState,
-                    modifier = Modifier.fillMaxSize(),
+                    modifier = Modifier.weight(1f).fillMaxWidth(),
                 ) {
-                    itemsIndexed(detail.songs, key = { idx, _ -> rowKeys[idx] }) { idx, song ->
+                    itemsIndexed(filteredSongs, key = { idx, _ -> rowKeys[idx] }) { idx, song ->
                         val rowKey = rowKeys[idx]
                         if (detail.isReordering) {
                             val isDragging = draggedKey == rowKey
@@ -957,7 +1137,7 @@ fun DetailPageOverlay(
                                 song = song,
                                 rankNumber = idx + 1,
                                 canMoveUp = idx > 0,
-                                canMoveDown = idx < detail.songs.lastIndex,
+                                canMoveDown = idx < filteredSongs.lastIndex,
                                 isDragging = isDragging,
                                 dragOffsetY = if (isDragging) dragOffsetY else 0f,
                                 onMoveToTop = { vm.moveDetailSongToTop(idx) },
@@ -1033,9 +1213,12 @@ fun DetailPageOverlay(
                         } else {
                             SongRow(
                                 song = song,
-                                rankNumber = idx + 1,
+                                rankNumber = if (detail.batchMode) null else idx + 1,
                                 isPlayingCurrent = playback.currentSong?.uniqueKey == song.uniqueKey,
                                 isFavorite = song.uniqueKey in favKeys,
+                                batchMode = detail.batchMode,
+                                selected = song.uniqueKey in detail.selectedSongKeys,
+                                onToggleSelect = { vm.toggleDetailSongSelected(song) },
                                 onClick = { vm.playerController.playSong(song, detail.songs) },
                                 onDownload = { vm.downloadSong(song) },
                                 onPlayNext = { vm.playerController.addToQueueNext(song); vm.showToast("已添加到下一首") },
@@ -1049,6 +1232,68 @@ fun DetailPageOverlay(
                         }
                     }
                     item(key = "__detail_bottom_spacer__") { Spacer(Modifier.height(24.dp)) }
+                }
+            }
+
+            // Bottom Batch Action Bar
+            if (detail.batchMode) {
+                val hasSelection = detail.selectedSongKeys.isNotEmpty()
+                Surface(
+                    tonalElevation = 6.dp,
+                    shadowElevation = 6.dp,
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        FilledTonalButton(
+                            onClick = vm::downloadSelectedDetailSongs,
+                            enabled = hasSelection,
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Icon(Icons.Default.Download, null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(3.dp))
+                            Text("下载", fontSize = 12.sp, maxLines = 1)
+                        }
+                        FilledTonalButton(
+                            onClick = vm::openBatchAddSelectedDetailToCollection,
+                            enabled = hasSelection,
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Icon(Icons.Default.PlaylistAdd, null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(3.dp))
+                            Text("加歌单", fontSize = 12.sp, maxLines = 1)
+                        }
+                        OutlinedButton(
+                            onClick = vm::addSelectedDetailSongsToQueueNext,
+                            enabled = hasSelection,
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Icon(Icons.Default.QueueMusic, null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(3.dp))
+                            Text("下一首", fontSize = 12.sp, maxLines = 1)
+                        }
+                        if (detail.isPersistedList) {
+                            OutlinedButton(
+                                onClick = vm::removeSelectedFromDetail,
+                                enabled = hasSelection,
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Icon(Icons.Default.Delete, null, modifier = Modifier.size(16.dp), tint = MaterialTheme.colorScheme.error)
+                                Spacer(Modifier.width(3.dp))
+                                Text("移出", fontSize = 12.sp, color = MaterialTheme.colorScheme.error, maxLines = 1)
+                            }
+                        }
+                    }
                 }
             }
         }

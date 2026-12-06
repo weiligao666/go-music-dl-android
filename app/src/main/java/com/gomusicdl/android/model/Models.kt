@@ -498,8 +498,60 @@ enum class DesktopLyricsCardStep {
     UNLOCKED,
 }
 
+enum class LyricSecondaryMode(val value: String, val label: String, val shortLabel: String) {
+    OFF("off", "仅原文", "原"),
+    TRANSLATION("translation", "显示翻译", "译"),
+    ROMAJI("romaji", "显示罗马音", "音"),
+    BOTH("both", "译文 + 罗马音", "全");
+
+    fun next(hasTranslation: Boolean, hasRomaji: Boolean): LyricSecondaryMode {
+        val available = buildList {
+            add(OFF)
+            if (hasTranslation) add(TRANSLATION)
+            if (hasRomaji) add(ROMAJI)
+            if (hasTranslation && hasRomaji) add(BOTH)
+        }
+        if (available.size <= 1) return this
+        val idx = available.indexOf(this)
+        return available[(idx + 1) % available.size]
+    }
+
+    companion object {
+        fun fromValue(v: String?): LyricSecondaryMode =
+            entries.firstOrNull { it.value == v } ?: TRANSLATION
+    }
+}
+
+enum class EqPreset(val value: String, val label: String, val bandLevelsMb: List<Int>) {
+    FLAT("flat", "纯净原声", listOf(0, 0, 0, 0, 0)),
+    POP("pop", "流行", listOf(150, 300, 100, 250, 300)),
+    VOCAL("vocal", "清澈人声", listOf(-150, 100, 450, 350, 100)),
+    BASS("bass", "重低音", listOf(550, 400, 100, 0, 100)),
+    ROCK("rock", "摇滚现场", listOf(400, 200, -100, 250, 450)),
+    ACG("acg", "ACG", listOf(200, 150, 250, 350, 400)),
+    CLASSICAL("classical", "古典厅堂", listOf(300, 150, -100, 200, 350)),
+    JAZZ("jazz", "爵士", listOf(250, 100, 200, 150, 300)),
+    CUSTOM("custom", "自定义", listOf(0, 0, 0, 0, 0));
+
+    companion object {
+        fun fromValue(v: String?): EqPreset =
+            entries.firstOrNull { it.value == v } ?: FLAT
+    }
+}
+
+data class LyricOverride(
+    val targetSong: Song,
+    val updatedAtMs: Long = System.currentTimeMillis(),
+)
+
 data class AppSettings(
     val defaultQuality: AudioQuality = AudioQuality.AUTO,
+    val preferLocalDownloadedPlayback: Boolean = true,
+    val separateNetworkQuality: Boolean = false,
+    val wifiPlayQuality: AudioQuality = AudioQuality.AUTO,
+    val cellularPlayQuality: AudioQuality = AudioQuality.STANDARD,
+    val wifiOnlyDownload: Boolean = false,
+    val audioCacheMaxMb: Int = 256,
     val filenameTemplate: String = "{artist} - {name}",
     val exportLyricsLrc: Boolean = true,
     val embedMetadata: Boolean = true,
@@ -511,13 +563,22 @@ data class AppSettings(
     val filterShortTracks: Boolean = false,
     val maxConcurrentDownloads: Int = 3,
     val lyricFontSizeSp: Int = 18,
+    val lyricSecondaryMode: LyricSecondaryMode = LyricSecondaryMode.TRANSLATION,
     val desktopLyricsEnabled: Boolean = false,
     val desktopLyricsLocked: Boolean = false,
     val desktopLyricsCloseOnNextTap: Boolean = false,
     val desktopLyricsFontSizeSp: Int = 20,
     val desktopLyricsColor: Long = 0xFFEF4444L,
     val desktopLyricsShowTranslation: Boolean = true,
+    val desktopLyricsSecondaryMode: LyricSecondaryMode = LyricSecondaryMode.TRANSLATION,
     val desktopLyricsYOffset: Int = 180,
+    val eqEnabled: Boolean = false,
+    val eqPreset: EqPreset = EqPreset.FLAT,
+    val eqBandLevelsMb: List<Int> = EqPreset.FLAT.bandLevelsMb,
+    val bassBoostStrength: Int = 0,
+    val volumeLevelingEnabled: Boolean = false,
+    val smoothFadeEnabled: Boolean = true,
+    val crossfadeDurationSec: Int = 0,
     val themeMode: ThemeMode = ThemeMode.SYSTEM,
     val appIconPreset: AppIconPreset = AppIconPreset.GIRL,
     val splashCoverMode: SplashCoverMode = SplashCoverMode.GIRL,
@@ -539,7 +600,12 @@ data class AppSettings(
             else -> DesktopLyricsCardStep.SHOWN
         }
 
+    val normalizedEqBands: List<Int>
+        get() = List(5) { idx -> (eqBandLevelsMb.getOrNull(idx) ?: 0).coerceIn(-1200, 1200) }
+
     companion object {
         const val DEFAULT_APP_NAME = "Go Music"
+        val CACHE_LIMIT_OPTIONS_MB: List<Int> = listOf(256, 512, 1024, 2048)
+        val CROSSFADE_OPTIONS_SEC: List<Int> = listOf(0, 2, 4, 6, 8)
     }
 }

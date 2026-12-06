@@ -131,7 +131,8 @@ object LocalMusicScanner {
         if (!filePath.isNullOrBlank()) {
             val lrcFile = File(filePath.substringBeforeLast('.') + ".lrc")
             if (lrcFile.exists()) {
-                return runCatching { LyricParser.parseAuto(lrcFile.readText(Charsets.UTF_8)) }.getOrNull()
+                val parsed = runCatching { LyricParser.parseAuto(lrcFile.readText(Charsets.UTF_8)) }.getOrNull()
+                if (parsed != null && !parsed.isEmpty) return parsed
             }
         }
         val displayName = song.extra["display_name"]
@@ -139,7 +140,54 @@ object LocalMusicScanner {
             val stem = displayName.substringBeforeLast('.')
             val cachedLrc = File(File(context.getExternalFilesDir(android.os.Environment.DIRECTORY_MUSIC), "GoMusicDL"), "$stem.lrc")
             if (cachedLrc.exists()) {
-                return runCatching { LyricParser.parseAuto(cachedLrc.readText(Charsets.UTF_8)) }.getOrNull()
+                val parsed = runCatching { LyricParser.parseAuto(cachedLrc.readText(Charsets.UTF_8)) }.getOrNull()
+                if (parsed != null && !parsed.isEmpty) return parsed
+            }
+        }
+        return null
+    }
+
+    /**
+     * Reads lyrics for a local or downloaded track:
+     * 1. Explicit lyric sidecar path (if known from DownloadTask)
+     * 2. Adjacent / cached `.lrc` sidecar file
+     * 3. Native embedded lyrics inside MP3 (ID3v2 USLT), FLAC (VORBIS_COMMENT), or M4A (©lyr)
+     */
+    fun readLocalLyrics(
+        context: Context,
+        song: Song,
+        localUri: String = song.localUri,
+        localFilePath: String = song.extra["file_path"].orEmpty(),
+        explicitLyricPath: String = "",
+        extHint: String = song.ext,
+    ): ParsedLyrics? {
+        if (explicitLyricPath.isNotBlank()) {
+            val f = File(explicitLyricPath)
+            if (f.exists()) {
+                val parsed = runCatching { LyricParser.parseAuto(f.readText(Charsets.UTF_8)) }.getOrNull()
+                if (parsed != null && !parsed.isEmpty) return parsed
+            }
+        }
+        readSidecarLyrics(context, song)?.let { return it }
+
+        if (localFilePath.isNotBlank()) {
+            val sidecar = File(localFilePath.substringBeforeLast('.') + ".lrc")
+            if (sidecar.exists()) {
+                val parsed = runCatching { LyricParser.parseAuto(sidecar.readText(Charsets.UTF_8)) }.getOrNull()
+                if (parsed != null && !parsed.isEmpty) return parsed
+            }
+            val embedded = AudioMetadataTagger.extractEmbeddedLyrics(File(localFilePath), extHint)
+            if (!embedded.isNullOrBlank()) {
+                val parsed = LyricParser.parseAuto(embedded)
+                if (!parsed.isEmpty) return parsed
+            }
+        }
+
+        if (localUri.isNotBlank()) {
+            val embedded = AudioMetadataTagger.extractEmbeddedLyrics(context, localUri, extHint)
+            if (!embedded.isNullOrBlank()) {
+                val parsed = LyricParser.parseAuto(embedded)
+                if (!parsed.isEmpty) return parsed
             }
         }
         return null

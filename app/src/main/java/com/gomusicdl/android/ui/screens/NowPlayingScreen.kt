@@ -11,6 +11,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
@@ -27,11 +28,13 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.FavoriteBorder
+import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
@@ -45,17 +48,23 @@ import androidx.compose.material.icons.filled.SkipPrevious
 import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.SwapHoriz
 import androidx.compose.material.icons.filled.Timer
+import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledIconButton
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -63,6 +72,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -82,6 +92,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
@@ -91,11 +102,13 @@ import coil.compose.AsyncImage
 import com.gomusicdl.android.model.AppSettings
 import com.gomusicdl.android.model.AudioQuality
 import com.gomusicdl.android.model.LyricLine
+import com.gomusicdl.android.model.LyricSecondaryMode
 import com.gomusicdl.android.model.PlayMode
 import com.gomusicdl.android.player.PlaybackUiState
 import com.gomusicdl.android.player.PlayerController
 import com.gomusicdl.android.ui.AppViewModel
 import com.gomusicdl.android.ui.components.CoverArt
+import com.gomusicdl.android.ui.components.LyricsToolsBottomSheet
 import com.gomusicdl.android.ui.components.SourcePill
 import com.gomusicdl.android.ui.components.TagPill
 import com.gomusicdl.android.ui.theme.CoverColors
@@ -112,10 +125,12 @@ fun NowPlayingFullScreen(
 ) {
     val song = state.currentSong ?: return
     val context = LocalContext.current
+    val ui by vm.ui.collectAsState()
     var showLyricsView by remember { mutableStateOf(false) }
     var showSpeedDialog by remember { mutableStateOf(false) }
     var showTimerDialog by remember { mutableStateOf(false) }
     var showQualityDialog by remember { mutableStateOf(false) }
+    var showLyricToolsSheet by remember { mutableStateOf(false) }
 
     // Enable 60ms smooth ticker while full player is open so karaoke lyrics sweep smoothly
     DisposableEffect(Unit) {
@@ -148,16 +163,30 @@ fun NowPlayingFullScreen(
         label = "cover_scale",
     )
 
+    val effectiveLyricPosMs = state.effectiveLyricPositionMs
     val lyricListState = rememberLazyListState()
-    val activeIdx = remember(state.lyrics, state.positionMs) {
-        state.lyrics.activeLineIndex(state.positionMs)
+    val activeIdx = remember(state.lyrics, effectiveLyricPosMs) {
+        state.lyrics.activeLineIndex(effectiveLyricPosMs)
     }
+    val hasTranslation = remember(state.lyrics) { state.lyrics.lines.any { it.translation.isNotBlank() } }
+    val hasRomaji = remember(state.lyrics) { state.lyrics.lines.any { it.romaji.isNotBlank() } }
     LaunchedEffect(activeIdx, showLyricsView) {
         if (showLyricsView && activeIdx >= 0 && activeIdx < state.lyrics.lines.size) {
             runCatching {
                 lyricListState.animateScrollToItem((activeIdx - 2).coerceAtLeast(0))
             }
         }
+    }
+
+    if (showLyricToolsSheet) {
+        LyricsToolsBottomSheet(
+            state = state,
+            settings = settings,
+            candidates = ui.lyricSearchCandidates,
+            isSearching = ui.isSearchingLyrics,
+            vm = vm,
+            onDismiss = { showLyricToolsSheet = false },
+        )
     }
 
     if (showSpeedDialog) {
@@ -180,20 +209,95 @@ fun NowPlayingFullScreen(
     }
 
     if (showTimerDialog) {
+        var customMinInput by remember { mutableStateOf("") }
+        val remainMin = if (state.sleepTimerEndMs > System.currentTimeMillis()) {
+            ((state.sleepTimerEndMs - System.currentTimeMillis() + 59_999L) / 60_000L).toInt()
+        } else 0
         AlertDialog(
             onDismissRequest = { showTimerDialog = false },
             title = { Text("睡眠定时器") },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    listOf(0 to "关闭定时", 15 to "15 分钟后暂停", 30 to "30 分钟后暂停", 60 to "60 分钟后暂停", 90 to "90 分钟后暂停").forEach { (min, label) ->
-                        TextButton(
-                            onClick = { vm.playerController.setSleepTimerMinutes(min); showTimerDialog = false },
-                            modifier = Modifier.fillMaxWidth(),
-                        ) { Text(label) }
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (state.sleepAfterCurrentTrack) {
+                        Text(
+                            "当前状态：播完当前歌曲后自动暂停",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.primary,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    } else if (remainMin > 0) {
+                        Text(
+                            "当前剩余：约 $remainMin 分钟（最后 10 秒音量渐弱）",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.primary,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    } else {
+                        Text(
+                            "定时结束前 10 秒将自动平滑降低音量后暂停",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    FilledTonalButton(
+                        onClick = {
+                            vm.playerController.setSleepAfterCurrentTrack(!state.sleepAfterCurrentTrack)
+                            showTimerDialog = false
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(if (state.sleepAfterCurrentTrack) "✓ 播完当前这首歌后暂停（点此取消）" else "播完当前这首歌后暂停")
+                    }
+                    HorizontalDivider(thickness = 0.5.dp)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        listOf(15, 30, 45).forEach { min ->
+                            OutlinedButton(
+                                onClick = { vm.playerController.setSleepTimerMinutes(min); showTimerDialog = false },
+                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
+                                modifier = Modifier.weight(1f),
+                            ) { Text("${min}分", fontSize = 12.sp) }
+                        }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        listOf(60, 90, 0).forEach { min ->
+                            OutlinedButton(
+                                onClick = { vm.playerController.setSleepTimerMinutes(min); showTimerDialog = false },
+                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
+                                modifier = Modifier.weight(1f),
+                            ) { Text(if (min == 0) "关闭" else "${min}分", fontSize = 12.sp) }
+                        }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        OutlinedTextField(
+                            value = customMinInput,
+                            onValueChange = { s -> customMinInput = s.filter { it.isDigit() }.take(3) },
+                            label = { Text("自定义分钟 (1~360)") },
+                            singleLine = true,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                            modifier = Modifier.weight(1f),
+                        )
+                        Button(
+                            enabled = (customMinInput.toIntOrNull() ?: 0) in 1..360,
+                            onClick = {
+                                val mins = customMinInput.toIntOrNull() ?: return@Button
+                                vm.playerController.setSleepTimerMinutes(mins)
+                                showTimerDialog = false
+                            },
+                        ) { Text("设定") }
                     }
                 }
             },
-            confirmButton = { TextButton(onClick = { showTimerDialog = false }) { Text("取消") } },
+            confirmButton = { TextButton(onClick = { showTimerDialog = false }) { Text("关闭") } },
         )
     }
 
@@ -273,13 +377,16 @@ fun NowPlayingFullScreen(
                     }
                 }
 
-                // Stream badge + Lyrics / Desktop Lyrics quick controls
+                // Stream badge + Lyrics / Secondary Mode / Lyric Tools quick controls
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier.padding(vertical = 4.dp),
                 ) {
                     SourcePill(song.source)
+                    if (state.isPlayingOfflineLocal && !song.isLocal) {
+                        TagPill("离线", Color(0xFF16A34A))
+                    }
                     val streamInfo = state.resolvedStream
                     if (streamInfo != null) {
                         TagPill(
@@ -298,7 +405,26 @@ fun NowPlayingFullScreen(
                         onClick = { showLyricsView = !showLyricsView },
                         label = { Text(if (showLyricsView) "封面" else "全屏歌词", fontSize = 11.sp) },
                     )
-
+                    if (hasTranslation || hasRomaji) {
+                        FilterChip(
+                            selected = settings.lyricSecondaryMode != LyricSecondaryMode.OFF,
+                            onClick = {
+                                val nextMode = settings.lyricSecondaryMode.next(hasTranslation, hasRomaji)
+                                vm.updateSettings { it.copy(lyricSecondaryMode = nextMode) }
+                            },
+                            label = { Text(settings.lyricSecondaryMode.shortLabel, fontSize = 11.sp) },
+                        )
+                    }
+                    FilterChip(
+                        selected = state.lyricOffsetMs != 0L || state.hasCustomLyricOverride,
+                        onClick = { showLyricToolsSheet = true },
+                        label = {
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Icon(Icons.Default.Tune, contentDescription = "调词", modifier = Modifier.size(13.dp))
+                                Text("调词", fontSize = 11.sp)
+                            }
+                        },
+                    )
                 }
 
                 if (state.statusNotice.isNotEmpty() || state.errorMessage.isNotEmpty() || state.heartNotice.isNotEmpty()) {
@@ -340,31 +466,35 @@ fun NowPlayingFullScreen(
                             if (currentLine != null) {
                                 KaraokeLyricLine(
                                     line = currentLine,
-                                    positionMs = state.positionMs,
+                                    positionMs = effectiveLyricPosMs,
                                     isActive = true,
                                     fontSizeSp = settings.lyricFontSizeSp,
                                     activeColor = MaterialTheme.colorScheme.primary,
                                     inactiveColor = MaterialTheme.colorScheme.onSurfaceVariant,
                                     maxLines = 2,
                                 )
-                                if (currentLine.translation.isNotBlank()) {
-                                    Spacer(Modifier.height(3.dp))
-                                    Text(
-                                        text = currentLine.translation,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        textAlign = TextAlign.Center,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                }
+                                SecondaryLyricLines(
+                                    line = currentLine,
+                                    mode = settings.lyricSecondaryMode,
+                                    fontSizeSp = (settings.lyricFontSizeSp - 5).coerceAtLeast(11),
+                                    isActive = true,
+                                    singleLineCompact = true,
+                                )
                             } else {
                                 Text("轻触封面查看同步歌词", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             }
                         }
                     } else {
                         if (state.lyrics.isEmpty) {
-                            Text("暂无歌词", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                Text("暂无歌词", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                OutlinedButton(onClick = { showLyricToolsSheet = true }) {
+                                    Text("手动搜词匹配")
+                                }
+                            }
                         } else {
                             LazyColumn(
                                 state = lyricListState,
@@ -386,12 +516,14 @@ fun NowPlayingFullScreen(
                                             .fillMaxWidth()
                                             .scale(lineScale)
                                             .clip(RoundedCornerShape(10.dp))
-                                            .clickable { vm.playerController.seekTo(line.startMs) }
+                                            .clickable {
+                                                vm.playerController.seekTo((line.startMs - state.lyricOffsetMs).coerceAtLeast(0L))
+                                            }
                                             .padding(horizontal = 10.dp, vertical = 5.dp),
                                     ) {
                                         KaraokeLyricLine(
                                             line = line,
-                                            positionMs = state.positionMs,
+                                            positionMs = effectiveLyricPosMs,
                                             isActive = isActive,
                                             fontSizeSp = if (isActive) settings.lyricFontSizeSp + 2 else settings.lyricFontSizeSp,
                                             activeColor = MaterialTheme.colorScheme.primary,
@@ -399,15 +531,13 @@ fun NowPlayingFullScreen(
                                                 alpha = if (isActive) 0.55f else 0.68f
                                             ),
                                         )
-                                        if (line.translation.isNotBlank()) {
-                                            Spacer(Modifier.height(2.dp))
-                                            Text(
-                                                text = line.translation,
-                                                fontSize = (settings.lyricFontSizeSp - 4).coerceAtLeast(12).sp,
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = if (isActive) 0.92f else 0.58f),
-                                                textAlign = TextAlign.Center,
-                                            )
-                                        }
+                                        SecondaryLyricLines(
+                                            line = line,
+                                            mode = settings.lyricSecondaryMode,
+                                            fontSizeSp = (settings.lyricFontSizeSp - 4).coerceAtLeast(12),
+                                            isActive = isActive,
+                                            singleLineCompact = false,
+                                        )
                                     }
                                 }
                                 item { Spacer(Modifier.height(72.dp)) }
@@ -440,6 +570,17 @@ fun NowPlayingFullScreen(
                             Text("音质", fontSize = 12.sp)
                         }
                     }
+                    IconButton(onClick = { vm.setShowEqualizerSheet(true) }) {
+                        Icon(
+                            Icons.Default.GraphicEq,
+                            contentDescription = "均衡器与音效",
+                            tint = if (settings.eqEnabled || settings.volumeLevelingEnabled) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                        )
+                    }
                     IconButton(onClick = { showSpeedDialog = true }) {
                         Icon(Icons.Default.Speed, contentDescription = "倍速")
                     }
@@ -447,7 +588,7 @@ fun NowPlayingFullScreen(
                         Icon(
                             Icons.Default.Timer,
                             contentDescription = "定时关闭",
-                            tint = if (state.sleepTimerEndMs > System.currentTimeMillis()) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                            tint = if (state.isSleepTimerActive) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
                     IconButton(onClick = { vm.openAddToCollection(song) }) {
@@ -589,6 +730,41 @@ private fun KaraokeLyricLine(
         maxLines = maxLines,
         overflow = TextOverflow.Ellipsis,
     )
+}
+
+@Composable
+private fun SecondaryLyricLines(
+    line: LyricLine,
+    mode: LyricSecondaryMode,
+    fontSizeSp: Int,
+    isActive: Boolean,
+    singleLineCompact: Boolean,
+) {
+    val showRoma = (mode == LyricSecondaryMode.ROMAJI || mode == LyricSecondaryMode.BOTH) && line.romaji.isNotBlank()
+    val showTrans = (mode == LyricSecondaryMode.TRANSLATION || mode == LyricSecondaryMode.BOTH) && line.translation.isNotBlank()
+    // Graceful fallback: if user selected ROMAJI on a song that only has translation, keep clean; only show what's selected
+    if (showRoma) {
+        Spacer(Modifier.height(2.dp))
+        Text(
+            text = line.romaji,
+            fontSize = (fontSizeSp - 1).coerceAtLeast(11).sp,
+            color = MaterialTheme.colorScheme.tertiary.copy(alpha = if (isActive) 0.92f else 0.56f),
+            textAlign = TextAlign.Center,
+            maxLines = if (singleLineCompact) 1 else Int.MAX_VALUE,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+    if (showTrans) {
+        Spacer(Modifier.height(2.dp))
+        Text(
+            text = line.translation,
+            fontSize = fontSizeSp.sp,
+            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = if (isActive) 0.92f else 0.58f),
+            textAlign = TextAlign.Center,
+            maxLines = if (singleLineCompact) 1 else Int.MAX_VALUE,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
 }
 
 private fun playModeIcon(mode: PlayMode) = when (mode) {

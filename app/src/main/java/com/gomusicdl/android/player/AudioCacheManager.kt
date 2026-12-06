@@ -6,27 +6,118 @@ import androidx.annotation.OptIn
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.database.StandaloneDatabaseProvider
 import androidx.media3.datasource.DataSpec
+import androidx.media3.datasource.cache.Cache
 import androidx.media3.datasource.cache.CacheDataSource
+import androidx.media3.datasource.cache.CacheEvictor
+import androidx.media3.datasource.cache.CacheSpan
 import androidx.media3.datasource.cache.ContentMetadata
-import androidx.media3.datasource.cache.LeastRecentlyUsedCacheEvictor
 import androidx.media3.datasource.cache.SimpleCache
 import com.gomusicdl.android.model.Song
 import java.io.File
 import java.io.FileOutputStream
 import java.util.Collections
+import java.util.TreeSet
+
+/**
+ * Runtime-adjustable LRU cache evictor for Media3 [SimpleCache].
+ * Allows changing max cache size (256MB / 512MB / 1GB / 2GB) immediately without restarting ExoPlayer.
+ */
+@OptIn(UnstableApi::class)
+internal class DynamicLruCacheEvictor(initialMaxBytes: Long) : CacheEvictor {
+
+    @Volatile
+    var maxBytes: Long = initialMaxBytes.coerceAtLeast(64L * 1024L * 1024L)
+        private set
+
+    private val leastRecentlyUsed = TreeSet<CacheSpan>(Comparator { lhs, rhs ->
+        val d = lhs.lastTouchTimestamp - rhs.lastTouchTimestamp
+        if (d == 0L) lhs.compareTo(rhs) else if (d < 0L) -1 else 1
+    })
+
+    private var currentSize: Long = 0L
+
+    @Synchronized
+    fun updateMaxBytes(newMaxBytes: Long, cache: Cache?) {
+        maxBytes = newMaxBytes.coerceAtLeast(64L * 1024L * 1024L)
+        if (cache != null) {
+            evictCache(cache, 0L)
+        }
+    }
+
+    override fun requiresCacheSpanTouches(): Boolean = true
+
+    override fun onCacheInitialized() = Unit
+
+    @Synchronized
+    override fun onStartFile(cache: Cache, key: String, position: Long, length: Long) {
+        if (length != androidx.media3.common.C.LENGTH_UNSET.toLong()) {
+            evictCache(cache, length)
+        }
+    }
+
+    @Synchronized
+    override fun onSpanAdded(cache: Cache, span: CacheSpan) {
+        leastRecentlyUsed.add(span)
+        currentSize += span.length
+        evictCache(cache, 0L)
+    }
+
+    @Synchronized
+    override fun onSpanRemoved(cache: Cache, span: CacheSpan) {
+        if (leastRecentlyUsed.remove(span)) {
+            currentSize -= span.length
+        }
+    }
+
+    @Synchronized
+    override fun onSpanTouched(cache: Cache, oldSpan: CacheSpan, newSpan: CacheSpan) {
+        onSpanRemoved(cache, oldSpan)
+        onSpanAdded(cache, newSpan)
+    }
+
+    private fun evictCache(cache: Cache, requiredSpace: Long) {
+        val limit = maxBytes
+        while (currentSize + requiredSpace > limit && leastRecentlyUsed.isNotEmpty()) {
+            val oldest = leastRecentlyUsed.first()
+            runCatching { cache.removeSpan(oldest) }.onFailure {
+                leastRecentlyUsed.remove(oldest)
+                currentSize = (currentSize - oldest.length).coerceAtLeast(0L)
+            }
+        }
+    }
+}
 
 /**
  * Shared ExoPlayer disk cache + per-URL HTTP header registry.
  * - Avoids duplicate downloads when a track has already been streamed completely at the same quality.
  * - Isolates per-track anti-hotlink headers by URL/host so fast track skipping never mixes platform headers.
+ * - Supports dynamic runtime-adjustable LRU cache limit (256MB / 512MB / 1GB / 2GB).
  */
 @OptIn(UnstableApi::class)
 object AudioCacheManager {
 
-    private const val MAX_CACHE_BYTES = 256L * 1024L * 1024L // 256 MB LRU audio cache
+    private const val DEFAULT_MAX_CACHE_MB = 256
 
     @Volatile
     private var cache: SimpleCache? = null
+
+    @Volatile
+    private var evictor: DynamicLruCacheEvictor? = null
+
+    private fun readSavedLimitBytes(context: Context): Long {
+        val prefs = context.applicationContext.getSharedPreferences("go_music_dl_prefs", Context.MODE_PRIVATE)
+        val mb = prefs.getInt("audio_cache_max_mb", DEFAULT_MAX_CACHE_MB).coerceIn(128, 4096)
+        return mb.toLong() * 1024L * 1024L
+    }
+
+    fun updateCacheLimitMb(context: Context, maxMb: Int) {
+        val bytes = maxMb.coerceIn(128, 4096).toLong() * 1024L * 1024L
+        val ev = evictor
+        val c = cache
+        if (ev != null) {
+            ev.updateMaxBytes(bytes, c)
+        }
+    }
 
     private val urlHeaders: MutableMap<String, Map<String, String>> = Collections.synchronizedMap(
         object : LinkedHashMap<String, Map<String, String>>(64, 0.75f, true) {
@@ -73,8 +164,9 @@ object AudioCacheManager {
         cache?.let { return it }
         val dir = File(context.applicationContext.cacheDir, "exo_audio_cache").apply { mkdirs() }
         val db = StandaloneDatabaseProvider(context.applicationContext)
-        val evictor = LeastRecentlyUsedCacheEvictor(MAX_CACHE_BYTES)
-        return SimpleCache(dir, evictor, db).also { cache = it }
+        val dynamicEvictor = DynamicLruCacheEvictor(readSavedLimitBytes(context))
+        evictor = dynamicEvictor
+        return SimpleCache(dir, dynamicEvictor, db).also { cache = it }
     }
 
     /**

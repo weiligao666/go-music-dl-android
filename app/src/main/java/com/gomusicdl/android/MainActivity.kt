@@ -43,15 +43,21 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import com.gomusicdl.android.data.AppAppearanceManager
+import com.gomusicdl.android.engine.HttpClientFactory
 import com.gomusicdl.android.model.MusicSource
 import com.gomusicdl.android.player.DesktopLyricsPermissionActivity
 import com.gomusicdl.android.ui.AppViewModel
 import com.gomusicdl.android.ui.WebLoginActivity
 import com.gomusicdl.android.ui.components.AddToCollectionDialog
+import com.gomusicdl.android.ui.components.BackupRestorePreviewDialog
+import com.gomusicdl.android.ui.components.EqualizerBottomSheet
 import com.gomusicdl.android.ui.components.LaunchSplash
 import com.gomusicdl.android.ui.components.MiniPlayerBar
 import com.gomusicdl.android.ui.components.QrLoginDialog
 import com.gomusicdl.android.ui.components.SwitchSourceBottomSheet
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import com.gomusicdl.android.ui.screens.DetailPageOverlay
 import com.gomusicdl.android.ui.screens.DiscoverScreen
 import com.gomusicdl.android.ui.screens.DownloadsScreen
@@ -78,6 +84,40 @@ class MainActivity : ComponentActivity() {
     ) { uri ->
         if (uri != null) {
             vm.importCustomSplash(uri)
+        }
+    }
+
+    private var pendingBackupIncludeSensitive: Boolean = false
+
+    private val exportBackupLauncher = registerForActivityResult(
+        ActivityResultContracts.CreateDocument("application/json")
+    ) { uri ->
+        if (uri != null) {
+            vm.exportBackupToUri(uri, pendingBackupIncludeSensitive)
+        }
+    }
+
+    private val importBackupLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            vm.importBackupFromUri(uri)
+        }
+    }
+
+    private val exportM3u8Launcher = registerForActivityResult(
+        ActivityResultContracts.CreateDocument("audio/x-mpegurl")
+    ) { uri ->
+        if (uri != null) {
+            vm.exportDetailPlaylistToM3u8Uri(uri)
+        }
+    }
+
+    private val importM3u8Launcher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            vm.importM3u8FromUri(uri)
         }
     }
 
@@ -122,6 +162,21 @@ class MainActivity : ComponentActivity() {
                         },
                         onWebLogin = { source ->
                             webLoginLauncher.launch(WebLoginActivity.intent(this@MainActivity, source))
+                        },
+                        onExportBackupJson = { includeSensitive ->
+                            pendingBackupIncludeSensitive = includeSensitive
+                            val ts = SimpleDateFormat("yyyyMMdd-HHmm", Locale.ROOT).format(Date())
+                            exportBackupLauncher.launch("GoMusic-backup-$ts.json")
+                        },
+                        onImportBackupJson = {
+                            importBackupLauncher.launch(arrayOf("application/json", "text/plain", "*/*"))
+                        },
+                        onExportM3u8 = { title ->
+                            val safe = HttpClientFactory.sanitizeFilename(title.ifBlank { "playlist" }).take(60)
+                            exportM3u8Launcher.launch("$safe.m3u8")
+                        },
+                        onImportM3u8 = {
+                            importM3u8Launcher.launch(arrayOf("audio/x-mpegurl", "application/vnd.apple.mpegurl", "text/plain", "*/*"))
                         },
                     )
                     if (splashVisible) {
@@ -201,6 +256,10 @@ private fun GoMusicRoot(
     onPickCustomSplash: () -> Unit,
     onPreviewSplash: () -> Unit,
     onWebLogin: (MusicSource) -> Unit,
+    onExportBackupJson: (Boolean) -> Unit,
+    onImportBackupJson: () -> Unit,
+    onExportM3u8: (String) -> Unit,
+    onImportM3u8: () -> Unit,
 ) {
     val ui by vm.ui.collectAsState()
     val context = LocalContext.current
@@ -211,6 +270,7 @@ private fun GoMusicRoot(
     val recentPlayed by vm.repository.recentPlayed.collectAsState()
     val collections by vm.repository.collections.collectAsState()
     val listeningStats by vm.repository.listeningStats.collectAsState()
+    val lastWebDavBackupMs by vm.repository.lastWebDavBackupMs.collectAsState()
     val downloadTasks by vm.downloadManager.tasks.collectAsState()
     val playback by vm.playerController.state.collectAsState()
 
@@ -230,10 +290,13 @@ private fun GoMusicRoot(
         }
     }
 
-    BackHandler(enabled = ui.showNowPlaying || ui.detailPage != null) {
+    BackHandler(enabled = ui.showEqualizerSheet || ui.showNowPlaying || ui.detailPage != null) {
         when {
+            ui.showEqualizerSheet -> vm.setShowEqualizerSheet(false)
             ui.showNowPlaying -> vm.setShowNowPlaying(false)
+            ui.detailPage?.batchMode == true -> vm.toggleDetailBatchMode(false)
             ui.detailPage?.isReordering == true -> vm.setDetailReordering(false)
+            ui.detailPage?.searchVisible == true -> vm.setDetailSearchVisible(false)
             ui.detailPage != null -> vm.closeDetailPage()
         }
     }
@@ -310,12 +373,15 @@ private fun GoMusicRoot(
                         listeningStats = listeningStats,
                         cookies = cookies,
                         onWebLogin = onWebLogin,
+                        onImportM3u8 = onImportM3u8,
                         vm = vm,
                     )
                     MainTab.SETTINGS -> SettingsScreen(
                         settings = settings,
                         cookies = cookies,
                         audioCacheBytes = ui.audioCacheBytes,
+                        lastWebDavBackupMs = lastWebDavBackupMs,
+                        isBackupBusy = ui.isBackupBusy,
                         overlayAllowed = ui.overlayAllowed,
                         notificationsAllowed = ui.notificationsAllowed,
                         ignoringBatteryOptimizations = ui.ignoringBatteryOptimizations,
@@ -344,6 +410,9 @@ private fun GoMusicRoot(
                         onPickCustomSplash = onPickCustomSplash,
                         onPreviewSplash = onPreviewSplash,
                         onWebLogin = onWebLogin,
+                        onExportBackupJson = onExportBackupJson,
+                        onImportBackupJson = onImportBackupJson,
+                        onImportM3u8 = onImportM3u8,
                         vm = vm,
                     )
                 }
@@ -354,6 +423,7 @@ private fun GoMusicRoot(
                         detail = detail,
                         playback = playback,
                         favorites = favorites,
+                        onExportM3u8 = { onExportM3u8(detail.title) },
                         vm = vm,
                     )
                 }
@@ -380,19 +450,30 @@ private fun GoMusicRoot(
             )
         }
 
-        ui.songForCollectionDialog?.let { song ->
+        if (ui.showEqualizerSheet) {
+            EqualizerBottomSheet(
+                settings = settings,
+                vm = vm,
+                onDismiss = { vm.setShowEqualizerSheet(false) },
+            )
+        }
+
+        if (ui.songsForCollectionDialog.isNotEmpty()) {
             AddToCollectionDialog(
-                song = song,
+                songs = ui.songsForCollectionDialog,
                 collections = collections,
                 onDismiss = vm::closeAddToCollection,
-                onAddToExisting = { colId ->
-                    vm.repository.addSongToCollection(colId, song)
-                    vm.showToast("已收藏到歌单")
-                },
-                onCreateAndAdd = { name ->
-                    vm.repository.createCollection(name, songs = listOf(song))
-                    vm.showToast("已新建歌单「$name」并收藏")
-                },
+                onAddToExisting = vm::addDialogSongsToCollection,
+                onCreateAndAdd = vm::createCollectionWithDialogSongs,
+            )
+        }
+
+        ui.pendingBackupRestore?.let { payload ->
+            BackupRestorePreviewDialog(
+                payload = payload,
+                sourceLabel = ui.pendingBackupSourceLabel,
+                onConfirm = vm::confirmApplyBackupRestore,
+                onDismiss = vm::dismissPendingBackupRestore,
             )
         }
 

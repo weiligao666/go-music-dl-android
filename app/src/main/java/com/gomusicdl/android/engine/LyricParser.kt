@@ -295,11 +295,36 @@ object LyricParser {
         if (orig.isEmpty()) return ParsedLyrics()
         val tsMap = translation.groupBy { it.startMs }
         val romaMap = romaji.groupBy { it.startMs }
+        val sortedTrans = translation.filter { it.text.isNotBlank() }.sortedBy { it.startMs }
+        val sortedRoma = romaji.filter { it.text.isNotBlank() }.sortedBy { it.startMs }
 
-        // Group identical timestamps cleanly (handles LRC with translation lines sharing startMs)
+        fun findMatch(
+            exactMap: Map<Long, List<LyricLine>>,
+            sortedList: List<LyricLine>,
+            targetMs: Long,
+            origText: String,
+        ): String {
+            exactMap[targetMs]?.firstOrNull { it.text.isNotBlank() && it.text != origText }?.text?.let { return it }
+            if (sortedList.isEmpty()) return ""
+            // Tolerance fallback (±180ms) for YRC/QRC millisecond drift vs standard LRC translation/romaji
+            var best: LyricLine? = null
+            var bestDiff = 181L
+            for (cand in sortedList) {
+                val diff = kotlin.math.abs(cand.startMs - targetMs)
+                if (diff < bestDiff && cand.text != origText) {
+                    best = cand
+                    bestDiff = diff
+                } else if (cand.startMs > targetMs + 180L) {
+                    break
+                }
+            }
+            return best?.text.orEmpty()
+        }
+
+        // Group identical/near-identical timestamps cleanly (handles YRC/QRC + LRC translation & romaji)
         val merged = orig.map { line ->
-            val ts = tsMap[line.startMs]?.firstOrNull { it.text.isNotBlank() && it.text != line.text }?.text.orEmpty()
-            val rm = romaMap[line.startMs]?.firstOrNull { it.text.isNotBlank() && it.text != line.text }?.text.orEmpty()
+            val ts = findMatch(tsMap, sortedTrans, line.startMs, line.text)
+            val rm = findMatch(romaMap, sortedRoma, line.startMs, line.text)
             line.copy(
                 translation = line.translation.ifBlank { ts },
                 romaji = line.romaji.ifBlank { rm },
@@ -312,7 +337,7 @@ object LyricParser {
     fun parseAuto(raw: String): ParsedLyrics {
         if (raw.isBlank()) return ParsedLyrics()
         val lines = parseLrc(raw)
-        // Deduplicate paired LRC lines sharing exact timestamp into orig + translation
+        // Deduplicate paired LRC lines sharing exact timestamp into orig + translation (+ optional romaji)
         val grouped = linkedMapOf<Long, MutableList<LyricLine>>()
         for (line in lines) {
             if (line.text.isBlank()) continue
@@ -320,8 +345,24 @@ object LyricParser {
         }
         val merged = grouped.values.map { list ->
             val primary = list.first()
-            val trans = list.drop(1).firstOrNull { it.text != primary.text }?.text.orEmpty()
-            primary.copy(translation = primary.translation.ifBlank { trans })
+            val extras = list.drop(1).map { it.text }.filter { it.isNotBlank() && it != primary.text }
+            var trans = primary.translation
+            var roma = primary.romaji
+            if (extras.size >= 2) {
+                for (ex in extras) {
+                    val hasHan = ex.any { it in '\u4E00'..'\u9FFF' }
+                    val hasKana = ex.any { it in '\u3040'..'\u30FF' || it in '\uFF66'..'\uFF9F' }
+                    val hasLatin = ex.any { it in 'a'..'z' || it in 'A'..'Z' }
+                    when {
+                        hasLatin && !hasHan && !hasKana && roma.isBlank() -> roma = ex
+                        trans.isBlank() -> trans = ex
+                        roma.isBlank() -> roma = ex
+                    }
+                }
+            } else if (extras.size == 1 && trans.isBlank()) {
+                trans = extras.first()
+            }
+            primary.copy(translation = trans, romaji = roma)
         }
         val finalized = inferLineEnds(merged)
         return ParsedLyrics(lines = finalized, rawLrc = exportStandardLrc(finalized))

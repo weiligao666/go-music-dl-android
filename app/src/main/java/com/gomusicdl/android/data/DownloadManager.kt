@@ -18,6 +18,7 @@ import com.gomusicdl.android.model.DownloadTask
 import com.gomusicdl.android.model.Song
 import com.gomusicdl.android.model.WebDavConfig
 import com.gomusicdl.android.player.AudioCacheManager
+import com.gomusicdl.android.player.NetworkQualityPolicy
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -227,6 +228,17 @@ class DownloadManager(
                     }
                     return
                 }
+            }
+
+            // 1.5 Wi-Fi-only download guard (prevents cellular traffic before any network call)
+            if (NetworkQualityPolicy.shouldBlockDownloadForContext(context, settings)) {
+                updateTask(taskId, persist = true) {
+                    it.copy(
+                        status = DownloadStatus.CANCELLED,
+                        message = "已开启「仅 Wi-Fi 下载」，当前为移动网络（连接 Wi-Fi 后可一键重试）",
+                    )
+                }
+                return
             }
 
             // 2. Resolve audio stream URL

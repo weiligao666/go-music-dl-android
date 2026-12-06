@@ -52,6 +52,7 @@ class MusicPlaybackService : MediaSessionService() {
 
     private var mediaSession: MediaSession? = null
     private var player: ExoPlayer? = null
+    private val audioEffects = AudioEffectsController()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val playbackActive = MutableStateFlow(false)
     private var transitionWakeLock: PowerManager.WakeLock? = null
@@ -115,9 +116,11 @@ class MusicPlaybackService : MediaSessionService() {
                     delegate.playbackState == Player.STATE_ENDED) &&
                 app.playerController.hasRestorableSong()
             ) {
+                if (delegate.volume < 0.05f) delegate.volume = 1f
                 app.playerController.onSessionPlayRequested()
                 return Futures.immediateVoidFuture()
             }
+            if (delegate.volume < 0.05f) delegate.volume = 1f
             return super.handleSetPlayWhenReady(true)
         }
 
@@ -283,7 +286,16 @@ class MusicPlaybackService : MediaSessionService() {
             .setHandleAudioBecomingNoisy(true)
             .setWakeMode(C.WAKE_MODE_NETWORK)
             .build()
+        if (exoPlayer.audioSessionId != C.AUDIO_SESSION_ID_UNSET && exoPlayer.audioSessionId != 0) {
+            audioEffects.attach(exoPlayer.audioSessionId, app.repository.settings.value)
+        }
         exoPlayer.addListener(object : Player.Listener {
+            override fun onAudioSessionIdChanged(audioSessionId: Int) {
+                if (audioSessionId != C.AUDIO_SESSION_ID_UNSET && audioSessionId != 0) {
+                    audioEffects.attach(audioSessionId, app.repository.settings.value)
+                }
+            }
+
             override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
                 Log.i("GoMusicPlayback", "playWhenReady=$playWhenReady reason=$reason")
                 if (!playWhenReady) endTransitionGuard(refreshNotification = true)
@@ -363,6 +375,29 @@ class MusicPlaybackService : MediaSessionService() {
             ))
             .build()
         mediaSession = session
+        scope.launch {
+            app.repository.settings
+                .map { s ->
+                    listOf(
+                        s.eqEnabled,
+                        s.eqPreset,
+                        s.normalizedEqBands,
+                        s.bassBoostStrength,
+                        s.volumeLevelingEnabled,
+                    )
+                }
+                .distinctUntilChanged()
+                .collect {
+                    val p = player
+                    val sid = p?.audioSessionId ?: C.AUDIO_SESSION_ID_UNSET
+                    val currentSettings = app.repository.settings.value
+                    if (sid != C.AUDIO_SESSION_ID_UNSET && sid != 0) {
+                        audioEffects.attach(sid, currentSettings)
+                    } else {
+                        audioEffects.applySettings(currentSettings)
+                    }
+                }
+        }
         scope.launch {
             app.playerController.state
                 .map { it.isResolving to it.playRequested }
@@ -472,6 +507,7 @@ class MusicPlaybackService : MediaSessionService() {
         runCatching { transitionWakeLock?.takeIf { it.isHeld }?.release() }
         transitionWakeLock = null
         scope.cancel()
+        audioEffects.release()
         DesktopLyricsPermissionActivity.cancelPrompt(this)
         mediaSession?.run {
             player.release()

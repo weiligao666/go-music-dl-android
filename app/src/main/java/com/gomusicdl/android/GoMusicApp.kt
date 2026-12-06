@@ -28,7 +28,9 @@ class GoMusicApp : Application() {
             updateCookies(repository.cookies.value)
         }
         downloadManager = DownloadManager(this, aggregator, repository)
-        playerController = PlayerController(this, aggregator, repository)
+        playerController = PlayerController(this, aggregator, repository) {
+            downloadManager.tasks.value
+        }
     }
 
     companion object {

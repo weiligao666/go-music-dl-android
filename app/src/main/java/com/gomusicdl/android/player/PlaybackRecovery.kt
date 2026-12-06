@@ -59,8 +59,14 @@ internal fun isNearEndPlaybackError(
 /**
  * Use ExoPlayer's native REPEAT_MODE_ONE whenever the current track repeats itself so the player
  * loops gaplessly without entering STATE_ENDED or dropping foreground service / wake locks.
+ * Disabled when "sleep after current track" is armed so the track stops cleanly at EOF.
  */
-internal fun effectiveRepeatMode(playMode: PlayMode, queueSize: Int): Int = when {
+internal fun effectiveRepeatMode(
+    playMode: PlayMode,
+    queueSize: Int,
+    sleepAfterCurrentTrack: Boolean = false,
+): Int = when {
+    sleepAfterCurrentTrack -> Player.REPEAT_MODE_OFF
     playMode == PlayMode.SINGLE -> Player.REPEAT_MODE_ONE
     queueSize == 1 && (playMode == PlayMode.ORDER || playMode == PlayMode.SHUFFLE) -> Player.REPEAT_MODE_ONE
     else -> Player.REPEAT_MODE_OFF
@@ -72,12 +78,40 @@ internal fun shouldKeepForegroundOnTrackEnd(
     queueSize: Int,
     currentIndex: Int,
     heartCanAdvance: Boolean,
+    sleepAfterCurrentTrack: Boolean = false,
 ): Boolean {
-    if (queueSize <= 0) return false
+    if (sleepAfterCurrentTrack || queueSize <= 0) return false
     return when (playMode) {
         PlayMode.SINGLE, PlayMode.ORDER, PlayMode.SHUFFLE -> true
         PlayMode.HEART -> (currentIndex + 1 in 0 until queueSize) || heartCanAdvance
     }
+}
+
+/**
+ * Computes the smooth linear/ease volume multiplier (0f..1f) during:
+ * - countdown sleep timer final 10-second fade-out
+ * - optional crossfade track-out envelope at the end of a track
+ */
+internal fun computePlaybackEnvelopeVolume(
+    positionMs: Long,
+    durationMs: Long,
+    crossfadeSec: Int,
+    sleepTimerRemainingMs: Long,
+    isRepeatingSameTrack: Boolean,
+): Float {
+    var vol = 1f
+    if (sleepTimerRemainingMs in 1L..10_000L) {
+        vol = minOf(vol, (sleepTimerRemainingMs.toFloat() / 10_000f).coerceIn(0.05f, 1f))
+    }
+    if (crossfadeSec > 0 && !isRepeatingSameTrack && durationMs > 15_000L) {
+        val fadeMs = (crossfadeSec * 1000L).coerceAtMost(durationMs / 3L)
+        val remaining = (durationMs - positionMs).coerceAtLeast(0L)
+        if (remaining < fadeMs) {
+            val frac = (remaining.toFloat() / fadeMs.toFloat()).coerceIn(0.06f, 1f)
+            vol = minOf(vol, frac)
+        }
+    }
+    return vol.coerceIn(0.05f, 1f)
 }
 
 /**
