@@ -27,6 +27,7 @@ import com.gomusicdl.android.model.PlaylistSorter
 import com.gomusicdl.android.model.Song
 import com.gomusicdl.android.model.WebDavConfig
 import com.gomusicdl.android.player.AudioEffectsController
+import com.gomusicdl.android.player.DesktopLyricsService
 import com.gomusicdl.android.player.NetworkQualityPolicy
 import com.gomusicdl.android.player.NetworkTransport
 import com.gomusicdl.android.player.PlaybackUiState
@@ -334,6 +335,26 @@ class V160FeaturesTest {
         assertEquals(LyricSecondaryMode.BOTH, LyricSecondaryMode.ROMAJI.next(hasTranslation = true, hasRomaji = true))
         assertEquals(LyricSecondaryMode.OFF, LyricSecondaryMode.BOTH.next(hasTranslation = true, hasRomaji = true))
         assertEquals(LyricSecondaryMode.ROMAJI, LyricSecondaryMode.OFF.next(hasTranslation = false, hasRomaji = true))
+    }
+
+    @Test
+    fun desktopLyricsTwoLineStaysActiveAcrossAllSecondaryModesAndDisablesCleanly() {
+        val jpLine = LyricLine(0L, 4000L, "夢ならば", translation = "如果这是一场梦", romaji = "yume naraba")
+        val cnLine = LyricLine(0L, 4000L, "故事的小黄花")
+
+        // Single-line mode always suppresses second line
+        assertEquals("", DesktopLyricsService.resolveDesktopSecondaryLine(false, LyricSecondaryMode.TRANSLATION, jpLine, "下一句"))
+        assertEquals("", DesktopLyricsService.resolveDesktopSecondaryLine(false, LyricSecondaryMode.OFF, cnLine, "从出生那年就飘着"))
+
+        // Two-line mode with OFF ("仅下一句") still shows next line preview!
+        assertEquals("下一句", DesktopLyricsService.resolveDesktopSecondaryLine(true, LyricSecondaryMode.OFF, jpLine, "下一句"))
+        assertEquals("从出生那年就飘着", DesktopLyricsService.resolveDesktopSecondaryLine(true, LyricSecondaryMode.OFF, cnLine, "从出生那年就飘着"))
+
+        // Two-line mode with translation/romaji/both shows preferred track and falls back to next line
+        assertEquals("如果这是一场梦", DesktopLyricsService.resolveDesktopSecondaryLine(true, LyricSecondaryMode.TRANSLATION, jpLine, "下一句"))
+        assertEquals("yume naraba", DesktopLyricsService.resolveDesktopSecondaryLine(true, LyricSecondaryMode.ROMAJI, jpLine, "下一句"))
+        assertEquals("yume naraba · 如果这是一场梦", DesktopLyricsService.resolveDesktopSecondaryLine(true, LyricSecondaryMode.BOTH, jpLine, "下一句"))
+        assertEquals("从出生那年就飘着", DesktopLyricsService.resolveDesktopSecondaryLine(true, LyricSecondaryMode.TRANSLATION, cnLine, "从出生那年就飘着"))
     }
 
     // ==================== Pillar 5: EQ Mapping, Sleep After Track & Volume Envelope ====================

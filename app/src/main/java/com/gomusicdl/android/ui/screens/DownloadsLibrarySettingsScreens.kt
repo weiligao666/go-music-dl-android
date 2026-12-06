@@ -1720,24 +1720,38 @@ fun SettingsScreen(
                             onCheckedChange = { c -> vm.updateSettings { it.copy(desktopLyricsLocked = c) } },
                         )
                     }
-                    Text("桌面歌词副行显示（翻译 / 罗马音）", style = MaterialTheme.typography.bodyMedium)
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp),
-                    ) {
-                        LyricSecondaryMode.entries.forEach { mode ->
-                            FilterChip(
-                                selected = settings.desktopLyricsSecondaryMode == mode,
-                                onClick = {
-                                    vm.updateSettings {
-                                        it.copy(
-                                            desktopLyricsSecondaryMode = mode,
-                                            desktopLyricsShowTranslation = mode != LyricSecondaryMode.OFF,
-                                        )
-                                    }
-                                },
-                                label = { Text(mode.label, fontSize = 12.sp) },
-                            )
+                    SettingSwitchRow(
+                        title = "开启双行桌面歌词",
+                        subtitle = "第二行显示翻译、罗马音，或在无译文时自动预览下一句歌词",
+                        checked = settings.desktopLyricsShowTranslation,
+                        onCheckedChange = { c -> vm.updateSettings { it.copy(desktopLyricsShowTranslation = c) } },
+                    )
+                    if (settings.desktopLyricsShowTranslation) {
+                        Text("第二行优先显示内容（无译文/罗马音时自动显示下一句）", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            LyricSecondaryMode.entries.forEach { mode ->
+                                val chipLabel = when (mode) {
+                                    LyricSecondaryMode.OFF -> "仅下一句"
+                                    LyricSecondaryMode.TRANSLATION -> "优先翻译"
+                                    LyricSecondaryMode.ROMAJI -> "优先罗马音"
+                                    LyricSecondaryMode.BOTH -> "译文 + 罗马音"
+                                }
+                                FilterChip(
+                                    selected = settings.desktopLyricsSecondaryMode == mode,
+                                    onClick = {
+                                        vm.updateSettings {
+                                            it.copy(
+                                                desktopLyricsShowTranslation = true,
+                                                desktopLyricsSecondaryMode = mode,
+                                            )
+                                        }
+                                    },
+                                    label = { Text(chipLabel, fontSize = 12.sp) },
+                                )
+                            }
                         }
                     }
                     Text("桌面歌词字号：${settings.desktopLyricsFontSizeSp} sp", style = MaterialTheme.typography.bodyMedium)

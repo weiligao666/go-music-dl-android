@@ -463,6 +463,7 @@ fun NowPlayingFullScreen(
                             )
                             Spacer(Modifier.height(20.dp))
                             val currentLine = state.lyrics.lines.getOrNull(activeIdx)
+                            val nextLine = state.lyrics.lines.getOrNull(if (activeIdx < 0) 0 else activeIdx + 1)
                             if (currentLine != null) {
                                 KaraokeLyricLine(
                                     line = currentLine,
@@ -473,13 +474,31 @@ fun NowPlayingFullScreen(
                                     inactiveColor = MaterialTheme.colorScheme.onSurfaceVariant,
                                     maxLines = 2,
                                 )
-                                SecondaryLyricLines(
-                                    line = currentLine,
-                                    mode = settings.lyricSecondaryMode,
-                                    fontSizeSp = (settings.lyricFontSizeSp - 5).coerceAtLeast(11),
-                                    isActive = true,
-                                    singleLineCompact = true,
-                                )
+                                val willShowSecondary = when (settings.lyricSecondaryMode) {
+                                    LyricSecondaryMode.OFF -> false
+                                    LyricSecondaryMode.TRANSLATION -> currentLine.translation.isNotBlank()
+                                    LyricSecondaryMode.ROMAJI -> currentLine.romaji.isNotBlank()
+                                    LyricSecondaryMode.BOTH -> currentLine.translation.isNotBlank() || currentLine.romaji.isNotBlank()
+                                }
+                                if (willShowSecondary) {
+                                    SecondaryLyricLines(
+                                        line = currentLine,
+                                        mode = settings.lyricSecondaryMode,
+                                        fontSizeSp = (settings.lyricFontSizeSp - 5).coerceAtLeast(11),
+                                        isActive = true,
+                                        singleLineCompact = true,
+                                    )
+                                } else if (nextLine != null && nextLine.text.isNotBlank()) {
+                                    Spacer(Modifier.height(3.dp))
+                                    Text(
+                                        text = nextLine.text,
+                                        fontSize = (settings.lyricFontSizeSp - 4).coerceAtLeast(12).sp,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f),
+                                        textAlign = TextAlign.Center,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
                             } else {
                                 Text("轻触封面查看同步歌词", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             }

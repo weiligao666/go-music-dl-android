@@ -80,27 +80,11 @@ class AppRepository(private val context: Context) {
     }
 
     private fun normalizeSettingsRelations(previous: AppSettings, updated: AppSettings): AppSettings {
-        val secondaryChanged = updated.desktopLyricsSecondaryMode != previous.desktopLyricsSecondaryMode
-        val showTransChanged = updated.desktopLyricsShowTranslation != previous.desktopLyricsShowTranslation
-        val syncedDesktop = when {
-            secondaryChanged -> updated.copy(
-                desktopLyricsShowTranslation = updated.desktopLyricsSecondaryMode != LyricSecondaryMode.OFF,
-            )
-            showTransChanged -> updated.copy(
-                desktopLyricsSecondaryMode = if (updated.desktopLyricsShowTranslation) {
-                    if (previous.desktopLyricsSecondaryMode == LyricSecondaryMode.OFF) LyricSecondaryMode.TRANSLATION
-                    else previous.desktopLyricsSecondaryMode
-                } else {
-                    LyricSecondaryMode.OFF
-                },
-            )
-            else -> updated
-        }
-        return syncedDesktop.copy(
-            audioCacheMaxMb = syncedDesktop.audioCacheMaxMb.coerceIn(128, 4096),
-            bassBoostStrength = syncedDesktop.bassBoostStrength.coerceIn(0, 1000),
-            crossfadeDurationSec = syncedDesktop.crossfadeDurationSec.coerceIn(0, 10),
-            eqBandLevelsMb = syncedDesktop.normalizedEqBands,
+        return updated.copy(
+            audioCacheMaxMb = updated.audioCacheMaxMb.coerceIn(128, 4096),
+            bassBoostStrength = updated.bassBoostStrength.coerceIn(0, 1000),
+            crossfadeDurationSec = updated.crossfadeDurationSec.coerceIn(0, 10),
+            eqBandLevelsMb = updated.normalizedEqBands,
         )
     }
 
@@ -123,12 +107,20 @@ class AppRepository(private val context: Context) {
         val lyricsEnabled = prefs.getBoolean("desktop_lyrics_enabled", false)
         val lyricsLocked = lyricsEnabled && prefs.getBoolean("desktop_lyrics_locked", false)
         val lyricsCloseNext = lyricsEnabled && !lyricsLocked && prefs.getBoolean("desktop_lyrics_close_next", false)
-        val desktopShowTrans = prefs.getBoolean("desktop_lyrics_show_trans", true)
+        var desktopTwoLine = prefs.getBoolean("desktop_lyrics_show_trans", true)
         val desktopSecRaw = prefs.getString("desktop_lyrics_secondary_mode", null)
+        // One-time migration from v1.6.0 where selecting "仅原文" (off) unintentionally disabled two-line desktop lyrics.
+        if (!prefs.getBoolean("desktop_lyrics_twoline_decoupled_v161", false)) {
+            if (!desktopTwoLine && desktopSecRaw == LyricSecondaryMode.OFF.value) {
+                desktopTwoLine = true
+                prefs.edit().putBoolean("desktop_lyrics_show_trans", true).apply()
+            }
+            prefs.edit().putBoolean("desktop_lyrics_twoline_decoupled_v161", true).apply()
+        }
         val desktopSecMode = if (desktopSecRaw != null) {
             LyricSecondaryMode.fromValue(desktopSecRaw)
         } else {
-            if (desktopShowTrans) LyricSecondaryMode.TRANSLATION else LyricSecondaryMode.OFF
+            LyricSecondaryMode.TRANSLATION
         }
         val eqPreset = EqPreset.fromValue(prefs.getString("eq_preset", EqPreset.FLAT.value))
         val eqBands = prefs.getString("eq_bands_mb", null)
@@ -162,7 +154,7 @@ class AppRepository(private val context: Context) {
             desktopLyricsCloseOnNextTap = lyricsCloseNext,
             desktopLyricsFontSizeSp = prefs.getInt("desktop_lyrics_font_size", 20).coerceIn(14, 32),
             desktopLyricsColor = prefs.getLong("desktop_lyrics_color", 0xFFEF4444L),
-            desktopLyricsShowTranslation = desktopSecMode != LyricSecondaryMode.OFF,
+            desktopLyricsShowTranslation = desktopTwoLine,
             desktopLyricsSecondaryMode = desktopSecMode,
             desktopLyricsYOffset = prefs.getInt("desktop_lyrics_y_offset", 180),
             eqEnabled = prefs.getBoolean("eq_enabled", false),
@@ -1281,7 +1273,7 @@ class AppRepository(private val context: Context) {
                 lyricSecondaryMode = if (obj.has("lyricSecondaryMode")) LyricSecondaryMode.fromValue(obj.optString("lyricSecondaryMode")) else fallback.lyricSecondaryMode,
                 desktopLyricsFontSizeSp = obj.optInt("desktopLyricsFontSizeSp", fallback.desktopLyricsFontSizeSp).coerceIn(14, 32),
                 desktopLyricsColor = obj.optLong("desktopLyricsColor", fallback.desktopLyricsColor),
-                desktopLyricsShowTranslation = desktopSec != LyricSecondaryMode.OFF,
+                desktopLyricsShowTranslation = obj.optBoolean("desktopLyricsShowTranslation", fallback.desktopLyricsShowTranslation),
                 desktopLyricsSecondaryMode = desktopSec,
                 desktopLyricsYOffset = obj.optInt("desktopLyricsYOffset", fallback.desktopLyricsYOffset),
                 eqEnabled = obj.optBoolean("eqEnabled", fallback.eqEnabled),
