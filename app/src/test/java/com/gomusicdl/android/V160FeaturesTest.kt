@@ -105,6 +105,19 @@ class V160FeaturesTest {
     }
 
     @Test
+    fun audioQualityInferenceMatchesStreamFormatAndBitrate() {
+        assertEquals(AudioQuality.MASTER, AudioQuality.inferFromStream("flac", 2600))
+        assertEquals(AudioQuality.HIRES, AudioQuality.inferFromStream("flac", 1500))
+        assertEquals(AudioQuality.LOSSLESS, AudioQuality.inferFromStream("flac", 920))
+        assertEquals(AudioQuality.LOSSLESS, AudioQuality.inferFromStream("flac", 0))
+        assertEquals(AudioQuality.HIGH, AudioQuality.inferFromStream("mp3", 320))
+        assertEquals(AudioQuality.HIGHER, AudioQuality.inferFromStream("mp3", 192))
+        assertEquals(AudioQuality.STANDARD, AudioQuality.inferFromStream("mp3", 128))
+        assertEquals(AudioQuality.LOW, AudioQuality.inferFromStream("mp3", 64))
+        assertEquals(AudioQuality.PREVIEW, AudioQuality.inferFromStream("mp3", 128, isPreview = true))
+    }
+
+    @Test
     fun offlineMatcherMatchesExactAndCrossPlatformPlayableDownloadsOnly() {
         val failedTask = DownloadTask(
             id = "t1",

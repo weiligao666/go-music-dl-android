@@ -197,6 +197,21 @@ enum class AudioQuality(val value: String, val label: String, val rank: Int) {
             AUTO, MASTER, HIRES, LOSSLESS, HIGH, HIGHER, STANDARD, LOW
         )
 
+        fun inferFromStream(ext: String, bitrate: Int, isPreview: Boolean = false): AudioQuality? {
+            if (isPreview) return PREVIEW
+            val e = ext.trim().lowercase(Locale.ROOT)
+            return when {
+                bitrate >= 2200 -> MASTER
+                bitrate >= 1200 -> HIRES
+                e in setOf("flac", "wav", "ape", "alac") || bitrate >= 600 -> LOSSLESS
+                bitrate >= 260 -> HIGH
+                bitrate >= 160 -> HIGHER
+                bitrate >= 96 -> STANDARD
+                bitrate > 0 -> LOW
+                else -> null
+            }
+        }
+
         fun normalize(raw: String?): AudioQuality {
             return when (raw?.trim()?.lowercase(Locale.ROOT)) {
                 "", "auto" -> AUTO

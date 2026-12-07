@@ -1,4 +1,4 @@
-# Go Music Android (v1.6.1)
+# Go Music Android (v1.6.2)
 
 基于 Windows 桌面端 `music-dl-desktop.exe`（`go-music-dl v1.0.15` + `music-lib`）核心协议与功能架构，使用 **Kotlin + Jetpack Compose + Material 3 + Media3 (ExoPlayer)** 原生构建的 Android 手机端多平台音乐搜索、试听与下载软件。
 

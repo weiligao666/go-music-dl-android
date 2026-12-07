@@ -62,6 +62,7 @@ import kotlin.random.Random
 data class PlaybackUiState(
     val currentSong: Song? = null,
     val resolvedStream: ResolvedStream? = null,
+    val activeQuality: AudioQuality? = null,
     val queue: List<Song> = emptyList(),
     val currentIndex: Int = -1,
     val isPlaying: Boolean = false,
@@ -313,6 +314,7 @@ class PlayerController(
                         st.copy(
                             currentSong = next.song,
                             resolvedStream = next.stream,
+                            activeQuality = next.quality,
                             currentIndex = idx,
                             isResolving = false,
                             isPlaying = mc.isPlaying,
@@ -1097,6 +1099,7 @@ class PlayerController(
             _state.update {
                 it.copy(
                     resolvedStream = stream,
+                    activeQuality = quality,
                     isResolving = false,
                     playRequested = shouldPlay,
                     isPlayingOfflineLocal = localMatch != null || song.isLocal,
@@ -1652,7 +1655,14 @@ class PlayerController(
                     it.playbackState != Player.STATE_IDLE && it.playbackState != Player.STATE_ENDED && wantsPlayback(it)
             } == true
         }
-        _state.update { it.copy(isResolving = true, playRequested = keepPlaying, statusNotice = "正在切换至 ${quality.label}...") }
+        _state.update {
+            it.copy(
+                activeQuality = quality,
+                isResolving = true,
+                playRequested = keepPlaying,
+                statusNotice = "正在切换至 ${quality.label}...",
+            )
+        }
         resolveAndStart(song, quality, startPositionMs = st.positionMs, playWhenResolved = keepPlaying)
     }
 

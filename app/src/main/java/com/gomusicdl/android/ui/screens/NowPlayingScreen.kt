@@ -30,6 +30,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Favorite
@@ -302,20 +303,93 @@ fun NowPlayingFullScreen(
     }
 
     if (showQualityDialog) {
+        val stream = state.resolvedStream
+        val inferredActual = stream?.let { AudioQuality.inferFromStream(it.ext, it.bitrate, it.isPreview) }
+        val selectedTarget = state.activeQuality ?: settings.defaultQuality
+        val actualDesc = when {
+            stream == null -> "暂未解析音质"
+            stream.isPreview -> "试听片段 · ${stream.ext.uppercase()}${if (stream.bitrate > 0) " ${stream.bitrate}k" else ""}"
+            else -> buildString {
+                if (state.isPlayingOfflineLocal) append("本地离线 · ")
+                append(stream.ext.uppercase().ifBlank { "AUDIO" })
+                if (stream.bitrate > 0) append(" ${stream.bitrate}k")
+                if (inferredActual != null) append("（${inferredActual.label}）")
+            }
+        }
         AlertDialog(
             onDismissRequest = { showQualityDialog = false },
             title = { Text("切换当前播放音质") },
             text = {
-                Column {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(bottom = 6.dp),
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            Text(
+                                text = "当前播放：$actualDesc",
+                                style = MaterialTheme.typography.bodySmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.primary,
+                            )
+                            Text(
+                                text = "当前偏好：${selectedTarget.label}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
                     AudioQuality.userSelectable.forEach { q ->
-                        TextButton(
+                        val isTarget = selectedTarget == q
+                        val isActual = inferredActual == q
+                        Surface(
                             onClick = { vm.playerController.switchCurrentQuality(q); showQualityDialog = false },
+                            shape = RoundedCornerShape(10.dp),
+                            color = when {
+                                isTarget -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f)
+                                isActual -> MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.45f)
+                                else -> Color.Transparent
+                            },
                             modifier = Modifier.fillMaxWidth(),
-                        ) { Text(q.label) }
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = q.label,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = if (isTarget || isActual) FontWeight.Bold else FontWeight.Normal,
+                                    color = if (isTarget) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                if (isActual && !isTarget) {
+                                    TagPill("实际播放", MaterialTheme.colorScheme.secondary)
+                                }
+                                if (isTarget) {
+                                    TagPill(if (isActual) "当前播放" else "已选", MaterialTheme.colorScheme.primary)
+                                    Spacer(Modifier.width(6.dp))
+                                    Icon(
+                                        Icons.Default.Check,
+                                        contentDescription = "已选中",
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
             },
-            confirmButton = { TextButton(onClick = { showQualityDialog = false }) { Text("取消") } },
+            confirmButton = { TextButton(onClick = { showQualityDialog = false }) { Text("关闭") } },
         )
     }
 
@@ -389,13 +463,19 @@ fun NowPlayingFullScreen(
                     }
                     val streamInfo = state.resolvedStream
                     if (streamInfo != null) {
-                        TagPill(
-                            text = buildString {
-                                append(streamInfo.ext.uppercase())
-                                if (streamInfo.bitrate > 0) append(" ${streamInfo.bitrate}k")
-                            },
-                            color = MaterialTheme.colorScheme.primary,
-                        )
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(4.dp))
+                                .clickable(enabled = !song.isLocal) { showQualityDialog = true },
+                        ) {
+                            TagPill(
+                                text = buildString {
+                                    append(streamInfo.ext.uppercase())
+                                    if (streamInfo.bitrate > 0) append(" ${streamInfo.bitrate}k")
+                                },
+                                color = MaterialTheme.colorScheme.primary,
+                            )
+                        }
                     }
                     if (state.lyrics.lines.any { it.words.isNotEmpty() }) {
                         TagPill("逐字", MaterialTheme.colorScheme.tertiary)
@@ -585,8 +665,24 @@ fun NowPlayingFullScreen(
                         IconButton(onClick = { vm.downloadSong(song) }) {
                             Icon(Icons.Default.Download, contentDescription = "下载")
                         }
-                        TextButton(onClick = { showQualityDialog = true }) {
-                            Text("音质", fontSize = 12.sp)
+                        val qualityBtnLabel = state.resolvedStream?.let { s ->
+                            when (AudioQuality.inferFromStream(s.ext, s.bitrate, s.isPreview)) {
+                                AudioQuality.MASTER -> "母带"
+                                AudioQuality.HIRES -> "Hi-Res"
+                                AudioQuality.LOSSLESS -> "无损"
+                                AudioQuality.HIGH -> "320k"
+                                AudioQuality.HIGHER -> "192k"
+                                AudioQuality.STANDARD -> "128k"
+                                AudioQuality.LOW -> "64k"
+                                AudioQuality.PREVIEW -> "试听"
+                                else -> s.ext.uppercase().ifBlank { "音质" }
+                            }
+                        } ?: "音质"
+                        TextButton(
+                            onClick = { showQualityDialog = true },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                        ) {
+                            Text(qualityBtnLabel, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                         }
                     }
                     IconButton(onClick = { vm.setShowEqualizerSheet(true) }) {
