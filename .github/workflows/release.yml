@@ -50,6 +50,10 @@ jobs:
 
       - name: Set up Android SDK (API 36.1)
         uses: android-actions/setup-android@v3
+        with:
+          # The legacy "tools" package no longer exists in the SDK repository;
+          # only install platform-tools here, the exact build platform follows below.
+          packages: 'platform-tools'
 
       - name: Install required SDK platform & build-tools
         run: |
