@@ -511,7 +511,7 @@ fun NowPlayingFullScreen(
                     }
                 }
 
-                // Stream badge + Lyrics / Secondary Mode / Lyric Tools quick controls
+                // Source badge + Lyrics / Secondary Mode / Lyric Tools quick controls
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalAlignment = Alignment.CenterVertically,
@@ -523,49 +523,14 @@ fun NowPlayingFullScreen(
                     if (state.isPlayingOfflineLocal && !song.isLocal) {
                         TagPill("离线", Color(0xFF16A34A))
                     }
-                    val streamInfo = state.resolvedStream
-                    if (streamInfo != null) {
-                        Box(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(4.dp))
-                                .clickable(enabled = !song.isLocal) { showQualityDialog = true },
-                        ) {
-                            TagPill(
-                                text = buildString {
-                                    append(streamInfo.ext.uppercase())
-                                    if (streamInfo.bitrate > 0) append(" ${streamInfo.bitrate}k")
-                                },
-                                color = MaterialTheme.colorScheme.primary,
-                            )
-                        }
-                    }
                     if (state.lyrics.lines.any { it.words.isNotEmpty() }) {
                         TagPill("逐字", MaterialTheme.colorScheme.tertiary)
                     }
-                    FilterChip(
-                        selected = settings.surroundEnabled,
-                        onClick = { vm.setShowSurroundSheet(true) },
-                        label = {
-                            Text(
-                                text = if (settings.surroundEnabled) "5.1 环绕 · 开" else "5.1 环绕",
-                                fontSize = 11.sp,
-                                fontWeight = if (settings.surroundEnabled) FontWeight.Bold else FontWeight.Normal,
-                                color = if (settings.surroundEnabled) SurroundGoldPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        },
-                    )
                     FilterChip(
                         selected = showLyricsView,
                         onClick = { showLyricsView = !showLyricsView },
                         label = { Text(if (showLyricsView) "封面" else "全屏歌词", fontSize = 11.sp) },
                     )
-                    if (showLyricsView && !state.lyrics.isEmpty) {
-                        FilterChip(
-                            selected = lyricFollowState.isUserBrowsing,
-                            onClick = { lyricFollowState = lyricFollowState.onToggleBrowsing() },
-                            label = { Text(if (lyricFollowState.isUserBrowsing) "自由看词" else "自动跟随", fontSize = 11.sp) },
-                        )
-                    }
                     if (hasTranslation || hasRomaji) {
                         FilterChip(
                             selected = settings.lyricSecondaryMode != LyricSecondaryMode.OFF,

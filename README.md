@@ -1,4 +1,4 @@
-# Go Music Android (v1.7.2)
+# Go Music Android (v1.7.3)
 
 基于 Windows 桌面端 `music-dl-desktop.exe`（`go-music-dl v1.0.15` + `music-lib`）核心协议与功能架构，使用 **Kotlin + Jetpack Compose + Material 3 + Media3 (ExoPlayer)** 原生构建的 Android 手机端多平台音乐搜索、试听与下载软件。
 
@@ -7,6 +7,10 @@
 - **Gradle Release 输出路径**：`app/build/outputs/apk/release/app-release.apk`
 - **升级**：延用 v1.1.0 起的 Release 签名，可覆盖安装；v1.0.0 Debug 的签名不同。
 - **图标未刷新**：小米／澎湃 OS 覆盖安装或切换图标后，桌面可能需 2～5 秒刷新；首次从 v1.5.0/v1.5.1 升级到双入口别名架构时，若原桌面图标消失，从应用抽屉/桌尾重新拖出即可。
+
+## v1.7.3 播放页顶部标签栏精简
+- **去除播放页顶部冗余显示**：移除全屏播放页顶部标签栏的音质码率徽章（如 `FLAC 2831k`）、`5.1 环绕 · 开` 胶囊及 `自动跟随 / 自由看词` 切换按钮，避免顶部拥挤挤占「调词」等常用控件空间。
+- **所有实际功能完整保留**：音质切换与码率详情保留在底栏音质按钮及弹窗中；5.1 沉浸环绕声完整保留在音质弹窗顶部黄金卡片、均衡器面板、本地歌曲底栏与设置页；歌词手势自由浏览、拖动时间定位线与底部「回到当前歌词」悬浮胶囊均正常生效。
 
 ## v1.7.2 本地实时「沉浸环绕声 Surround Audio」5.1 声道 DSP 引擎
 - **免 VIP 全平台与本地通用 5.1 环绕声引擎**：新增纯 Kotlin 零分配实时 PCM 空间声场处理器 `SurroundDspEngine` 与 Media3 `SurroundAudioProcessor`，直接挂载于 ExoPlayer 音频渲染管线，对 **12 个在线平台流媒体、缓存离线曲目与本机音频（MP3 / FLAC / WAV / M4A，支持 16/24/32-bit 与 Float PCM，以及单声道 / 立体声 / 原生 5.1 / 7.1 输入）** 全部通用生效。
