@@ -14,6 +14,8 @@ import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
@@ -37,20 +39,21 @@ import java.io.File
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withTimeoutOrNull
 
-private const val PRESET_WEBP_PLAY_TIMEOUT_MS = 1400L
-private const val CUSTOM_ANIM_PLAY_TIMEOUT_MS = 2200L
-private const val FINAL_HOLD_MS = 180L
-private const val STATIC_CUSTOM_HOLD_MS = 1050L
-private const val FADE_OUT_MS = 220
-private const val FALLBACK_HOLD_MS = 900L
-private const val MAX_PRESET_SPLASH_MS = 2100L
-private const val MAX_CUSTOM_SPLASH_MS = 2800L
+private const val PRESET_WEBP_PLAY_TIMEOUT_MS = 1050L
+private const val CUSTOM_ANIM_PLAY_TIMEOUT_MS = 2000L
+private const val FINAL_HOLD_MS = 100L
+private const val STATIC_CUSTOM_HOLD_MS = 850L
+private const val FADE_OUT_MS = 180
+private const val FALLBACK_HOLD_MS = 650L
+private const val MAX_PRESET_SPLASH_MS = 1500L
+private const val MAX_CUSTOM_SPLASH_MS = 2500L
 
 @Composable
 fun LaunchSplash(
     onFinished: () -> Unit,
     coverMode: SplashCoverMode = SplashCoverMode.GIRL,
     customSplashPath: String = "",
+    allowTapToSkip: Boolean = true,
 ) {
     val context = LocalContext.current
     val finish = rememberUpdatedState(onFinished)
@@ -158,9 +161,21 @@ fun LaunchSplash(
         finish.value()
     }
 
+    val skipInteraction = remember { MutableInteractionSource() }
     Box(
         modifier = Modifier
             .fillMaxSize()
+            .then(
+                if (allowTapToSkip) {
+                    Modifier.clickable(
+                        interactionSource = skipInteraction,
+                        indication = null,
+                        onClick = { finish.value() },
+                    )
+                } else {
+                    Modifier
+                }
+            )
             .graphicsLayer { alpha = splashAlpha.value }
             .background(
                 Brush.verticalGradient(

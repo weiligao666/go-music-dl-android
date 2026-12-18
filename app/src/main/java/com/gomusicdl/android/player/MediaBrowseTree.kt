@@ -1,17 +1,23 @@
 package com.gomusicdl.android.player
 
 import android.net.Uri
+import android.os.Bundle
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
+import androidx.media3.session.MediaConstants
+import com.gomusicdl.android.model.DownloadTask
 import com.gomusicdl.android.model.LocalCollection
+import com.gomusicdl.android.model.PlayMode
 import com.gomusicdl.android.model.PlaylistSorter
 import com.gomusicdl.android.model.Song
+import java.util.Locale
 
 data class BrowseLibrarySnapshot(
     val favorites: List<Song>,
     val recentPlayed: List<Song>,
     val collections: List<LocalCollection>,
     val collectionSongsLookup: (Long) -> List<Song>,
+    val downloadedSongs: List<Song> = emptyList(),
 )
 
 /**
@@ -24,14 +30,84 @@ object MediaBrowseTree {
     const val FOLDER_FAVORITES_ID = "auto_folder:favorites"
     const val FOLDER_RECENT_ID = "auto_folder:recent"
     const val FOLDER_COLLECTIONS_ID = "auto_folder:collections"
+    const val FOLDER_DOWNLOADED_ID = "auto_folder:downloaded"
 
     private const val COLLECTION_FOLDER_PREFIX = "auto_folder:col:"
     private const val BROWSE_TRACK_PREFIX = "auto_track:"
 
     const val CTX_FAVORITES = "favorites"
     const val CTX_RECENT = "recent"
+    const val CTX_DOWNLOADED = "downloaded"
     const val CTX_SEARCH = "search"
     private const val CTX_COLLECTION_PREFIX = "col:"
+
+    /** Converts completed/playable download tasks into offline-ready [Song] entries for Android Auto. */
+    fun buildAutoDownloadedSongs(tasks: List<DownloadTask>): List<Song> {
+        return tasks
+            .asSequence()
+            .filter { it.status.isPlayable && it.savedUri.isNotBlank() }
+            .map { task ->
+                task.song.copy(
+                    isLocal = true,
+                    localUri = task.savedUri,
+                    ext = task.ext.ifBlank { task.song.ext },
+                )
+            }
+            .distinctBy { it.uniqueKey }
+            .toList()
+    }
+
+    /** Merges local library hits first, then deduplicated online search results. */
+    fun mergeSearchResults(
+        localMatches: List<Song>,
+        onlineMatches: List<Song>,
+        limit: Int = 30,
+    ): List<Song> {
+        if (limit <= 0) return emptyList()
+        val seenKeys = LinkedHashSet<String>()
+        val seenNorm = LinkedHashSet<String>()
+        val merged = ArrayList<Song>(minOf(limit, localMatches.size + onlineMatches.size))
+        fun addIfNew(song: Song) {
+            if (merged.size >= limit) return
+            val norm = "${song.name.trim().lowercase(Locale.ROOT)}|${song.artist.trim().lowercase(Locale.ROOT)}"
+            if (!seenKeys.add(song.uniqueKey)) return
+            if (norm != "|" && !seenNorm.add(norm)) return
+            merged.add(song)
+        }
+        localMatches.forEach(::addIfNew)
+        onlineMatches.forEach(::addIfNew)
+        return merged
+    }
+
+    /** Cycles play mode for Android Auto car deck control button (Order -> Shuffle -> Single -> Order). */
+    fun nextCarPlayMode(current: PlayMode): PlayMode = when (current) {
+        PlayMode.ORDER -> PlayMode.SHUFFLE
+        PlayMode.SHUFFLE -> PlayMode.SINGLE
+        PlayMode.SINGLE -> PlayMode.ORDER
+        PlayMode.HEART -> PlayMode.ORDER
+    }
+
+    fun isCarControllerPackage(packageName: String?): Boolean {
+        val pkg = packageName?.lowercase(Locale.ROOT).orEmpty()
+        return pkg.contains("projection.gearhead") ||
+            pkg.contains("android.car") ||
+            pkg.contains("automotive")
+    }
+
+    fun rootFolderCount(snapshot: BrowseLibrarySnapshot): Int =
+        if (snapshot.downloadedSongs.isNotEmpty()) 4 else 3
+
+    fun buildRootContentStyleExtras(): Bundle = Bundle().apply {
+        putBoolean("android.media.browse.CONTENT_STYLE_SUPPORTED", true)
+        putInt(
+            MediaConstants.EXTRAS_KEY_CONTENT_STYLE_BROWSABLE,
+            MediaConstants.EXTRAS_VALUE_CONTENT_STYLE_GRID_ITEM,
+        )
+        putInt(
+            MediaConstants.EXTRAS_KEY_CONTENT_STYLE_PLAYABLE,
+            MediaConstants.EXTRAS_VALUE_CONTENT_STYLE_LIST_ITEM,
+        )
+    }
 
     fun collectionFolderId(collectionId: Long): String = "$COLLECTION_FOLDER_PREFIX$collectionId"
 
@@ -76,33 +152,52 @@ object MediaBrowseTree {
         snapshot: BrowseLibrarySnapshot,
     ): List<MediaItem>? {
         val items: List<MediaItem> = when {
-            parentId == ROOT_ID -> listOf(
-                buildFolderItem(
-                    mediaId = FOLDER_FAVORITES_ID,
-                    title = "我喜欢的音乐",
-                    subtitle = "${snapshot.favorites.size} 首",
-                    artworkUrl = snapshot.favorites.firstOrNull()?.cover.orEmpty(),
-                    mediaType = MediaMetadata.MEDIA_TYPE_FOLDER_PLAYLISTS,
-                ),
-                buildFolderItem(
-                    mediaId = FOLDER_RECENT_ID,
-                    title = "最近播放",
-                    subtitle = "${snapshot.recentPlayed.size} 首",
-                    artworkUrl = snapshot.recentPlayed.firstOrNull()?.cover.orEmpty(),
-                    mediaType = MediaMetadata.MEDIA_TYPE_FOLDER_MIXED,
-                ),
-                buildFolderItem(
-                    mediaId = FOLDER_COLLECTIONS_ID,
-                    title = "自建歌单",
-                    subtitle = "${snapshot.collections.size} 个歌单",
-                    artworkUrl = snapshot.collections.firstOrNull()?.cover.orEmpty(),
-                    mediaType = MediaMetadata.MEDIA_TYPE_FOLDER_PLAYLISTS,
-                ),
-            )
+            parentId == ROOT_ID -> buildList {
+                add(
+                    buildFolderItem(
+                        mediaId = FOLDER_FAVORITES_ID,
+                        title = "我喜欢的音乐",
+                        subtitle = "${snapshot.favorites.size} 首",
+                        artworkUrl = snapshot.favorites.firstOrNull()?.cover.orEmpty(),
+                        mediaType = MediaMetadata.MEDIA_TYPE_FOLDER_PLAYLISTS,
+                    ),
+                )
+                add(
+                    buildFolderItem(
+                        mediaId = FOLDER_RECENT_ID,
+                        title = "最近播放",
+                        subtitle = "${snapshot.recentPlayed.size} 首",
+                        artworkUrl = snapshot.recentPlayed.firstOrNull()?.cover.orEmpty(),
+                        mediaType = MediaMetadata.MEDIA_TYPE_FOLDER_MIXED,
+                    ),
+                )
+                if (snapshot.downloadedSongs.isNotEmpty()) {
+                    add(
+                        buildFolderItem(
+                            mediaId = FOLDER_DOWNLOADED_ID,
+                            title = "已下载与离线",
+                            subtitle = "${snapshot.downloadedSongs.size} 首",
+                            artworkUrl = snapshot.downloadedSongs.firstOrNull()?.cover.orEmpty(),
+                            mediaType = MediaMetadata.MEDIA_TYPE_FOLDER_ALBUMS,
+                        ),
+                    )
+                }
+                add(
+                    buildFolderItem(
+                        mediaId = FOLDER_COLLECTIONS_ID,
+                        title = "自建歌单",
+                        subtitle = "${snapshot.collections.size} 个歌单",
+                        artworkUrl = snapshot.collections.firstOrNull()?.cover.orEmpty(),
+                        mediaType = MediaMetadata.MEDIA_TYPE_FOLDER_PLAYLISTS,
+                    ),
+                )
+            }
             parentId == FOLDER_FAVORITES_ID ->
                 snapshot.favorites.map { songToPlayableItem(CTX_FAVORITES, it) }
             parentId == FOLDER_RECENT_ID ->
                 snapshot.recentPlayed.map { songToPlayableItem(CTX_RECENT, it) }
+            parentId == FOLDER_DOWNLOADED_ID ->
+                snapshot.downloadedSongs.map { songToPlayableItem(CTX_DOWNLOADED, it) }
             parentId == FOLDER_COLLECTIONS_ID ->
                 snapshot.collections.map { col ->
                     buildFolderItem(
@@ -144,6 +239,13 @@ object MediaBrowseTree {
                 artworkUrl = snapshot.recentPlayed.firstOrNull()?.cover.orEmpty(),
                 mediaType = MediaMetadata.MEDIA_TYPE_FOLDER_MIXED,
             )
+            mediaId == FOLDER_DOWNLOADED_ID -> buildFolderItem(
+                mediaId = FOLDER_DOWNLOADED_ID,
+                title = "已下载与离线",
+                subtitle = "${snapshot.downloadedSongs.size} 首",
+                artworkUrl = snapshot.downloadedSongs.firstOrNull()?.cover.orEmpty(),
+                mediaType = MediaMetadata.MEDIA_TYPE_FOLDER_ALBUMS,
+            )
             mediaId == FOLDER_COLLECTIONS_ID -> buildFolderItem(
                 mediaId = FOLDER_COLLECTIONS_ID,
                 title = "自建歌单",
@@ -180,6 +282,7 @@ object MediaBrowseTree {
         val queue: List<Song> = when {
             ctx == CTX_FAVORITES -> snapshot.favorites
             ctx == CTX_RECENT -> snapshot.recentPlayed
+            ctx == CTX_DOWNLOADED -> snapshot.downloadedSongs
             ctx == CTX_SEARCH -> cachedSearchSongs
             ctx.startsWith(CTX_COLLECTION_PREFIX) -> {
                 val colId = ctx.removePrefix(CTX_COLLECTION_PREFIX).toLongOrNull() ?: return null
@@ -189,6 +292,7 @@ object MediaBrowseTree {
         }
         val target = queue.firstOrNull { it.uniqueKey == songKey }
             ?: snapshot.favorites.firstOrNull { it.uniqueKey == songKey }
+            ?: snapshot.downloadedSongs.firstOrNull { it.uniqueKey == songKey }
             ?: snapshot.recentPlayed.firstOrNull { it.uniqueKey == songKey }
             ?: cachedSearchSongs.firstOrNull { it.uniqueKey == songKey }
             ?: return null
@@ -204,6 +308,7 @@ object MediaBrowseTree {
         val cleaned = query.trim()
         val pool = buildList {
             addAll(snapshot.favorites)
+            addAll(snapshot.downloadedSongs)
             addAll(snapshot.recentPlayed)
             snapshot.collections.forEach { col ->
                 addAll(snapshot.collectionSongsLookup(col.id))

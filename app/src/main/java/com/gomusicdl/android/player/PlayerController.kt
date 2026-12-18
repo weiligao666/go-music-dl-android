@@ -106,6 +106,32 @@ internal fun playbackToggleAction(
     else -> PlaybackToggleAction.PLAY_CONNECTED
 }
 
+/**
+ * Pure predicate deciding whether a manual "Next" action can instantaneously seek to the already
+ * preloaded MediaItem in ExoPlayer (0ms network latency) instead of discarding and re-resolving.
+ */
+internal fun canUsePreloadedNextTrack(
+    playMode: PlayMode,
+    queue: List<Song>,
+    currentIndex: Int,
+    preloadedSongKey: String?,
+    playerHasNextMediaItem: Boolean,
+    playerNextMediaId: String?,
+): Boolean {
+    if (preloadedSongKey.isNullOrBlank() || !playerHasNextMediaItem || playerNextMediaId != preloadedSongKey) {
+        return false
+    }
+    if (queue.isEmpty() || currentIndex !in queue.indices) return false
+    return when (playMode) {
+        PlayMode.SINGLE -> false
+        PlayMode.ORDER -> queue.getOrNull((currentIndex + 1) % queue.size)?.uniqueKey == preloadedSongKey
+        PlayMode.HEART -> queue.getOrNull(currentIndex + 1)?.uniqueKey == preloadedSongKey
+        PlayMode.SHUFFLE -> queue.size > 1 &&
+            queue[currentIndex].uniqueKey != preloadedSongKey &&
+            queue.any { it.uniqueKey == preloadedSongKey }
+    }
+}
+
 class PlayerController(
     private val context: Context,
     private val aggregator: MusicAggregator,
@@ -224,7 +250,17 @@ class PlayerController(
                 hasCustomLyricOverride = repository.getLyricOverride(current.uniqueKey) != null,
                 isPlayingOfflineLocal = current.isLocal,
             )
-            loadLyrics(current)
+            // Defer cold-start online lyric fetch slightly so launch UI & MediaController bind finish first.
+            if (current.isLocal) {
+                loadLyrics(current)
+            } else {
+                lyricJob = scope.launch {
+                    delay(1_200L)
+                    if (_state.value.currentSong?.uniqueKey == current.uniqueKey && _state.value.lyrics.isEmpty) {
+                        loadLyrics(current)
+                    }
+                }
+            }
         } else {
             _state.update {
                 it.copy(playMode = savedMode, playbackSpeed = saved.playbackSpeed)
@@ -261,10 +297,16 @@ class PlayerController(
         if (controllerReconnectJob?.isActive == true) return
         controllerReconnectJob = scope.launch {
             if (delayMs > 0L) delay(delayMs)
-            if (ensureController() == null) {
-                delay(1_500L)
-                ensureController()
+            for (attempt in 0 until MAX_CONTROLLER_RECONNECT_ATTEMPTS) {
+                if (ensureController() != null) return@launch
+                if (attempt + 1 < MAX_CONTROLLER_RECONNECT_ATTEMPTS) {
+                    delay(nextControllerReconnectDelayMs(attempt))
+                }
             }
+            com.gomusicdl.android.data.DiagnosticLogger.warn(
+                "PlayerController",
+                "MediaController failed to reconnect after $MAX_CONTROLLER_RECONNECT_ATTEMPTS attempts",
+            )
         }
     }
 
@@ -1421,6 +1463,28 @@ class PlayerController(
     private fun playNextInternal(fromAutoAdvance: Boolean) {
         val st = _state.value
         if (st.queue.isEmpty()) return
+        // Fast path: if the next track is already resolved & mounted in ExoPlayer, skip instantaneously (0ms).
+        val mc = controller?.takeIf { it.isConnected && matchesCurrentSong(it) && it.playerError == null }
+        val preloaded = preloadedTrack
+        if (!fromAutoAdvance && mc != null && preloaded != null) {
+            val nextSlot = mc.currentMediaItemIndex + 1
+            val nextMediaId = if (nextSlot in 0 until mc.mediaItemCount) mc.getMediaItemAt(nextSlot).mediaId else null
+            if (canUsePreloadedNextTrack(
+                    playMode = st.playMode,
+                    queue = st.queue,
+                    currentIndex = st.currentIndex,
+                    preloadedSongKey = preloaded.song.uniqueKey,
+                    playerHasNextMediaItem = mc.hasNextMediaItem(),
+                    playerNextMediaId = nextMediaId,
+                )
+            ) {
+                cancelVolumeFade(restoreFull = true)
+                mc.seekToNextMediaItem()
+                if (!mc.playWhenReady) mc.play()
+                Log.i("PlayerController", "Instant skip using preloaded track: ${preloaded.song.name}")
+                return
+            }
+        }
         if (st.playMode == PlayMode.HEART) {
             advanceHeartQueue(fromAutoAdvance = fromAutoAdvance)
             return

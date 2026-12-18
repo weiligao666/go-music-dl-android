@@ -139,7 +139,8 @@ fun DownloadsScreen(
     tasks: List<DownloadTask>,
     vm: AppViewModel,
 ) {
-    val activeCount = tasks.count { it.status.isActive }
+    val activeCount = tasks.count { it.status.requiresForegroundService }
+    val waitingCount = tasks.count { it.status == DownloadStatus.WAITING_NETWORK }
     val failedCount = tasks.count { it.status == DownloadStatus.FAILED || it.status == DownloadStatus.CANCELLED }
     val doneCount = tasks.count { it.status.isPlayable }
 
@@ -153,17 +154,21 @@ fun DownloadsScreen(
             Column(modifier = Modifier.weight(1f)) {
                 Text("下载管理", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
                 Text(
-                    text = if (tasks.isEmpty()) "支持后台流式下载、内嵌封面与歌词、断点历史保留"
-                    else "进行中 $activeCount · 已完成 $doneCount · 失败/取消 $failedCount",
+                    text = if (tasks.isEmpty()) "支持后台流式下载、弱网自动断点续传、内嵌封面与歌词"
+                    else buildString {
+                        append("进行中 $activeCount")
+                        if (waitingCount > 0) append(" · 等待网络 $waitingCount")
+                        append(" · 已完成 $doneCount · 失败/取消 $failedCount")
+                    },
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
-            if (failedCount > 0) {
+            if (failedCount > 0 || waitingCount > 0) {
                 TextButton(onClick = { vm.downloadManager.retryAllFailed() }) {
                     Icon(Icons.Default.Refresh, null, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(3.dp))
-                    Text("重试失败", fontSize = 12.sp)
+                    Text(if (failedCount > 0) "重试失败" else "立即重试", fontSize = 12.sp)
                 }
             }
             if (tasks.any { !it.status.isActive }) {
@@ -223,6 +228,14 @@ private fun DownloadTaskCard(task: DownloadTask, vm: AppViewModel) {
                         }
                         IconButton(onClick = { vm.downloadManager.removeTask(task.id) }) {
                             Icon(Icons.Default.Delete, contentDescription = "移除记录", tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(18.dp))
+                        }
+                    }
+                    task.status == DownloadStatus.WAITING_NETWORK -> {
+                        IconButton(onClick = { vm.downloadManager.retry(task.id) }) {
+                            Icon(Icons.Default.Refresh, contentDescription = "立即重试")
+                        }
+                        IconButton(onClick = { vm.downloadManager.cancel(task.id) }) {
+                            Icon(Icons.Default.Cancel, contentDescription = "取消")
                         }
                     }
                     task.status == DownloadStatus.FAILED || task.status == DownloadStatus.CANCELLED -> {

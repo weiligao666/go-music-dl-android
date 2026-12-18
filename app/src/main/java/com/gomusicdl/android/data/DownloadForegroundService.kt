@@ -55,8 +55,8 @@ class DownloadForegroundService : Service() {
         if (observerJob == null) {
             observerJob = scope.launch {
                 GoMusicApp.instance.downloadManager.tasks.collectLatest { tasks ->
-                    val active = tasks.filter { it.status.isActive }
-                    if (active.isEmpty()) {
+                    val fgTasks = tasks.filter { it.status.requiresForegroundService }
+                    if (fgTasks.isEmpty()) {
                         stopSelfCleanly()
                     } else {
                         val now = System.currentTimeMillis()
@@ -109,7 +109,7 @@ class DownloadForegroundService : Service() {
     }
 
     private fun buildNotification(tasks: List<DownloadTask>): Notification {
-        val active = tasks.filter { it.status.isActive }
+        val active = tasks.filter { it.status.requiresForegroundService }
         val current = active.firstOrNull {
             it.status == DownloadStatus.DOWNLOADING || it.status == DownloadStatus.TAGGING || it.status == DownloadStatus.DECRYPTING
         } ?: active.firstOrNull()

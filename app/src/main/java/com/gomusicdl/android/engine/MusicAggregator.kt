@@ -19,7 +19,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
@@ -49,6 +51,16 @@ class MusicAggregator(
         MusicSource.APPLE to AppleProvider(),
     )
 
+    private val searchSongsCache = TimedLruCache<String, List<Song>>(
+        maxEntries = 16,
+        ttlMs = SEARCH_CACHE_TTL_MS,
+    )
+
+    private val streamResolveCache = TimedLruCache<String, Pair<Song, ResolvedStream>>(
+        maxEntries = 32,
+        ttlMs = STREAM_CACHE_TTL_MS,
+    )
+
     fun providerFor(source: MusicSource): MusicProvider? = providers[source]
 
     fun providerFor(sourceId: String): MusicProvider? = MusicSource.fromId(sourceId)?.let { providers[it] }
@@ -58,6 +70,8 @@ class MusicAggregator(
             provider.updateCookie(cookies[src.id].orEmpty())
         }
         circuitBreaker.resetAll()
+        searchSongsCache.clear()
+        streamResolveCache.clear()
     }
 
     fun updateCookie(sourceId: String, cookie: String) {
@@ -65,6 +79,8 @@ class MusicAggregator(
         if (src != null) {
             providers[src]?.updateCookie(cookie)
             circuitBreaker.reset(src)
+            searchSongsCache.clear()
+            streamResolveCache.clear()
         }
     }
 
@@ -112,14 +128,48 @@ class MusicAggregator(
         settings: AppSettings = AppSettings(),
         limitPerSource: Int = 15,
         page: Int = 1,
+    ): List<Song> = searchSongsProgressive(
+        keyword = keyword,
+        sourceIds = sourceIds,
+        settings = settings,
+        limitPerSource = limitPerSource,
+        page = page,
+        onPartialResults = null,
+    )
+
+    /**
+     * Progressive multi-source search:
+     * - Ranks healthy/fast platforms first via [SourceCircuitBreaker]
+     * - Emits incremental interleaved results as soon as fast providers respond
+     * - Short-term LRU caches raw merged results (45s TTL) so repeated searches return immediately
+     */
+    suspend fun searchSongsProgressive(
+        keyword: String,
+        sourceIds: Collection<String>,
+        settings: AppSettings = AppSettings(),
+        limitPerSource: Int = 15,
+        page: Int = 1,
+        onPartialResults: ((songs: List<Song>, completedSources: Int, totalSources: Int) -> Unit)? = null,
     ): List<Song> = withContext(Dispatchers.IO) {
-        val sources = sourceIds.mapNotNull { MusicSource.fromId(it) }.filter { it != MusicSource.LOCAL }
+        val rawSources = sourceIds.mapNotNull { MusicSource.fromId(it) }.filter { it != MusicSource.LOCAL }
             .ifEmpty { MusicSource.defaultSearchSources }
+        val sources = circuitBreaker.rankSources(rawSources)
+        val cacheKey = buildSearchCacheKey(keyword, sources, limitPerSource, page)
+        searchSongsCache.get(cacheKey)?.let { cachedRaw ->
+            val filtered = applySearchFilters(cachedRaw, settings).distinctBy { it.uniqueKey }
+            onPartialResults?.invoke(filtered, sources.size, sources.size)
+            return@withContext filtered
+        }
+
         val isSingle = sources.size == 1
-        val results = coroutineScope {
-            sources.map { src ->
-                async {
-                    callGuarded(
+        val totalSources = sources.size
+        val perSource = Array<List<Song>?>(totalSources) { null }
+        val channel = Channel<Pair<Int, List<Song>>>(Channel.UNLIMITED)
+
+        coroutineScope {
+            sources.forEachIndexed { idx, src ->
+                launch {
+                    val list = callGuarded(
                         source = src,
                         opName = "searchSongs",
                         timeoutMs = SEARCH_PROVIDER_TIMEOUT_MS,
@@ -128,17 +178,53 @@ class MusicAggregator(
                     ) { prov ->
                         prov.searchSongs(keyword, limitPerSource, page)
                     }
+                    channel.send(idx to list)
                 }
-            }.awaitAll()
-        }
-        val interleaved = mutableListOf<Song>()
-        val maxLen = results.maxOfOrNull { it.size } ?: 0
-        for (i in 0 until maxLen) {
-            for (list in results) {
-                if (i < list.size) interleaved.add(list[i])
             }
+
+            var completed = 0
+            var lastEmitMs = 0L
+            var emittedAny = false
+            while (completed < totalSources) {
+                val (idx, list) = channel.receive()
+                perSource[idx] = list
+                completed++
+                if (onPartialResults != null && completed < totalSources) {
+                    val now = System.currentTimeMillis()
+                    val shouldEmit = (!emittedAny && list.isNotEmpty()) ||
+                        (list.isNotEmpty() && now - lastEmitMs >= PROGRESSIVE_EMIT_INTERVAL_MS)
+                    if (shouldEmit) {
+                        val partialRaw = interleaveResults(perSource.map { it.orEmpty() })
+                        val partialFiltered = applySearchFilters(partialRaw, settings).distinctBy { it.uniqueKey }
+                        if (partialFiltered.isNotEmpty()) {
+                            emittedAny = true
+                            lastEmitMs = now
+                            onPartialResults(partialFiltered, completed, totalSources)
+                        }
+                    }
+                }
+            }
+            channel.close()
         }
-        applySearchFilters(interleaved, settings)
+
+        val finalRaw = interleaveResults(perSource.map { it.orEmpty() })
+        if (finalRaw.isNotEmpty()) {
+            searchSongsCache.put(cacheKey, finalRaw)
+        }
+        val finalFiltered = applySearchFilters(finalRaw, settings).distinctBy { it.uniqueKey }
+        onPartialResults?.invoke(finalFiltered, totalSources, totalSources)
+        finalFiltered
+    }
+
+    private fun buildSearchCacheKey(
+        keyword: String,
+        sources: List<MusicSource>,
+        limitPerSource: Int,
+        page: Int,
+    ): String {
+        val normKw = keyword.trim().lowercase(Locale.ROOT)
+        val sortedSrc = sources.map { it.id }.sorted().joinToString(",")
+        return "$normKw|$sortedSrc|$limitPerSource|$page"
     }
 
     private fun applySearchFilters(songs: List<Song>, settings: AppSettings): List<Song> {
@@ -221,6 +307,12 @@ class MusicAggregator(
         if (song.isLocal && song.localUri.isNotBlank()) {
             return@withContext song to ResolvedStream(url = song.localUri, ext = song.ext.ifBlank { "mp3" }, bitrate = song.bitrate)
         }
+        val cacheKey = "${song.uniqueKey}|${quality.value}|$allowCrossSourceFallback"
+        if (forceRefresh) {
+            streamResolveCache.invalidate(cacheKey)
+        } else {
+            streamResolveCache.get(cacheKey)?.let { return@withContext it }
+        }
         val primarySrc = MusicSource.fromId(song.source)
         val primaryStream = if (primarySrc != null) {
             callGuarded(
@@ -236,11 +328,16 @@ class MusicAggregator(
             null
         }
         if (primaryStream != null && !primaryStream.isPreview) {
-            return@withContext song to primaryStream
+            val pair = song to primaryStream
+            cacheResolvedStreamIfEligible(cacheKey, pair)
+            return@withContext pair
         }
         if (allowCrossSourceFallback) {
             val alt = findCrossSourceMatch(song, quality)
-            if (alt != null) return@withContext alt
+            if (alt != null) {
+                cacheResolvedStreamIfEligible(cacheKey, alt)
+                return@withContext alt
+            }
         }
         if (primaryStream != null) {
             return@withContext song to primaryStream
@@ -248,6 +345,20 @@ class MusicAggregator(
         null
     }
 
+    private fun cacheResolvedStreamIfEligible(cacheKey: String, pair: Pair<Song, ResolvedStream>) {
+        val stream = pair.second
+        if (!stream.isPreview &&
+            stream.encryptedMode.isEmpty() &&
+            (stream.url.startsWith("https://", true) || stream.url.startsWith("http://", true))
+        ) {
+            streamResolveCache.put(cacheKey, pair)
+        }
+    }
+
+    /**
+     * Parallel wave-based cross-source fallback: probes up to 3 healthy platforms concurrently
+     * and returns immediately on the first full non-preview stream while cancelling slower siblings.
+     */
     private suspend fun findCrossSourceMatch(
         target: Song,
         quality: AudioQuality,
@@ -266,42 +377,82 @@ class MusicAggregator(
 
         val targetNameNorm = normalizeTitle(target.name)
         val targetArtistNorm = normalizeTitle(target.artist)
-        for (src in rankedOrder) {
-            val candidates = callGuarded(
-                source = src,
-                opName = "fallbackSearch",
-                timeoutMs = SEARCH_PROVIDER_TIMEOUT_MS,
-                isExplicitSingleSource = false,
-                fallback = emptyList(),
-            ) { prov ->
-                prov.searchSongs(query, limit = 6)
-            }
-            if (candidates.isEmpty()) continue
-            val best = candidates.firstOrNull { cand ->
-                val cn = normalizeTitle(cand.name)
-                val ca = normalizeTitle(cand.artist)
-                (cn.contains(targetNameNorm) || targetNameNorm.contains(cn)) &&
-                    (targetArtistNorm.isEmpty() || ca.contains(targetArtistNorm) || targetArtistNorm.contains(ca))
-            } ?: candidates.firstOrNull { cand ->
-                val cn = normalizeTitle(cand.name)
-                cn.contains(targetNameNorm) || targetNameNorm.contains(cn)
-            }
-            if (best != null) {
-                val stream = callGuarded(
-                    source = src,
-                    opName = "fallbackResolve",
-                    timeoutMs = RESOLVE_PROVIDER_TIMEOUT_MS,
-                    isExplicitSingleSource = false,
-                    fallback = null,
-                ) { prov ->
-                    prov.resolveStream(best, quality)
-                }
-                if (stream != null && !stream.isPreview) {
-                    return best to stream
-                }
-            }
+        for (wave in rankedOrder.chunked(3)) {
+            val waveWinner = raceCrossSourceWave(wave, query, targetNameNorm, targetArtistNorm, quality)
+            if (waveWinner != null) return waveWinner
         }
         return null
+    }
+
+    private suspend fun raceCrossSourceWave(
+        sources: List<MusicSource>,
+        query: String,
+        targetNameNorm: String,
+        targetArtistNorm: String,
+        quality: AudioQuality,
+    ): Pair<Song, ResolvedStream>? = coroutineScope {
+        val results = Channel<Pair<Song, ResolvedStream>?>(Channel.UNLIMITED)
+        val jobs = sources.map { src ->
+            launch {
+                val match = resolveFallbackCandidate(src, query, targetNameNorm, targetArtistNorm, quality)
+                results.trySend(match)
+            }
+        }
+        var winner: Pair<Song, ResolvedStream>? = null
+        try {
+            var remaining = sources.size
+            while (remaining > 0) {
+                val candidate = results.receive()
+                remaining--
+                if (candidate != null) {
+                    winner = candidate
+                    break
+                }
+            }
+        } finally {
+            jobs.forEach { it.cancel() }
+            results.close()
+        }
+        winner
+    }
+
+    private suspend fun resolveFallbackCandidate(
+        src: MusicSource,
+        query: String,
+        targetNameNorm: String,
+        targetArtistNorm: String,
+        quality: AudioQuality,
+    ): Pair<Song, ResolvedStream>? {
+        val candidates = callGuarded(
+            source = src,
+            opName = "fallbackSearch",
+            timeoutMs = FALLBACK_SEARCH_TIMEOUT_MS,
+            isExplicitSingleSource = false,
+            fallback = emptyList(),
+        ) { prov ->
+            prov.searchSongs(query, limit = 6)
+        }
+        if (candidates.isEmpty()) return null
+        val best = candidates.firstOrNull { cand ->
+            val cn = normalizeTitle(cand.name)
+            val ca = normalizeTitle(cand.artist)
+            (cn.contains(targetNameNorm) || targetNameNorm.contains(cn)) &&
+                (targetArtistNorm.isEmpty() || ca.contains(targetArtistNorm) || targetArtistNorm.contains(ca))
+        } ?: candidates.firstOrNull { cand ->
+            val cn = normalizeTitle(cand.name)
+            cn.contains(targetNameNorm) || targetNameNorm.contains(cn)
+        } ?: return null
+
+        val stream = callGuarded(
+            source = src,
+            opName = "fallbackResolve",
+            timeoutMs = RESOLVE_PROVIDER_TIMEOUT_MS,
+            isExplicitSingleSource = false,
+            fallback = null,
+        ) { prov ->
+            prov.resolveStream(best, quality)
+        }
+        return if (stream != null && !stream.isPreview) best to stream else null
     }
 
     suspend fun findAlternativeSources(target: Song): List<Song> = withContext(Dispatchers.IO) {
@@ -785,8 +936,24 @@ class MusicAggregator(
             .replace(Regex("[^\\p{L}\\p{Nd}]"), "")
 
     companion object {
-        const val SEARCH_PROVIDER_TIMEOUT_MS = 6_500L
-        const val RESOLVE_PROVIDER_TIMEOUT_MS = 8_500L
+        const val SEARCH_PROVIDER_TIMEOUT_MS = 4_800L
+        const val FALLBACK_SEARCH_TIMEOUT_MS = 4_000L
+        const val RESOLVE_PROVIDER_TIMEOUT_MS = 8_000L
         const val DETAIL_PROVIDER_TIMEOUT_MS = 10_000L
+        const val SEARCH_CACHE_TTL_MS = 45_000L
+        const val STREAM_CACHE_TTL_MS = 120_000L
+        private const val PROGRESSIVE_EMIT_INTERVAL_MS = 120L
+
+        internal fun <T> interleaveResults(lists: List<List<T>>): List<T> {
+            val maxLen = lists.maxOfOrNull { it.size } ?: 0
+            if (maxLen == 0) return emptyList()
+            val out = ArrayList<T>(lists.sumOf { it.size })
+            for (i in 0 until maxLen) {
+                for (list in lists) {
+                    if (i < list.size) out.add(list[i])
+                }
+            }
+            return out
+        }
     }
 }

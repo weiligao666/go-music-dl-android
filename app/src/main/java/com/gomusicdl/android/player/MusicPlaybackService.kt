@@ -1,8 +1,12 @@
 package com.gomusicdl.android.player
 
 import android.app.PendingIntent
+import android.content.ComponentName
+import android.content.Context
 import android.content.Intent
+import android.content.ServiceConnection
 import android.os.Bundle
+import android.os.IBinder
 import android.os.PowerManager
 import android.provider.Settings
 import android.util.Log
@@ -17,6 +21,7 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.cache.CacheDataSource
 import androidx.media3.datasource.okhttp.OkHttpDataSource
+import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.session.CommandButton
@@ -33,6 +38,7 @@ import com.gomusicdl.android.R
 import com.gomusicdl.android.data.DiagnosticLogger
 import com.gomusicdl.android.engine.HttpClientFactory
 import com.gomusicdl.android.model.DesktopLyricsCardStep
+import com.gomusicdl.android.model.PlayMode
 import com.gomusicdl.android.model.Song
 import com.google.common.collect.ImmutableList
 import com.google.common.util.concurrent.Futures
@@ -49,6 +55,7 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.Interceptor
 
 @OptIn(UnstableApi::class)
@@ -62,19 +69,86 @@ class MusicPlaybackService : MediaLibraryService() {
     private var transitionWakeLock: PowerManager.WakeLock? = null
     private var transitionGuardActive = false
     private var transitionGuardJob: Job? = null
+    private var lyricsBound = false
+    private var lyricsBinder: DesktopLyricsService.LocalBinder? = null
+    private var pendingLyricsShowControls = false
+    @Volatile
+    private var cachedAutoSearchQuery: String = ""
     @Volatile
     private var cachedAutoSearchSongs: List<Song> = emptyList()
+    private var autoSearchJob: Job? = null
     private val app get() = application as GoMusicApp
     private val favoriteCommand = SessionCommand("com.gomusicdl.android.media.TOGGLE_FAVORITE", Bundle.EMPTY)
     private val lyricsCommand = SessionCommand("com.gomusicdl.android.media.TOGGLE_DESKTOP_LYRICS", Bundle.EMPTY)
+    private val playModeCommand = SessionCommand("com.gomusicdl.android.media.CYCLE_PLAY_MODE", Bundle.EMPTY)
+
+    private val lyricsConnection = object : ServiceConnection {
+        override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
+            val binder = service as? DesktopLyricsService.LocalBinder ?: return
+            lyricsBinder = binder
+            val showControls = pendingLyricsShowControls
+            pendingLyricsShowControls = false
+            binder.ensureAttached(showControls = showControls)
+        }
+
+        override fun onServiceDisconnected(name: ComponentName?) {
+            lyricsBinder = null
+            DiagnosticLogger.warn("PlaybackSvc", "DesktopLyricsService connection lost")
+        }
+
+        override fun onBindingDied(name: ComponentName?) {
+            lyricsBinder = null
+            lyricsBound = false
+            DiagnosticLogger.warn("PlaybackSvc", "DesktopLyricsService binding died")
+        }
+    }
+
+    private val lyricsAttachHook: (Boolean) -> Boolean = { showControls ->
+        bindAndAttachDesktopLyrics(showControls)
+    }
+
+    private val lyricsUnbindHook: () -> Unit = {
+        unbindDesktopLyrics()
+    }
+
+    private fun bindAndAttachDesktopLyrics(showControls: Boolean): Boolean {
+        val existing = lyricsBinder
+        if (existing != null) {
+            return existing.ensureAttached(showControls = showControls)
+        }
+        pendingLyricsShowControls = pendingLyricsShowControls || showControls
+        val intent = Intent(this, DesktopLyricsService::class.java)
+        val ok = runCatching {
+            bindService(intent, lyricsConnection, Context.BIND_AUTO_CREATE)
+        }.onFailure { err ->
+            DiagnosticLogger.warn("PlaybackSvc", "bindService(DesktopLyricsService) failed: ${err.javaClass.simpleName}")
+        }.getOrDefault(false)
+        if (ok) {
+            lyricsBound = true
+        } else {
+            pendingLyricsShowControls = false
+        }
+        return ok
+    }
+
+    private fun unbindDesktopLyrics() {
+        pendingLyricsShowControls = false
+        lyricsBinder = null
+        if (lyricsBound) {
+            lyricsBound = false
+            runCatching { unbindService(lyricsConnection) }
+        }
+    }
 
     private fun currentBrowseSnapshot(): BrowseLibrarySnapshot {
         val repo = app.repository
+        val downloaded = MediaBrowseTree.buildAutoDownloadedSongs(app.downloadManager.tasks.value)
         return BrowseLibrarySnapshot(
             favorites = repo.favorites.value,
             recentPlayed = repo.recentPlayed.value,
             collections = repo.collections.value,
             collectionSongsLookup = repo::getCollectionSongs,
+            downloadedSongs = downloaded,
         )
     }
 
@@ -162,10 +236,21 @@ class MusicPlaybackService : MediaLibraryService() {
         override fun onConnect(session: MediaSession, controller: MediaSession.ControllerInfo): MediaSession.ConnectionResult {
             val result = super.onConnect(session, controller)
             if (!canUseCardActions(session, controller)) return result
-            return MediaSession.ConnectionResult.AcceptedResultBuilder(session)
-                .setAvailableSessionCommands(result.availableSessionCommands.buildUpon()
-                    .add(favoriteCommand).add(lyricsCommand).build())
-                .build()
+            val isCar = isCarController(controller)
+            val commandsBuilder = result.availableSessionCommands.buildUpon().add(favoriteCommand)
+            if (isCar) {
+                commandsBuilder.add(playModeCommand)
+            } else {
+                commandsBuilder.add(lyricsCommand)
+            }
+            val builder = MediaSession.ConnectionResult.AcceptedResultBuilder(session)
+                .setAvailableSessionCommands(commandsBuilder.build())
+            if (isCar) {
+                val isFav = app.repository.isFavorite(app.playerController.state.value.currentSong)
+                val playMode = app.playerController.state.value.playMode
+                builder.setMediaButtonPreferences(carButtons(isFav, playMode))
+            }
+            return builder.build()
         }
 
         override fun onCustomCommand(
@@ -186,6 +271,11 @@ class MusicPlaybackService : MediaLibraryService() {
                     }
                 }
                 lyricsCommand.customAction -> cycleDesktopLyrics()
+                playModeCommand.customAction -> {
+                    val nextMode = MediaBrowseTree.nextCarPlayMode(app.playerController.state.value.playMode)
+                    app.playerController.setPlayMode(nextMode)
+                    SessionResult.RESULT_SUCCESS
+                }
                 else -> SessionResult.RESULT_ERROR_NOT_SUPPORTED
             }
             return Futures.immediateFuture(SessionResult(result))
@@ -197,7 +287,16 @@ class MusicPlaybackService : MediaLibraryService() {
             params: LibraryParams?,
         ): ListenableFuture<LibraryResult<MediaItem>> {
             val root = MediaBrowseTree.buildRootItem(app.repository.settings.value.effectiveAppName)
-            return Futures.immediateFuture(LibraryResult.ofItem(root, params))
+            val extras = MediaBrowseTree.buildRootContentStyleExtras().apply {
+                params?.extras?.let { putAll(it) }
+            }
+            val rootParams = LibraryParams.Builder()
+                .setRecent(params?.isRecent == true)
+                .setOffline(params?.isOffline == true)
+                .setSuggested(params?.isSuggested == true)
+                .setExtras(extras)
+                .build()
+            return Futures.immediateFuture(LibraryResult.ofItem(root, rootParams))
         }
 
         override fun onGetChildren(
@@ -238,9 +337,34 @@ class MusicPlaybackService : MediaLibraryService() {
             query: String,
             params: LibraryParams?,
         ): ListenableFuture<LibraryResult<Void>> {
-            val matches = MediaBrowseTree.searchLocalLibrary(query, currentBrowseSnapshot())
-            cachedAutoSearchSongs = matches
-            session.notifySearchResultChanged(browser, query, matches.size, params)
+            val cleaned = query.trim()
+            val localMatches = MediaBrowseTree.searchLocalLibrary(cleaned, currentBrowseSnapshot())
+            cachedAutoSearchQuery = cleaned
+            cachedAutoSearchSongs = localMatches
+            session.notifySearchResultChanged(browser, query, localMatches.size, params)
+
+            if (cleaned.isNotEmpty() && params?.isOffline != true) {
+                autoSearchJob?.cancel()
+                autoSearchJob = scope.launch {
+                    val settings = app.repository.settings.value
+                    val online = withTimeoutOrNull(4_500L) {
+                        runCatching {
+                            app.aggregator.searchSongs(
+                                keyword = cleaned,
+                                sourceIds = settings.selectedSearchSources,
+                                settings = settings,
+                                limitPerSource = 6,
+                                page = 1,
+                            )
+                        }.getOrDefault(emptyList())
+                    }.orEmpty()
+                    if (cachedAutoSearchQuery == cleaned && online.isNotEmpty()) {
+                        val merged = MediaBrowseTree.mergeSearchResults(localMatches, online, limit = 30)
+                        cachedAutoSearchSongs = merged
+                        session.notifySearchResultChanged(browser, query, merged.size, params)
+                    }
+                }
+            }
             return Futures.immediateFuture(LibraryResult.ofVoid(params))
         }
 
@@ -252,8 +376,15 @@ class MusicPlaybackService : MediaLibraryService() {
             pageSize: Int,
             params: LibraryParams?,
         ): ListenableFuture<LibraryResult<ImmutableList<MediaItem>>> {
-            val matches = MediaBrowseTree.searchLocalLibrary(query, currentBrowseSnapshot())
-            cachedAutoSearchSongs = matches
+            val cleaned = query.trim()
+            val matches = if (cleaned == cachedAutoSearchQuery && cachedAutoSearchSongs.isNotEmpty()) {
+                cachedAutoSearchSongs
+            } else {
+                MediaBrowseTree.searchLocalLibrary(cleaned, currentBrowseSnapshot()).also {
+                    cachedAutoSearchQuery = cleaned
+                    cachedAutoSearchSongs = it
+                }
+            }
             val items = MediaBrowseTree.paginate(
                 matches.map { MediaBrowseTree.songToPlayableItem(MediaBrowseTree.CTX_SEARCH, it) },
                 page,
@@ -293,13 +424,91 @@ class MusicPlaybackService : MediaLibraryService() {
                     MediaSession.MediaItemsWithStartPosition(emptyList(), C.INDEX_UNSET, C.TIME_UNSET)
                 )
             }
+            val voiceQuery = targetItem?.requestMetadata?.searchQuery?.trim().orEmpty()
+            if (voiceQuery.isNotEmpty()) {
+                DiagnosticLogger.info("PlaybackSvc", "Android Auto voice play query: $voiceQuery")
+                scope.launch {
+                    playVoiceSearchQuery(voiceQuery)
+                }
+                return Futures.immediateFuture(
+                    MediaSession.MediaItemsWithStartPosition(emptyList(), C.INDEX_UNSET, C.TIME_UNSET)
+                )
+            }
             return super.onSetMediaItems(mediaSession, controller, mediaItems, startIndex, startPositionMs)
+        }
+
+        override fun onPlaybackResumption(
+            mediaSession: MediaSession,
+            controller: MediaSession.ControllerInfo,
+        ): ListenableFuture<MediaSession.MediaItemsWithStartPosition> {
+            val st = app.playerController.state.value
+            val currentSong = st.currentSong
+            if (currentSong != null) {
+                DiagnosticLogger.info("PlaybackSvc", "Playback resumption requested by ${controller.packageName}: ${currentSong.name}")
+                scope.launch {
+                    app.playerController.onSessionPlayRequested()
+                }
+                return Futures.immediateFuture(
+                    MediaSession.MediaItemsWithStartPosition(emptyList(), C.INDEX_UNSET, C.TIME_UNSET)
+                )
+            }
+            val snapshot = currentBrowseSnapshot()
+            val fallbackQueue = when {
+                snapshot.recentPlayed.isNotEmpty() -> snapshot.recentPlayed
+                snapshot.favorites.isNotEmpty() -> snapshot.favorites
+                snapshot.downloadedSongs.isNotEmpty() -> snapshot.downloadedSongs
+                else -> emptyList()
+            }
+            val first = fallbackQueue.firstOrNull()
+            if (first != null) {
+                DiagnosticLogger.info("PlaybackSvc", "Cold playback resumption fallback: ${first.name}")
+                scope.launch {
+                    app.playerController.playSong(first, fallbackQueue)
+                }
+                return Futures.immediateFuture(
+                    MediaSession.MediaItemsWithStartPosition(emptyList(), C.INDEX_UNSET, C.TIME_UNSET)
+                )
+            }
+            return super.onPlaybackResumption(mediaSession, controller)
         }
     }
 
+    private suspend fun playVoiceSearchQuery(query: String) {
+        val snapshot = currentBrowseSnapshot()
+        val local = MediaBrowseTree.searchLocalLibrary(query, snapshot, limit = 20)
+        if (local.isNotEmpty()) {
+            cachedAutoSearchQuery = query
+            cachedAutoSearchSongs = local
+            app.playerController.playSong(local.first(), local)
+            return
+        }
+        val settings = app.repository.settings.value
+        val online = withTimeoutOrNull(6_000L) {
+            runCatching {
+                app.aggregator.searchSongs(
+                    keyword = query,
+                    sourceIds = settings.selectedSearchSources,
+                    settings = settings,
+                    limitPerSource = 6,
+                    page = 1,
+                )
+            }.getOrDefault(emptyList())
+        }.orEmpty()
+        if (online.isNotEmpty()) {
+            cachedAutoSearchQuery = query
+            cachedAutoSearchSongs = online
+            app.playerController.playSong(online.first(), online)
+        } else {
+            DiagnosticLogger.warn("PlaybackSvc", "Voice query produced no playable results: $query")
+        }
+    }
+
+    private fun isCarController(controller: MediaSession.ControllerInfo): Boolean =
+        MediaBrowseTree.isCarControllerPackage(controller.packageName)
+
     private fun canUseCardActions(session: MediaSession, controller: MediaSession.ControllerInfo): Boolean =
         session.isMediaNotificationController(controller) ||
-            controller.uid == applicationInfo.uid || controller.isTrusted
+            controller.uid == applicationInfo.uid || controller.isTrusted || isCarController(controller)
 
     private fun cycleDesktopLyrics(): Int {
         val repository = app.repository
@@ -366,6 +575,31 @@ class MusicPlaybackService : MediaLibraryService() {
             .build(),
     )
 
+    private fun carButtons(isFavorite: Boolean, playMode: PlayMode): List<CommandButton> = listOf(
+        CommandButton.Builder(if (isFavorite) CommandButton.ICON_HEART_FILLED else CommandButton.ICON_HEART_UNFILLED)
+            .setSessionCommand(favoriteCommand)
+            .setDisplayName(getString(if (isFavorite) R.string.media_unfavorite else R.string.media_favorite))
+            .build(),
+        CommandButton.Builder(
+            when (playMode) {
+                PlayMode.ORDER -> CommandButton.ICON_REPEAT_ALL
+                PlayMode.SHUFFLE -> CommandButton.ICON_SHUFFLE_ON
+                PlayMode.SINGLE -> CommandButton.ICON_REPEAT_ONE
+                PlayMode.HEART -> CommandButton.ICON_SHUFFLE_STAR
+            }
+        )
+            .setSessionCommand(playModeCommand)
+            .setDisplayName(getString(
+                when (playMode) {
+                    PlayMode.ORDER -> R.string.media_mode_order
+                    PlayMode.SHUFFLE -> R.string.media_mode_shuffle
+                    PlayMode.SINGLE -> R.string.media_mode_single
+                    PlayMode.HEART -> R.string.media_mode_heart
+                }
+            ))
+            .build(),
+    )
+
     override fun onCreate() {
         super.onCreate()
 
@@ -401,8 +635,19 @@ class MusicPlaybackService : MediaLibraryService() {
             .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
             .build()
 
+        val loadControl = DefaultLoadControl.Builder()
+            .setBufferDurationsMs(
+                /* minBufferMs = */ 20_000,
+                /* maxBufferMs = */ 55_000,
+                /* bufferForPlaybackMs = */ 1_000,
+                /* bufferForPlaybackAfterRebufferMs = */ 2_000,
+            )
+            .setPrioritizeTimeOverSizeThresholds(true)
+            .build()
+
         val exoPlayer = ExoPlayer.Builder(this)
             .setMediaSourceFactory(DefaultMediaSourceFactory(dataSourceFactory))
+            .setLoadControl(loadControl)
             .setAudioAttributes(audioAttrs, true)
             .setHandleAudioBecomingNoisy(true)
             .setWakeMode(C.WAKE_MODE_NETWORK)
@@ -509,6 +754,13 @@ class MusicPlaybackService : MediaLibraryService() {
             ))
             .build()
         mediaSession = session
+        DesktopLyricsService.backgroundAttachHook = lyricsAttachHook
+        DesktopLyricsService.backgroundUnbindHook = lyricsUnbindHook
+        scope.launch {
+            app.repository.settings.map { it.desktopLyricsEnabled }.distinctUntilChanged().collect { enabled ->
+                if (!enabled) unbindDesktopLyrics()
+            }
+        }
         scope.launch {
             app.repository.settings
                 .map { s ->
@@ -564,11 +816,21 @@ class MusicPlaybackService : MediaLibraryService() {
                 app.repository.favorites,
                 app.repository.settings.map { it.desktopLyricsCardStep }.distinctUntilChanged(),
                 DesktopLyricsService.overlayState,
-            ) { songKey, favorites, requestedStep, overlay ->
-                (songKey != null && favorites.any { it.uniqueKey == songKey }) to
-                    DesktopLyricsCycle.visibleStep(requestedStep, overlay == LyricsOverlayState.ATTACHED)
-            }.distinctUntilChanged().collect { (favorite, lyricsStep) ->
+                app.playerController.state.map { it.playMode }.distinctUntilChanged(),
+            ) { songKey, favorites, requestedStep, overlay, playMode ->
+                Triple(
+                    songKey != null && favorites.any { it.uniqueKey == songKey },
+                    DesktopLyricsCycle.visibleStep(requestedStep, overlay == LyricsOverlayState.ATTACHED),
+                    playMode,
+                )
+            }.distinctUntilChanged().collect { (favorite, lyricsStep, playMode) ->
                 session.setMediaButtonPreferences(cardButtons(favorite, lyricsStep))
+                val carPrefs = carButtons(favorite, playMode)
+                session.connectedControllers.forEach { ctrl ->
+                    if (isCarController(ctrl)) {
+                        session.setMediaButtonPreferences(ctrl, carPrefs)
+                    }
+                }
                 if (lyricsStep != DesktopLyricsCardStep.HIDDEN) {
                     DesktopLyricsPermissionActivity.cancelPrompt(this@MusicPlaybackService)
                 }
@@ -578,7 +840,7 @@ class MusicPlaybackService : MediaLibraryService() {
         scope.launch {
             app.repository.favorites.collect { list ->
                 session.notifyChildrenChanged(MediaBrowseTree.FOLDER_FAVORITES_ID, list.size, null)
-                session.notifyChildrenChanged(MediaBrowseTree.ROOT_ID, 3, null)
+                session.notifyChildrenChanged(MediaBrowseTree.ROOT_ID, MediaBrowseTree.rootFolderCount(currentBrowseSnapshot()), null)
             }
         }
         scope.launch {
@@ -589,8 +851,17 @@ class MusicPlaybackService : MediaLibraryService() {
         scope.launch {
             app.repository.collections.collect { cols ->
                 session.notifyChildrenChanged(MediaBrowseTree.FOLDER_COLLECTIONS_ID, cols.size, null)
-                session.notifyChildrenChanged(MediaBrowseTree.ROOT_ID, 3, null)
+                session.notifyChildrenChanged(MediaBrowseTree.ROOT_ID, MediaBrowseTree.rootFolderCount(currentBrowseSnapshot()), null)
             }
+        }
+        scope.launch {
+            app.downloadManager.tasks
+                .map { MediaBrowseTree.buildAutoDownloadedSongs(it).size }
+                .distinctUntilChanged()
+                .collect { count ->
+                    session.notifyChildrenChanged(MediaBrowseTree.FOLDER_DOWNLOADED_ID, count, null)
+                    session.notifyChildrenChanged(MediaBrowseTree.ROOT_ID, MediaBrowseTree.rootFolderCount(currentBrowseSnapshot()), null)
+                }
         }
     }
 
@@ -609,11 +880,11 @@ class MusicPlaybackService : MediaLibraryService() {
                 ?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "GoMusicDL:TrackTransition")
                 ?.apply { setReferenceCounted(false) }
                 ?.also { transitionWakeLock = it })
-            wl?.acquire(15_000L)
+            wl?.acquire(TRANSITION_GUARD_TIMEOUT_MS)
         }
         transitionGuardJob?.cancel()
         transitionGuardJob = scope.launch {
-            delay(15_000L)
+            delay(TRANSITION_GUARD_TIMEOUT_MS)
             endTransitionGuard(refreshNotification = true)
         }
     }
@@ -649,6 +920,7 @@ class MusicPlaybackService : MediaLibraryService() {
         // IDLE/ENDED can keep playWhenReady set; only an actually ongoing stream keeps the service.
         if (!playbackActive.value) {
             DesktopLyricsService.hideTemporarily(this)
+            unbindDesktopLyrics()
             app.playerController.releaseControllerForIdleTaskRemoval()
             stopSelf()
         }
@@ -656,6 +928,13 @@ class MusicPlaybackService : MediaLibraryService() {
 
     override fun onDestroy() {
         DiagnosticLogger.info("PlaybackSvc", "onDestroy")
+        if (DesktopLyricsService.backgroundAttachHook === lyricsAttachHook) {
+            DesktopLyricsService.backgroundAttachHook = null
+        }
+        if (DesktopLyricsService.backgroundUnbindHook === lyricsUnbindHook) {
+            DesktopLyricsService.backgroundUnbindHook = null
+        }
+        unbindDesktopLyrics()
         transitionGuardActive = false
         transitionGuardJob?.cancel()
         runCatching { transitionWakeLock?.takeIf { it.isHeld }?.release() }
@@ -670,5 +949,9 @@ class MusicPlaybackService : MediaLibraryService() {
         mediaSession = null
         player = null
         super.onDestroy()
+    }
+
+    companion object {
+        private const val TRANSITION_GUARD_TIMEOUT_MS = 22_000L
     }
 }

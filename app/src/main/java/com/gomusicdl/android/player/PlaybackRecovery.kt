@@ -13,6 +13,18 @@ import kotlinx.coroutines.withTimeoutOrNull
 
 internal const val NEAR_END_ERROR_WINDOW_MS = 2_500L
 internal const val MIN_DURATION_FOR_NEAR_END_MS = 10_000L
+internal const val MAX_CONTROLLER_RECONNECT_ATTEMPTS = 4
+
+/** Bounded exponential backoff for MediaController reconnection after unexpected service disconnect. */
+internal fun nextControllerReconnectDelayMs(attempt: Int): Long {
+    val safeAttempt = attempt.coerceAtLeast(0)
+    return when (safeAttempt) {
+        0 -> 500L
+        1 -> 1_500L
+        2 -> 3_000L
+        else -> 6_000L
+    }
+}
 
 /** One re-resolution per playback request; never resurrect an explicitly paused track. */
 internal fun shouldRefreshStream(
@@ -28,6 +40,7 @@ internal fun shouldRefreshStream(
         PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT,
         // MediaController receives the Media3 error code, not a reliable HTTP status.
         PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS,
+        PlaybackException.ERROR_CODE_IO_FILE_NOT_FOUND,
         PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE -> true
         else -> false
     }
@@ -143,6 +156,10 @@ internal suspend fun awaitPlaybackNetwork(context: Context) {
     if (hasRoute()) return
     val changes = Channel<Unit>(Channel.CONFLATED)
     val callback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) {
+            changes.trySend(Unit)
+        }
+
         override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
             changes.trySend(Unit)
         }

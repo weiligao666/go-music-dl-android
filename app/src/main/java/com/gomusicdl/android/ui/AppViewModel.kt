@@ -218,7 +218,10 @@ class AppViewModel(
     val ui: StateFlow<MainUiState> = _ui.asStateFlow()
 
     private var qrPollJob: Job? = null
+    private var searchJob: Job? = null
     private var detailRequestSeq: Long = 0L
+    private var discoverLoadedOnce: Boolean = false
+    private var localScanJob: Job? = null
 
     private val updateAndDiag = UpdateAndDiagnosticCoordinator(
         appContext = app,
@@ -230,14 +233,29 @@ class AppViewModel(
 
     init {
         val initial = _ui.value
-        loadDiscoverData(initial.discoverSource, initial.discoverSubTab)
         restorePersistedDetailFromSavedState()
-        scanLocalMusic()
-        refreshCacheSize()
-        refreshDiagnosticSummary()
+        if (initial.activeTab == MainTabRoute.DISCOVER) {
+            discoverLoadedOnce = true
+            loadDiscoverData(initial.discoverSource, initial.discoverSubTab)
+        }
+        // Stage non-critical startup I/O after the first frame so cold launch stays fast and jank-free.
+        viewModelScope.launch {
+            delay(750L)
+            scanLocalMusic()
+            refreshCacheSize()
+            refreshDiagnosticSummary()
+        }
+        viewModelScope.launch {
+            delay(2_200L)
+            if (!discoverLoadedOnce) {
+                discoverLoadedOnce = true
+                val latest = _ui.value
+                loadDiscoverData(latest.discoverSource, latest.discoverSubTab)
+            }
+        }
         if (repository.settings.value.autoCheckUpdates) {
             viewModelScope.launch {
-                delay(1800L)
+                delay(2_500L)
                 checkForUpdates(userInitiated = false)
             }
         }
@@ -301,9 +319,20 @@ class AppViewModel(
         }
         savedStateHandle[AppBackStackResolver.KEY_ACTIVE_TAB] = tab.id
         _ui.update { it.copy(activeTab = tab) }
-        if (tab == MainTabRoute.SETTINGS) {
-            refreshCacheSize()
-            refreshDiagnosticSummary()
+        when (tab) {
+            MainTabRoute.DISCOVER -> if (!discoverLoadedOnce) {
+                discoverLoadedOnce = true
+                val latest = _ui.value
+                loadDiscoverData(latest.discoverSource, latest.discoverSubTab)
+            }
+            MainTabRoute.LIBRARY -> if (_ui.value.localSongs.isEmpty() && !_ui.value.isScanningLocal) {
+                scanLocalMusic()
+            }
+            MainTabRoute.SETTINGS -> {
+                refreshCacheSize()
+                refreshDiagnosticSummary()
+            }
+            else -> Unit
         }
     }
 
@@ -425,6 +454,8 @@ class AppViewModel(
     fun performSearch(rawInput: String = _ui.value.query) {
         val text = rawInput.trim()
         if (text.isEmpty()) return
+        searchJob?.cancel()
+        val activeSearchTab = _ui.value.searchTab
         _ui.update {
             it.copy(
                 query = text,
@@ -432,13 +463,16 @@ class AppViewModel(
                 isLoadingMoreSearch = false,
                 searchPage = 1,
                 canLoadMoreSearch = false,
+                songResults = if (activeSearchTab == SearchTab.SONG) emptyList() else it.songResults,
+                playlistResults = if (activeSearchTab == SearchTab.PLAYLIST) emptyList() else it.playlistResults,
+                albumResults = if (activeSearchTab == SearchTab.ALBUM) emptyList() else it.albumResults,
                 searchMessage = "",
                 batchMode = false,
                 selectedSongKeys = emptySet(),
             )
         }
 
-        viewModelScope.launch {
+        searchJob = viewModelScope.launch {
             if (aggregator.looksLikeLink(text)) {
                 val parsed = aggregator.parseLink(text)
                 when (parsed) {
@@ -480,7 +514,23 @@ class AppViewModel(
             val sources = settings.selectedSearchSources
             when (_ui.value.searchTab) {
                 SearchTab.SONG -> {
-                    val songs = aggregator.searchSongs(text, sources, settings, page = 1).distinctBy { it.uniqueKey }
+                    val songs = aggregator.searchSongsProgressive(
+                        keyword = text,
+                        sourceIds = sources,
+                        settings = settings,
+                        page = 1,
+                        onPartialResults = { partial, done, total ->
+                            if (done < total && partial.isNotEmpty()) {
+                                _ui.update {
+                                    if (it.query != text || it.searchTab != SearchTab.SONG) it
+                                    else it.copy(
+                                        songResults = partial,
+                                        searchMessage = "已找到 ${partial.size} 首（正在补充其余平台 $done/$total…）",
+                                    )
+                                }
+                            }
+                        },
+                    )
                     _ui.update {
                         it.copy(
                             isSearching = false,
@@ -1424,8 +1474,9 @@ class AppViewModel(
 
     // --- Local Music ---
     fun scanLocalMusic() {
+        if (localScanJob?.isActive == true) return
         _ui.update { it.copy(isScanningLocal = true) }
-        viewModelScope.launch {
+        localScanJob = viewModelScope.launch {
             val scanned = LocalMusicScanner.scanDeviceAudio(app)
             _ui.update { it.copy(localSongs = scanned, isScanningLocal = false) }
         }

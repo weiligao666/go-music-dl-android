@@ -3,6 +3,9 @@ package com.gomusicdl.android.data
 import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Context
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
@@ -19,16 +22,20 @@ import com.gomusicdl.android.model.Song
 import com.gomusicdl.android.model.WebDavConfig
 import com.gomusicdl.android.player.AudioCacheManager
 import com.gomusicdl.android.player.NetworkQualityPolicy
+import com.gomusicdl.android.player.NetworkTransport
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -37,6 +44,7 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.asRequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
+import java.io.EOFException
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
@@ -55,16 +63,113 @@ class DownloadManager(
     private val runningJobs = ConcurrentHashMap<String, Job>()
     private val pendingQueue = ArrayDeque<String>()
     private val queueLock = Any()
+    private val networkLock = Any()
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
     private val tempDir: File by lazy {
         File(context.cacheDir, "dl_tmp").apply { mkdirs() }
     }
 
     init {
-        // Clean leftover temp files from any previous killed session
+        // Keep recent .part checkpoints for unfinished tasks while sweeping stale temp artifacts.
         scope.launch {
-            runCatching { tempDir.listFiles()?.forEach { it.delete() } }
+            runCatching {
+                val keepIds = _tasks.value
+                    .asSequence()
+                    .filter { !it.status.isPlayable }
+                    .map { "${it.id}.part" }
+                    .toSet()
+                val expireBefore = System.currentTimeMillis() - 24L * 60L * 60L * 1000L
+                tempDir.listFiles()?.forEach { f ->
+                    val shouldKeep = f.name in keepIds && f.lastModified() >= expireBefore && f.length() > 0L
+                    if (!shouldKeep) f.delete()
+                }
+            }
         }
+        scope.launch {
+            repository.settings
+                .map { it.wifiOnlyDownload }
+                .distinctUntilChanged()
+                .collect { wifiOnly ->
+                    if (!wifiOnly) tryResumeWaitingTasks()
+                }
+        }
+    }
+
+    private fun partFileFor(taskId: String): File = File(tempDir, "${taskId}.part")
+
+    private fun ensureNetworkCallbackRegistered() {
+        synchronized(networkLock) {
+            if (networkCallback != null) return
+            val cm = context.getSystemService(ConnectivityManager::class.java) ?: return
+            val cb = object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    scope.launch { tryResumeWaitingTasks() }
+                }
+
+                override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
+                    if (capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
+                        scope.launch { tryResumeWaitingTasks() }
+                    }
+                }
+            }
+            if (runCatching { cm.registerDefaultNetworkCallback(cb) }.isSuccess) {
+                networkCallback = cb
+            }
+        }
+    }
+
+    private fun unregisterNetworkCallbackIfIdle() {
+        if (_tasks.value.any { it.status == DownloadStatus.WAITING_NETWORK }) return
+        synchronized(networkLock) {
+            val cb = networkCallback ?: return
+            networkCallback = null
+            val cm = context.getSystemService(ConnectivityManager::class.java)
+            runCatching { cm?.unregisterNetworkCallback(cb) }
+        }
+    }
+
+    private fun parkWaitingForNetwork(taskId: String, transport: NetworkTransport, wifiOnly: Boolean) {
+        val msg = DownloadRetryPolicy.waitingNetworkMessage(transport, wifiOnly)
+        updateTask(taskId, persist = true) {
+            it.copy(
+                status = DownloadStatus.WAITING_NETWORK,
+                message = msg,
+            )
+        }
+        ensureNetworkCallbackRegistered()
+        DiagnosticLogger.info("DownloadMgr", "Task $taskId parked for network (transport=$transport, wifiOnly=$wifiOnly)")
+    }
+
+    fun tryResumeWaitingTasks() {
+        val settings = repository.settings.value
+        val transport = NetworkQualityPolicy.detectTransport(context)
+        if (!DownloadRetryPolicy.canDownloadOnTransport(transport, settings.wifiOnlyDownload)) return
+
+        val waitingIds = _tasks.value
+            .filter { it.status == DownloadStatus.WAITING_NETWORK }
+            .map { it.id }
+        if (waitingIds.isEmpty()) {
+            unregisterNetworkCallbackIfIdle()
+            return
+        }
+        _tasks.update { list ->
+            list.map { task ->
+                if (task.id in waitingIds) {
+                    task.copy(status = DownloadStatus.QUEUED, message = "网络已恢复，自动继续下载")
+                } else {
+                    task
+                }
+            }
+        }
+        synchronized(queueLock) {
+            waitingIds.forEach { id -> if (!pendingQueue.contains(id)) pendingQueue.addLast(id) }
+        }
+        persistHistoryAsync()
+        unregisterNetworkCallbackIfIdle()
+        DownloadForegroundService.start(context)
+        pumpQueue()
+        DiagnosticLogger.info("DownloadMgr", "Auto-resumed ${waitingIds.size} waiting download(s) on $transport")
     }
 
     fun enqueue(song: Song, quality: AudioQuality = repository.settings.value.defaultQuality) {
@@ -120,59 +225,87 @@ class DownloadManager(
     fun cancel(taskId: String) {
         synchronized(queueLock) { pendingQueue.remove(taskId) }
         runningJobs.remove(taskId)?.cancel()
+        runCatching { partFileFor(taskId).delete() }
         updateTask(taskId, persist = true) { it.copy(status = DownloadStatus.CANCELLED, message = "已取消") }
+        unregisterNetworkCallbackIfIdle()
         pumpQueue()
     }
 
     fun cancelAllActive() {
         synchronized(queueLock) { pendingQueue.clear() }
         val activeIds = _tasks.value.filter { it.status.isActive }.map { it.id }
-        activeIds.forEach { id -> runningJobs.remove(id)?.cancel() }
+        activeIds.forEach { id ->
+            runningJobs.remove(id)?.cancel()
+            runCatching { partFileFor(id).delete() }
+        }
         _tasks.update { list ->
             list.map { if (it.status.isActive) it.copy(status = DownloadStatus.CANCELLED, message = "已取消") else it }
         }
         persistHistoryAsync()
+        unregisterNetworkCallbackIfIdle()
     }
 
     fun retry(taskId: String) {
         val task = _tasks.value.firstOrNull { it.id == taskId } ?: return
-        if (task.status.isActive) return
+        if (task.status.isActive && task.status != DownloadStatus.WAITING_NETWORK) return
+        val hasPart = partFileFor(taskId).let { it.exists() && it.length() > 0L }
         updateTask(taskId, persist = true) {
-            it.copy(status = DownloadStatus.QUEUED, progress = 0f, message = "重新排队", warning = "")
+            it.copy(
+                status = DownloadStatus.QUEUED,
+                progress = if (hasPart) it.progress.coerceIn(0f, 0.88f) else 0f,
+                message = if (hasPart) "从断点重新排队" else "重新排队",
+                warning = "",
+            )
         }
         synchronized(queueLock) {
             if (!pendingQueue.contains(taskId)) pendingQueue.addLast(taskId)
         }
+        unregisterNetworkCallbackIfIdle()
         DownloadForegroundService.start(context)
         pumpQueue()
     }
 
     fun retryAllFailed() {
         val retryIds = _tasks.value
-            .filter { it.status == DownloadStatus.FAILED || it.status == DownloadStatus.CANCELLED }
+            .filter {
+                it.status == DownloadStatus.FAILED ||
+                    it.status == DownloadStatus.CANCELLED ||
+                    it.status == DownloadStatus.WAITING_NETWORK
+            }
             .map { it.id }
         if (retryIds.isEmpty()) return
         _tasks.update { list ->
             list.map {
-                if (it.id in retryIds) it.copy(status = DownloadStatus.QUEUED, progress = 0f, message = "重新排队", warning = "")
-                else it
+                if (it.id in retryIds) {
+                    val hasPart = partFileFor(it.id).let { f -> f.exists() && f.length() > 0L }
+                    it.copy(
+                        status = DownloadStatus.QUEUED,
+                        progress = if (hasPart) it.progress.coerceIn(0f, 0.88f) else 0f,
+                        message = if (hasPart) "从断点重新排队" else "重新排队",
+                        warning = "",
+                    )
+                } else it
             }
         }
         synchronized(queueLock) {
             retryIds.forEach { id -> if (!pendingQueue.contains(id)) pendingQueue.addLast(id) }
         }
         persistHistoryAsync()
+        unregisterNetworkCallbackIfIdle()
         DownloadForegroundService.start(context)
         pumpQueue()
     }
 
     fun removeTask(taskId: String) {
         cancel(taskId)
+        runCatching { partFileFor(taskId).delete() }
         _tasks.update { list -> list.filterNot { it.id == taskId } }
         persistHistoryAsync()
     }
 
     fun clearFinished() {
+        val removed = _tasks.value.filterNot { it.status.isActive }
+        removed.forEach { runCatching { partFileFor(it.id).delete() } }
         _tasks.update { list -> list.filter { it.status.isActive } }
         persistHistoryAsync()
     }
@@ -201,9 +334,10 @@ class DownloadManager(
     }
 
     private suspend fun executeDownload(taskId: String, song: Song, quality: AudioQuality) {
-        val tempRaw = File(tempDir, "${taskId}.raw")
+        val tempPart = partFileFor(taskId)
         val tempDec = File(tempDir, "${taskId}.dec")
         val tempTagged = File(tempDir, "${taskId}.tag")
+        var keepPartOnExit = false
 
         try {
             val settings = repository.settings.value
@@ -230,113 +364,258 @@ class DownloadManager(
                 }
             }
 
-            // 1.5 Wi-Fi-only download guard (prevents cellular traffic before any network call)
-            if (NetworkQualityPolicy.shouldBlockDownloadForContext(context, settings)) {
-                updateTask(taskId, persist = true) {
-                    it.copy(
-                        status = DownloadStatus.CANCELLED,
-                        message = "已开启「仅 Wi-Fi 下载」，当前为移动网络（连接 Wi-Fi 后可一键重试）",
-                    )
-                }
-                return
-            }
-
-            // 2. Resolve audio stream URL
-            updateTask(taskId) { it.copy(status = DownloadStatus.RESOLVING, message = "正在解析音质链接...") }
-            val resolvedPair = aggregator.resolveStream(
-                song = song,
-                quality = quality,
-                allowCrossSourceFallback = settings.autoSwitchSource,
-            )
-            if (resolvedPair == null) {
-                updateTask(taskId, persist = true) {
-                    it.copy(status = DownloadStatus.FAILED, message = "未能获取可用音频链接（可能需要登录或 VIP）")
-                }
-                return
-            }
-            val (actualSong, stream) = resolvedPair
-            val switchedWarning = if (actualSong.source != song.source) "已自动换源至 ${actualSong.sourceEnum().shortName}" else ""
-            val previewWarning = if (stream.isPreview) "当前为试听片段" else ""
-            val warningParts = mutableListOf<String>()
-            if (switchedWarning.isNotEmpty()) warningParts.add(switchedWarning)
-            if (previewWarning.isNotEmpty()) warningParts.add(previewWarning)
-
-            // 3. Try reusing ExoPlayer disk cache first (play-and-save zero re-download)
-            val cacheKey = AudioCacheManager.buildCacheKey(actualSong, stream.ext, stream.bitrate)
+            // 2. Network-aware resolution + HTTP Range resumable download with bounded transient retry
+            var resolvedPair: Pair<Song, com.gomusicdl.android.model.ResolvedStream>? = null
+            var forceRefreshUrl = false
             var reusedFromCache = false
-            if (stream.encryptedMode.isEmpty() && AudioCacheManager.copyCompleteCachedToFile(context, cacheKey, tempRaw)) {
-                reusedFromCache = true
-                val sz = tempRaw.length()
-                updateTask(taskId) {
-                    it.copy(
-                        status = DownloadStatus.DOWNLOADING,
-                        progress = 0.85f,
-                        bytesDownloaded = sz,
-                        totalBytes = sz,
-                        warning = warningParts.joinToString("；"),
-                        message = "已命中本地试听缓存，免流量保存...",
-                    )
-                }
-            }
+            var warningParts = mutableListOf<String>()
 
-            // 4. Streaming network download directly to disk (zero OOM on 100MB+ Master FLAC)
-            if (!reusedFromCache) {
-                updateTask(taskId) {
-                    it.copy(
-                        status = DownloadStatus.DOWNLOADING,
-                        message = "正在流式下载音频...",
-                        warning = warningParts.joinToString("；"),
-                    )
+            var attempt = 0
+            while (true) {
+                currentCoroutineContext().ensureActive()
+                val curSettings = repository.settings.value
+                val transport = NetworkQualityPolicy.detectTransport(context)
+                if (!DownloadRetryPolicy.canDownloadOnTransport(transport, curSettings.wifiOnlyDownload)) {
+                    keepPartOnExit = true
+                    parkWaitingForNetwork(taskId, transport, curSettings.wifiOnlyDownload)
+                    return
                 }
-                HttpClientFactory.getResponse(
-                    url = stream.url,
-                    headers = stream.headers,
-                    okHttp = HttpClientFactory.downloadClient,
-                ).use { resp ->
-                    if (resp.code !in 200..299) {
-                        updateTask(taskId, persist = true) {
-                            it.copy(status = DownloadStatus.FAILED, message = "下载失败: HTTP ${resp.code}")
+
+                try {
+                    if (resolvedPair == null || forceRefreshUrl) {
+                        updateTask(taskId) {
+                            it.copy(
+                                status = DownloadStatus.RESOLVING,
+                                message = if (forceRefreshUrl) "链接已过期，正在刷新音质链接..." else "正在解析音质链接...",
+                            )
                         }
-                        return
-                    }
-                    val body = resp.body ?: run {
-                        updateTask(taskId, persist = true) {
-                            it.copy(status = DownloadStatus.FAILED, message = "下载失败: 空响应体")
-                        }
-                        return
-                    }
-                    val total = body.contentLength().coerceAtLeast(stream.size)
-                    val input = body.byteStream()
-                    FileOutputStream(tempRaw).use { out ->
-                        val buf = ByteArray(32 * 1024)
-                        var downloaded = 0L
-                        var lastEmit = 0L
-                        while (true) {
-                            currentCoroutineContext().ensureActive()
-                            val read = input.read(buf)
-                            if (read <= 0) break
-                            out.write(buf, 0, read)
-                            downloaded += read
-                            val now = System.currentTimeMillis()
-                            if (now - lastEmit > 160L) {
-                                lastEmit = now
-                                val prog = if (total > 0L) (downloaded.toFloat() / total.toFloat()).coerceIn(0f, 0.88f) else 0.45f
-                                val mbText = String.format(java.util.Locale.ROOT, "%.1f MB", downloaded / (1024.0 * 1024.0))
+                        val fresh = aggregator.resolveStream(
+                            song = song,
+                            quality = quality,
+                            allowCrossSourceFallback = curSettings.autoSwitchSource,
+                            forceRefresh = forceRefreshUrl,
+                        )
+                        if (fresh == null) {
+                            val postTransport = NetworkQualityPolicy.detectTransport(context)
+                            if (!DownloadRetryPolicy.canDownloadOnTransport(postTransport, curSettings.wifiOnlyDownload)) {
+                                keepPartOnExit = true
+                                parkWaitingForNetwork(taskId, postTransport, curSettings.wifiOnlyDownload)
+                                return
+                            }
+                            if (attempt < DownloadRetryPolicy.MAX_TRANSIENT_RETRIES) {
+                                attempt++
+                                val waitMs = DownloadRetryPolicy.retryDelayMs(attempt - 1)
                                 updateTask(taskId) {
                                     it.copy(
-                                        progress = prog,
-                                        bytesDownloaded = downloaded,
-                                        totalBytes = total,
-                                        message = "正在下载 ($mbText)",
+                                        status = DownloadStatus.RESOLVING,
+                                        message = "解析失败，${waitMs / 1000}s 后自动重试（第 $attempt/${DownloadRetryPolicy.MAX_TRANSIENT_RETRIES} 次）...",
                                     )
                                 }
+                                forceRefreshUrl = true
+                                delay(waitMs)
+                                continue
                             }
+                            updateTask(taskId, persist = true) {
+                                it.copy(status = DownloadStatus.FAILED, message = "未能获取可用音频链接（可能需要登录或 VIP）")
+                            }
+                            return
+                        }
+                        resolvedPair = fresh
+                        forceRefreshUrl = false
+                    }
+
+                    val (actualSong, stream) = resolvedPair!!
+                    warningParts = mutableListOf<String>().apply {
+                        if (actualSong.source != song.source) add("已自动换源至 ${actualSong.sourceEnum().shortName}")
+                        if (stream.isPreview) add("当前为试听片段")
+                    }
+
+                    // 3. Try reusing ExoPlayer disk cache when starting fresh (play-and-save zero re-download)
+                    val cacheKey = AudioCacheManager.buildCacheKey(actualSong, stream.ext, stream.bitrate)
+                    if (!tempPart.exists() && stream.encryptedMode.isEmpty() &&
+                        AudioCacheManager.copyCompleteCachedToFile(context, cacheKey, tempPart)
+                    ) {
+                        reusedFromCache = true
+                        val sz = tempPart.length()
+                        updateTask(taskId) {
+                            it.copy(
+                                status = DownloadStatus.DOWNLOADING,
+                                progress = 0.85f,
+                                bytesDownloaded = sz,
+                                totalBytes = sz,
+                                warning = warningParts.joinToString("；"),
+                                message = "已命中本地试听缓存，免流量保存...",
+                            )
+                        }
+                        break
+                    }
+
+                    // 4. Streaming network download directly to .part with HTTP Range resume
+                    val existingBytes = if (tempPart.exists()) tempPart.length().coerceAtLeast(0L) else 0L
+                    val reqHeaders = LinkedHashMap<String, String>(stream.headers)
+                    if (existingBytes > 0L) {
+                        reqHeaders["Range"] = "bytes=$existingBytes-"
+                    }
+                    updateTask(taskId) {
+                        it.copy(
+                            status = DownloadStatus.DOWNLOADING,
+                            message = if (existingBytes > 0L) {
+                                val mb = String.format(java.util.Locale.ROOT, "%.1f MB", existingBytes / (1024.0 * 1024.0))
+                                "正在断点续传（已下 $mb）..."
+                            } else {
+                                "正在流式下载音频..."
+                            },
+                            warning = warningParts.joinToString("；"),
+                        )
+                    }
+
+                    var shouldRetryNext = false
+                    HttpClientFactory.getResponse(
+                        url = stream.url,
+                        headers = reqHeaders,
+                        okHttp = HttpClientFactory.downloadClient,
+                    ).use { resp ->
+                        if (resp.code !in 200..299) {
+                            val action = DownloadRetryPolicy.classifyHttpStatus(resp.code, hasPartialFile = existingBytes > 0L)
+                            if (resp.code == 416) {
+                                runCatching { tempPart.delete() }
+                            }
+                            if (action == DownloadFailureAction.RETRY_WITH_REFRESH || action == DownloadFailureAction.RETRY_SAME_URL) {
+                                if (attempt < DownloadRetryPolicy.MAX_TRANSIENT_RETRIES) {
+                                    attempt++
+                                    if (action == DownloadFailureAction.RETRY_WITH_REFRESH) forceRefreshUrl = true
+                                    val waitMs = DownloadRetryPolicy.retryDelayMs(attempt - 1)
+                                    updateTask(taskId) {
+                                        it.copy(
+                                            status = DownloadStatus.DOWNLOADING,
+                                            message = "HTTP ${resp.code}，${waitMs / 1000}s 后自动重试（第 $attempt/${DownloadRetryPolicy.MAX_TRANSIENT_RETRIES} 次）...",
+                                        )
+                                    }
+                                    delay(waitMs)
+                                    shouldRetryNext = true
+                                    return@use
+                                }
+                            }
+                            keepPartOnExit = tempPart.exists() && tempPart.length() > 0L && resp.code != 416
+                            updateTask(taskId, persist = true) {
+                                it.copy(status = DownloadStatus.FAILED, message = "下载失败: HTTP ${resp.code}")
+                            }
+                            return
+                        }
+
+                        val body = resp.body ?: throw EOFException("空响应体")
+                        val decision = DownloadRetryPolicy.validateRangeResponse(
+                            statusCode = resp.code,
+                            expectedStart = existingBytes,
+                            contentRangeHeader = resp.header("Content-Range"),
+                            contentLength = body.contentLength(),
+                        )
+                        if (decision.mode == RangeResumeMode.INVALID_TRUNCATED) {
+                            runCatching { tempPart.delete() }
+                            if (attempt < DownloadRetryPolicy.MAX_TRANSIENT_RETRIES) {
+                                attempt++
+                                forceRefreshUrl = true
+                                delay(DownloadRetryPolicy.retryDelayMs(attempt - 1))
+                                shouldRetryNext = true
+                                return@use
+                            }
+                            updateTask(taskId, persist = true) {
+                                it.copy(status = DownloadStatus.FAILED, message = "断点校验失败，请点击重试")
+                            }
+                            return
+                        }
+
+                        val append = decision.mode == RangeResumeMode.APPEND
+                        var downloaded = if (append) existingBytes else 0L
+                        val expectedTotal = when {
+                            decision.expectedTotalBytes > 0L -> decision.expectedTotalBytes
+                            stream.size > 0L -> stream.size
+                            else -> -1L
+                        }
+                        val input = body.byteStream()
+                        FileOutputStream(tempPart, append).use { out ->
+                            val buf = ByteArray(32 * 1024)
+                            var lastEmit = 0L
+                            while (true) {
+                                currentCoroutineContext().ensureActive()
+                                val read = input.read(buf)
+                                if (read <= 0) break
+                                out.write(buf, 0, read)
+                                downloaded += read
+                                val now = System.currentTimeMillis()
+                                if (now - lastEmit > 160L) {
+                                    lastEmit = now
+                                    val prog = if (expectedTotal > 0L) {
+                                        (downloaded.toFloat() / expectedTotal.toFloat()).coerceIn(0f, 0.88f)
+                                    } else 0.45f
+                                    val mbText = String.format(java.util.Locale.ROOT, "%.1f MB", downloaded / (1024.0 * 1024.0))
+                                    updateTask(taskId) {
+                                        it.copy(
+                                            progress = prog,
+                                            bytesDownloaded = downloaded,
+                                            totalBytes = expectedTotal.coerceAtLeast(0L),
+                                            message = if (append) "断点续传中 ($mbText)" else "正在下载 ($mbText)",
+                                        )
+                                    }
+                                }
+                            }
+                            out.flush()
+                        }
+
+                        val bytesOnDisk = tempPart.length()
+                        if (!DownloadRetryPolicy.isDownloadComplete(bytesOnDisk, expectedTotal)) {
+                            throw EOFException("连接提前断开，已保存 ${bytesOnDisk / 1024}KB 断点")
                         }
                     }
+
+                    if (!shouldRetryNext) {
+                        break
+                    }
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (e: Exception) {
+                    val curTransport = NetworkQualityPolicy.detectTransport(context)
+                    val action = DownloadRetryPolicy.classifyException(e, curTransport, curSettings.wifiOnlyDownload)
+                    if (action == DownloadFailureAction.WAIT_NETWORK) {
+                        keepPartOnExit = true
+                        parkWaitingForNetwork(taskId, curTransport, curSettings.wifiOnlyDownload)
+                        return
+                    }
+                    if ((action == DownloadFailureAction.RETRY_SAME_URL || action == DownloadFailureAction.RETRY_WITH_REFRESH) &&
+                        attempt < DownloadRetryPolicy.MAX_TRANSIENT_RETRIES
+                    ) {
+                        attempt++
+                        if (action == DownloadFailureAction.RETRY_WITH_REFRESH) forceRefreshUrl = true
+                        val waitMs = DownloadRetryPolicy.retryDelayMs(attempt - 1)
+                        DiagnosticLogger.warn(
+                            "DownloadMgr",
+                            "Transient error on task $taskId (attempt $attempt/${DownloadRetryPolicy.MAX_TRANSIENT_RETRIES}): ${e.message}",
+                        )
+                        updateTask(taskId) {
+                            it.copy(
+                                status = DownloadStatus.DOWNLOADING,
+                                bytesDownloaded = tempPart.length(),
+                                message = "网络波动，${waitMs / 1000}s 后断点重试（第 $attempt/${DownloadRetryPolicy.MAX_TRANSIENT_RETRIES} 次）...",
+                            )
+                        }
+                        delay(waitMs)
+                        continue
+                    }
+                    keepPartOnExit = tempPart.exists() && tempPart.length() > 0L
+                    val partNote = if (keepPartOnExit) "（已保留断点，点击可续传）" else ""
+                    updateTask(taskId, persist = true) {
+                        it.copy(
+                            status = DownloadStatus.FAILED,
+                            bytesDownloaded = tempPart.length(),
+                            message = "${e.message ?: "网络异常"}$partNote",
+                        )
+                    }
+                    return
                 }
             }
 
-            if (!tempRaw.exists() || tempRaw.length() == 0L) {
+            val (actualSong, stream) = resolvedPair ?: return
+            if (!tempPart.exists() || tempPart.length() == 0L) {
                 updateTask(taskId, persist = true) {
                     it.copy(status = DownloadStatus.FAILED, message = "下载内容为空")
                 }
@@ -344,20 +623,20 @@ class DownloadManager(
             }
 
             // 5. Decrypt if needed (Streaming for Migu Z3D)
-            var audioFile = tempRaw
+            var audioFile = tempPart
             if (stream.encryptedMode.isNotEmpty() && stream.decryptKey.isNotEmpty()) {
                 updateTask(taskId) { it.copy(status = DownloadStatus.DECRYPTING, progress = 0.90f, message = "正在解密音频...") }
                 when (stream.encryptedMode) {
                     "migu_z3d" -> {
-                        CryptoUtils.decryptMiguZ3DFile(tempRaw, tempDec, stream.decryptKey)
+                        CryptoUtils.decryptMiguZ3DFile(tempPart, tempDec, stream.decryptKey)
                         audioFile = tempDec
-                        tempRaw.delete()
+                        tempPart.delete()
                     }
                     "soda_cenc" -> {
-                        val plain = CryptoUtils.decryptSodaMp4(tempRaw.readBytes(), stream.decryptKey)
+                        val plain = CryptoUtils.decryptSodaMp4(tempPart.readBytes(), stream.decryptKey)
                         FileOutputStream(tempDec).use { it.write(plain) }
                         audioFile = tempDec
-                        tempRaw.delete()
+                        tempPart.delete()
                     }
                 }
             }
@@ -445,13 +724,18 @@ class DownloadManager(
                 )
             }
         } catch (_: CancellationException) {
+            keepPartOnExit = false
             updateTask(taskId, persist = true) { it.copy(status = DownloadStatus.CANCELLED, message = "已取消") }
         } catch (e: Exception) {
+            keepPartOnExit = tempPart.exists() && tempPart.length() > 0L
             updateTask(taskId, persist = true) { it.copy(status = DownloadStatus.FAILED, message = e.message ?: "下载出错") }
         } finally {
-            runCatching { tempRaw.delete() }
+            if (!keepPartOnExit) {
+                runCatching { tempPart.delete() }
+            }
             runCatching { tempDec.delete() }
             runCatching { tempTagged.delete() }
+            unregisterNetworkCallbackIfIdle()
         }
     }
 

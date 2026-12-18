@@ -1,4 +1,4 @@
-# Go Music Android (v1.7.0)
+# Go Music Android (v1.7.1)
 
 基于 Windows 桌面端 `music-dl-desktop.exe`（`go-music-dl v1.0.15` + `music-lib`）核心协议与功能架构，使用 **Kotlin + Jetpack Compose + Material 3 + Media3 (ExoPlayer)** 原生构建的 Android 手机端多平台音乐搜索、试听与下载软件。
 
@@ -7,6 +7,13 @@
 - **Gradle Release 输出路径**：`app/build/outputs/apk/release/app-release.apk`
 - **升级**：延用 v1.1.0 起的 Release 签名，可覆盖安装；v1.0.0 Debug 的签名不同。
 - **图标未刷新**：小米／澎湃 OS 覆盖安装或切换图标后，桌面可能需 2～5 秒刷新；首次从 v1.5.0/v1.5.1 升级到双入口别名架构时，若原桌面图标消失，从应用抽屉/桌尾重新拖出即可。
+
+## v1.7.1 稳定性、速度、车载、断点续传与歌词自由浏览升级
+- **后台播放与桌面悬浮歌词稳定性**：`DesktopLyricsService` 新增本地 `Binder` 通道供前台播放服务绑定保活（规避 Android 12+ 后台 `startService` 限制）、3.5s 挂载看门狗防 `STARTING` 卡死、横竖屏/折叠屏 Y 轴边界自动修正与亮屏即刻刷新；`MusicPlaybackService` 定制 1s 快速起播 + 20~55s 抗断网缓冲 `DefaultLoadControl` 与 22s 切歌保活守卫；`PlaybackRecovery` 补齐 `onAvailable` 路由回调与 `MediaController` 指数退避重连。
+- **冷启动、渐进式聚合搜索与起播提速**：冷启动延后非首屏 I/O 与发现页预拉，开屏支持轻点立即跳过；新增 `TimedLruCache`（搜索 45s / 音源解析 120s 短时缓存）；聚合搜索升级为渐进式增量返回并自动取消旧搜索竞态，首个平台到达即出结果；跨源换源升级为分批并发竞速；手动「下一首」命中预载音轨可直接无缝瞬切。
+- **Android Auto 车载体验完善**：在有已下载曲目时自动暴露「已下载与离线」根目录并注入 Android Auto Content Style 样式提示；支持本地优先 + 在线补全的混合车载搜索、Google 语音直播（`requestMetadata.searchQuery`）与 `onPlaybackResumption` 车机/蓝牙冷启动续播；车机端展示「收藏 + 播放模式切换」按钮，手机媒体卡片保持「收藏 + 词」四态循环。
+- **下载队列弱网自动重试与 HTTP Range 断点续传**：新增 `DownloadRetryPolicy` 与 `WAITING_NETWORK` 状态，保留 `.part` 断点文件并校验 206 `Content-Range` 与 `Content-Length` 防截断损坏（401/403/410/416 自动刷新链接），瞬时网络波动自动指数退避重试（最多 3 次）；断网或开启「仅 Wi-Fi 下载」切网时自动挂起且不空占 `dataSync` 前台服务，恢复联网/Wi-Fi 后自动断点续传。
+- **全屏歌词自由看词防自动回弹**：手势滑动歌词即进入「自由看词」模式（不再强行滚回当前演唱位置，播放与高亮不受影响），拖动时显示居中时间定位线与一键跳播按钮，底部提供悬浮「回到当前歌词」胶囊按钮及顶部「自由看词 / 自动跟随」快捷切换。
 
 ## v1.7.0 架构与系统集成升级
 - **单文件 SQLite 曲库与无损迁移**：我喜欢、最近播放、自建歌单、绑定歌单、听歌时长、歌词偏移/换词、下载历史与播放断点统一迁移到 `LibraryDatabase` SQLite；升级时自动读取旧 `filesDir/library/*.json` 并归档为 `*.migrated.bak`，旧数据不丢失。

@@ -1,13 +1,19 @@
 package com.gomusicdl.android.ui.screens
 
 import android.os.Build
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.collectIsDraggedAsState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -37,6 +43,7 @@ import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.FavoriteBorder
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.MyLocation
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.automirrored.filled.PlaylistAdd
@@ -74,6 +81,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -166,16 +174,51 @@ fun NowPlayingFullScreen(
 
     val effectiveLyricPosMs = state.effectiveLyricPositionMs
     val lyricListState = rememberLazyListState()
+    val isLyricListDragged by lyricListState.interactionSource.collectIsDraggedAsState()
+    var lyricFollowState by remember { mutableStateOf(LyricScrollFollowState(lastSongKey = song.uniqueKey)) }
     val activeIdx = remember(state.lyrics, effectiveLyricPosMs) {
         state.lyrics.activeLineIndex(effectiveLyricPosMs)
     }
     val hasTranslation = remember(state.lyrics) { state.lyrics.lines.any { it.translation.isNotBlank() } }
     val hasRomaji = remember(state.lyrics) { state.lyrics.lines.any { it.romaji.isNotBlank() } }
-    LaunchedEffect(activeIdx, showLyricsView) {
-        if (showLyricsView && activeIdx >= 0 && activeIdx < state.lyrics.lines.size) {
+
+    LaunchedEffect(song.uniqueKey) {
+        lyricFollowState = lyricFollowState.onSongChanged(song.uniqueKey)
+    }
+    LaunchedEffect(showLyricsView) {
+        lyricFollowState = lyricFollowState.onLyricsVisibilityChanged(showLyricsView)
+    }
+    LaunchedEffect(isLyricListDragged) {
+        if (isLyricListDragged && showLyricsView) {
+            lyricFollowState = lyricFollowState.onUserDragStarted()
+        }
+    }
+    LaunchedEffect(activeIdx, showLyricsView, lyricFollowState.isUserBrowsing, lyricFollowState.snapToken) {
+        if (lyricFollowState.shouldAutoScroll(showLyricsView, activeIdx, state.lyrics.lines.size)) {
+            val viewportHeight = lyricListState.layoutInfo.viewportSize.height
+            val (targetIndex, offsetPx) = LyricScrollFollowState.computeScrollTarget(
+                activeIdx = activeIdx,
+                viewportHeightPx = viewportHeight,
+                headerItemCount = 1,
+            )
             runCatching {
-                lyricListState.animateScrollToItem((activeIdx - 2).coerceAtLeast(0))
+                lyricListState.animateScrollToItem(index = targetIndex, scrollOffset = offsetPx)
             }
+        }
+    }
+
+    val centeredLyricIdx by remember(state.lyrics) {
+        derivedStateOf {
+            val info = lyricListState.layoutInfo
+            val viewportCenter = (info.viewportStartOffset + info.viewportEndOffset) / 2
+            LyricScrollFollowState.findCenterLyricIndex(
+                visibleItems = info.visibleItemsInfo.map {
+                    VisibleLyricItem(listIndex = it.index, offsetPx = it.offset, sizePx = it.size)
+                },
+                viewportCenterY = viewportCenter,
+                lineCount = state.lyrics.lines.size,
+                headerItemCount = 1,
+            )
         }
     }
 
@@ -455,7 +498,9 @@ fun NowPlayingFullScreen(
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.padding(vertical = 4.dp),
+                    modifier = Modifier
+                        .horizontalScroll(rememberScrollState())
+                        .padding(vertical = 4.dp),
                 ) {
                     SourcePill(song.source)
                     if (state.isPlayingOfflineLocal && !song.isLocal) {
@@ -485,6 +530,13 @@ fun NowPlayingFullScreen(
                         onClick = { showLyricsView = !showLyricsView },
                         label = { Text(if (showLyricsView) "封面" else "全屏歌词", fontSize = 11.sp) },
                     )
+                    if (showLyricsView && !state.lyrics.isEmpty) {
+                        FilterChip(
+                            selected = lyricFollowState.isUserBrowsing,
+                            onClick = { lyricFollowState = lyricFollowState.onToggleBrowsing() },
+                            label = { Text(if (lyricFollowState.isUserBrowsing) "自由看词" else "自动跟随", fontSize = 11.sp) },
+                        )
+                    }
                     if (hasTranslation || hasRomaji) {
                         FilterChip(
                             selected = settings.lyricSecondaryMode != LyricSecondaryMode.OFF,
@@ -522,7 +574,7 @@ fun NowPlayingFullScreen(
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxWidth()
-                        .clickable { showLyricsView = !showLyricsView },
+                        .then(if (!showLyricsView) Modifier.clickable { showLyricsView = true } else Modifier),
                     contentAlignment = Alignment.Center,
                 ) {
                     if (!showLyricsView) {
@@ -595,51 +647,147 @@ fun NowPlayingFullScreen(
                                 }
                             }
                         } else {
-                            LazyColumn(
-                                state = lyricListState,
-                                modifier = Modifier.fillMaxSize(),
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                                verticalArrangement = Arrangement.spacedBy(14.dp),
-                            ) {
-                                item { Spacer(Modifier.height(48.dp)) }
-                                itemsIndexed(state.lyrics.lines) { idx, line ->
-                                    val isActive = idx == activeIdx
-                                    val lineScale by animateFloatAsState(
-                                        targetValue = if (isActive) 1.04f else 0.96f,
-                                        animationSpec = tween(220),
-                                        label = "lyric_scale",
-                                    )
-                                    Column(
-                                        horizontalAlignment = Alignment.CenterHorizontally,
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .scale(lineScale)
-                                            .clip(RoundedCornerShape(10.dp))
-                                            .clickable {
-                                                vm.playerController.seekTo((line.startMs - state.lyricOffsetMs).coerceAtLeast(0L))
+                            Box(modifier = Modifier.fillMaxSize()) {
+                                LazyColumn(
+                                    state = lyricListState,
+                                    modifier = Modifier.fillMaxSize(),
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(14.dp),
+                                ) {
+                                    item { Spacer(Modifier.height(120.dp)) }
+                                    itemsIndexed(state.lyrics.lines) { idx, line ->
+                                        val isActive = idx == activeIdx
+                                        val isCenterPreview = lyricFollowState.isUserBrowsing && isLyricListDragged && idx == centeredLyricIdx
+                                        val lineScale by animateFloatAsState(
+                                            targetValue = if (isActive) 1.04f else if (isCenterPreview) 1.01f else 0.96f,
+                                            animationSpec = tween(220),
+                                            label = "lyric_scale",
+                                        )
+                                        Column(
+                                            horizontalAlignment = Alignment.CenterHorizontally,
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .scale(lineScale)
+                                                .clip(RoundedCornerShape(10.dp))
+                                                .clickable {
+                                                    vm.playerController.seekTo((line.startMs - state.lyricOffsetMs).coerceAtLeast(0L))
+                                                    lyricFollowState = lyricFollowState.onLineTappedToSeek()
+                                                }
+                                                .padding(horizontal = 10.dp, vertical = 5.dp),
+                                        ) {
+                                            KaraokeLyricLine(
+                                                line = line,
+                                                positionMs = effectiveLyricPosMs,
+                                                isActive = isActive,
+                                                fontSizeSp = if (isActive) settings.lyricFontSizeSp + 2 else settings.lyricFontSizeSp,
+                                                activeColor = MaterialTheme.colorScheme.primary,
+                                                inactiveColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(
+                                                    alpha = when {
+                                                        isActive -> 0.55f
+                                                        isCenterPreview -> 0.92f
+                                                        else -> 0.68f
+                                                    },
+                                                ),
+                                            )
+                                            SecondaryLyricLines(
+                                                line = line,
+                                                mode = settings.lyricSecondaryMode,
+                                                fontSizeSp = (settings.lyricFontSizeSp - 4).coerceAtLeast(12),
+                                                isActive = isActive,
+                                                singleLineCompact = false,
+                                            )
+                                        }
+                                    }
+                                    item { Spacer(Modifier.height(140.dp)) }
+                                }
+
+                                // Subtle center seek guide while actively dragging in free-browse mode
+                                val previewLine = centeredLyricIdx?.let { state.lyrics.lines.getOrNull(it) }
+                                androidx.compose.animation.AnimatedVisibility(
+                                    visible = lyricFollowState.isUserBrowsing && isLyricListDragged && previewLine != null,
+                                    enter = fadeIn(tween(150)),
+                                    exit = fadeOut(tween(220)),
+                                    modifier = Modifier
+                                        .align(Alignment.Center)
+                                        .fillMaxWidth(),
+                                ) {
+                                    if (previewLine != null) {
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(horizontal = 2.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                        ) {
+                                            Text(
+                                                text = formatMs((previewLine.startMs - state.lyricOffsetMs).coerceAtLeast(0L)),
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.primary,
+                                                fontWeight = FontWeight.SemiBold,
+                                            )
+                                            HorizontalDivider(
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .padding(horizontal = 8.dp),
+                                                thickness = 0.75.dp,
+                                                color = MaterialTheme.colorScheme.primary.copy(alpha = 0.35f),
+                                            )
+                                            Surface(
+                                                onClick = {
+                                                    vm.playerController.seekTo((previewLine.startMs - state.lyricOffsetMs).coerceAtLeast(0L))
+                                                    lyricFollowState = lyricFollowState.onLineTappedToSeek()
+                                                },
+                                                shape = CircleShape,
+                                                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.9f),
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Default.PlayArrow,
+                                                    contentDescription = "从此处播放",
+                                                    tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                                                    modifier = Modifier
+                                                        .padding(4.dp)
+                                                        .size(16.dp),
+                                                )
                                             }
-                                            .padding(horizontal = 10.dp, vertical = 5.dp),
-                                    ) {
-                                        KaraokeLyricLine(
-                                            line = line,
-                                            positionMs = effectiveLyricPosMs,
-                                            isActive = isActive,
-                                            fontSizeSp = if (isActive) settings.lyricFontSizeSp + 2 else settings.lyricFontSizeSp,
-                                            activeColor = MaterialTheme.colorScheme.primary,
-                                            inactiveColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(
-                                                alpha = if (isActive) 0.55f else 0.68f
-                                            ),
-                                        )
-                                        SecondaryLyricLines(
-                                            line = line,
-                                            mode = settings.lyricSecondaryMode,
-                                            fontSizeSp = (settings.lyricFontSizeSp - 4).coerceAtLeast(12),
-                                            isActive = isActive,
-                                            singleLineCompact = false,
-                                        )
+                                        }
                                     }
                                 }
-                                item { Spacer(Modifier.height(72.dp)) }
+
+                                // Floating pill in free-browsing mode: never force-snaps back until tapped
+                                androidx.compose.animation.AnimatedVisibility(
+                                    visible = lyricFollowState.isUserBrowsing,
+                                    enter = fadeIn(tween(180)),
+                                    exit = fadeOut(tween(180)),
+                                    modifier = Modifier
+                                        .align(Alignment.BottomCenter)
+                                        .padding(bottom = 8.dp),
+                                ) {
+                                    Surface(
+                                        onClick = { lyricFollowState = lyricFollowState.onReturnToCurrent() },
+                                        shape = RoundedCornerShape(20.dp),
+                                        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.92f),
+                                        tonalElevation = 4.dp,
+                                        shadowElevation = 4.dp,
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Default.MyLocation,
+                                                contentDescription = "回到当前歌词",
+                                                tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                                                modifier = Modifier.size(15.dp),
+                                            )
+                                            Text(
+                                                text = "回到当前歌词",
+                                                style = MaterialTheme.typography.labelMedium,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                            )
+                                        }
+                                    }
+                                }
                             }
                         }
                     }

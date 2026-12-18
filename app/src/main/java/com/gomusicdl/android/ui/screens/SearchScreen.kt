@@ -70,6 +70,7 @@ import androidx.compose.material3.AssistChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -244,7 +245,14 @@ fun SearchScreen(
 
         HorizontalDivider(thickness = 0.5.dp, color = colors.outlineVariant)
 
-        if (ui.isSearching) {
+        // Empty / History view before first search
+        val hasResults = when (ui.searchTab) {
+            SearchTab.SONG -> ui.songResults.isNotEmpty()
+            SearchTab.PLAYLIST -> ui.playlistResults.isNotEmpty()
+            SearchTab.ALBUM -> ui.albumResults.isNotEmpty()
+        }
+
+        if (ui.isSearching && !hasResults) {
             Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     CircularProgressIndicator(modifier = Modifier.size(32.dp), strokeWidth = 3.dp)
@@ -255,11 +263,8 @@ fun SearchScreen(
             return
         }
 
-        // Empty / History view before first search
-        val hasResults = when (ui.searchTab) {
-            SearchTab.SONG -> ui.songResults.isNotEmpty()
-            SearchTab.PLAYLIST -> ui.playlistResults.isNotEmpty()
-            SearchTab.ALBUM -> ui.albumResults.isNotEmpty()
+        if (ui.isSearching && hasResults) {
+            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
         }
         if (!hasResults) {
             Column(

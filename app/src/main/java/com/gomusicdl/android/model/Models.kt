@@ -372,6 +372,7 @@ data class ParsedLyrics(
 
 enum class DownloadStatus(val label: String) {
     QUEUED("排队中"),
+    WAITING_NETWORK("等待网络"),
     RESOLVING("解析音质"),
     DOWNLOADING("下载中"),
     DECRYPTING("解密处理"),
@@ -384,8 +385,12 @@ enum class DownloadStatus(val label: String) {
     CANCELLED("已取消");
 
     val isActive: Boolean
-        get() = this == QUEUED || this == RESOLVING || this == DOWNLOADING ||
+        get() = this == QUEUED || this == WAITING_NETWORK || this == RESOLVING || this == DOWNLOADING ||
             this == DECRYPTING || this == TAGGING || this == SYNCING_WEBDAV
+
+    /** Only actively transferring/processing tasks should hold the dataSync foreground service. */
+    val requiresForegroundService: Boolean
+        get() = isActive && this != WAITING_NETWORK
 
     val isPlayable: Boolean
         get() = this == COMPLETED || this == COMPLETED_WITH_WARNING || this == SKIPPED
