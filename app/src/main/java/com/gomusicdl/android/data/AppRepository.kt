@@ -179,6 +179,8 @@ class AppRepository(private val context: Context) {
             sodaSignerUrl = prefs.getString("soda_signer_url", "").orEmpty(),
             sodaSignerToken = prefs.getString("soda_signer_token", "").orEmpty(),
             selectedSearchSources = sources,
+            autoCheckUpdates = prefs.getBoolean("auto_check_updates", true),
+            ignoredUpdateVersion = prefs.getString("ignored_update_version", "").orEmpty(),
         )
     }
 
@@ -231,6 +233,8 @@ class AppRepository(private val context: Context) {
             .putString("soda_signer_url", s.sodaSignerUrl)
             .putString("soda_signer_token", s.sodaSignerToken)
             .putString("selected_sources", s.selectedSearchSources.joinToString(","))
+            .putBoolean("auto_check_updates", s.autoCheckUpdates)
+            .putString("ignored_update_version", s.ignoredUpdateVersion)
             .apply()
     }
 

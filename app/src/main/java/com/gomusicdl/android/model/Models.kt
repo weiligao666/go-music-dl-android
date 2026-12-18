@@ -603,6 +603,8 @@ data class AppSettings(
     val sodaSignerUrl: String = "",
     val sodaSignerToken: String = "",
     val selectedSearchSources: Set<String> = MusicSource.defaultSearchSources.map { it.id }.toSet(),
+    val autoCheckUpdates: Boolean = true,
+    val ignoredUpdateVersion: String = "",
 ) {
     val effectiveAppName: String
         get() = customAppName.trim().ifBlank { DEFAULT_APP_NAME }

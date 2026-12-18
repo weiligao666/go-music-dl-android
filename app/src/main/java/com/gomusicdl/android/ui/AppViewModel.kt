@@ -22,9 +22,11 @@ import com.gomusicdl.android.BuildConfig
 import com.gomusicdl.android.GoMusicApp
 import com.gomusicdl.android.data.AppAppearanceManager
 import com.gomusicdl.android.data.AppBackupPayload
+import com.gomusicdl.android.data.AppUpdater
 import com.gomusicdl.android.data.BackupManager
 import com.gomusicdl.android.data.LocalMusicScanner
 import com.gomusicdl.android.data.PinShortcutResult
+import com.gomusicdl.android.data.ReleaseUpdateInfo
 import com.gomusicdl.android.data.RestoreMergeMode
 import com.gomusicdl.android.engine.CryptoUtils
 import com.gomusicdl.android.engine.ParsedLinkResult
@@ -54,6 +56,7 @@ import com.gomusicdl.android.model.TopList
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.EncodeHintType
 import com.google.zxing.qrcode.QRCodeWriter
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -108,6 +111,22 @@ data class QrLoginUiState(
     val status: QRLoginStatus = QRLoginStatus.WAITING,
     val message: String = "正在生成二维码...",
     val isLoading: Boolean = true,
+)
+
+data class AppUpdateUiState(
+    val dialogVisible: Boolean = false,
+    val isChecking: Boolean = false,
+    val currentVersion: String = BuildConfig.VERSION_NAME,
+    val latestRelease: ReleaseUpdateInfo? = null,
+    val hasUpdate: Boolean = false,
+    val checkError: String = "",
+    val isDownloading: Boolean = false,
+    val downloadBytes: Long = 0L,
+    val downloadTotalBytes: Long = 0L,
+    val downloadProgress: Float = 0f,
+    val downloadedApkPath: String = "",
+    val downloadError: String = "",
+    val awaitingInstallPermission: Boolean = false,
 )
 
 data class MainUiState(
@@ -166,6 +185,7 @@ data class MainUiState(
     val notificationsAllowed: Boolean = false,
     val ignoringBatteryOptimizations: Boolean = false,
     val activeLauncherIcon: AppIconPreset = AppIconPreset.GIRL,
+    val updateState: AppUpdateUiState = AppUpdateUiState(),
     val toastMessage: String = "",
 )
 
@@ -181,12 +201,20 @@ class AppViewModel : ViewModel() {
     val ui: StateFlow<MainUiState> = _ui.asStateFlow()
 
     private var qrPollJob: Job? = null
+    private var updateCheckJob: Job? = null
+    private var updateDownloadJob: Job? = null
     private var detailRequestSeq: Long = 0L
 
     init {
         loadDiscoverData(MusicSource.NETEASE, DiscoverSubTab.TOPLISTS)
         scanLocalMusic()
         refreshCacheSize()
+        if (repository.settings.value.autoCheckUpdates) {
+            viewModelScope.launch {
+                delay(1800L)
+                checkForUpdates(userInitiated = false)
+            }
+        }
     }
 
     fun refreshCacheSize() {
@@ -1691,6 +1719,11 @@ class AppViewModel : ViewModel() {
         } else if (repository.settings.value.desktopLyricsEnabled) {
             DesktopLyricsService.setEnabled(app, enabled = false)
         }
+        val upd = _ui.value.updateState
+        if (upd.awaitingInstallPermission && upd.downloadedApkPath.isNotBlank() && AppUpdater.canRequestPackageInstalls(app)) {
+            _ui.update { it.copy(updateState = it.updateState.copy(awaitingInstallPermission = false)) }
+            installDownloadedUpdate()
+        }
     }
 
     // --- App Name, Icon & Launch Splash Customization ---
@@ -1904,6 +1937,225 @@ class AppViewModel : ViewModel() {
         }
         downloadManager.enqueueBatch(songs, quality)
         showToast("已将 ${songs.size} 首歌曲加入下载队列")
+    }
+
+    // --- GitHub Release Auto-Update & In-App APK Upgrade ---
+
+    fun openUpdateDialog() {
+        val st = _ui.value.updateState
+        if (st.latestRelease == null && !st.isChecking) {
+            checkForUpdates(userInitiated = true)
+        } else {
+            _ui.update { it.copy(updateState = it.updateState.copy(dialogVisible = true)) }
+        }
+    }
+
+    fun dismissUpdateDialog() {
+        _ui.update { it.copy(updateState = it.updateState.copy(dialogVisible = false)) }
+    }
+
+    fun checkForUpdates(userInitiated: Boolean) {
+        if (_ui.value.updateState.isChecking) {
+            if (userInitiated) {
+                _ui.update { it.copy(updateState = it.updateState.copy(dialogVisible = true)) }
+            }
+            return
+        }
+        updateCheckJob?.cancel()
+        _ui.update {
+            it.copy(
+                updateState = it.updateState.copy(
+                    dialogVisible = if (userInitiated) true else it.updateState.dialogVisible,
+                    isChecking = true,
+                    checkError = "",
+                )
+            )
+        }
+        updateCheckJob = viewModelScope.launch {
+            val result = AppUpdater.checkLatestRelease(BuildConfig.VERSION_NAME)
+            result.onSuccess { check ->
+                val cachedApk = AppUpdater.targetApkFile(app, check.release)
+                val existingPath = if (cachedApk.exists() && cachedApk.length() > 1024L &&
+                    (check.release.apkSizeBytes <= 0L || cachedApk.length() == check.release.apkSizeBytes)
+                ) {
+                    cachedApk.absolutePath
+                } else {
+                    ""
+                }
+                val ignoredVersion = repository.settings.value.ignoredUpdateVersion
+                val shouldAutoPopup = !userInitiated &&
+                    check.hasUpdate &&
+                    !AppUpdater.normalizeVersion(ignoredVersion).equals(check.release.versionName, ignoreCase = true)
+
+                _ui.update {
+                    it.copy(
+                        updateState = it.updateState.copy(
+                            dialogVisible = userInitiated || shouldAutoPopup || it.updateState.dialogVisible,
+                            isChecking = false,
+                            currentVersion = check.currentVersion,
+                            latestRelease = check.release,
+                            hasUpdate = check.hasUpdate,
+                            checkError = "",
+                            downloadedApkPath = if (it.updateState.latestRelease?.versionName == check.release.versionName &&
+                                it.updateState.downloadedApkPath.isNotBlank()
+                            ) {
+                                it.updateState.downloadedApkPath
+                            } else {
+                                existingPath
+                            },
+                            downloadError = "",
+                        )
+                    )
+                }
+            }.onFailure { err ->
+                if (err is CancellationException) return@onFailure
+                _ui.update {
+                    it.copy(
+                        updateState = it.updateState.copy(
+                            isChecking = false,
+                            checkError = if (userInitiated) {
+                                err.message ?: "检查更新失败，请检查网络连接"
+                            } else {
+                                ""
+                            },
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    fun startUpdateDownload() {
+        val st = _ui.value.updateState
+        val release = st.latestRelease ?: return
+        if (st.isDownloading) return
+
+        updateDownloadJob?.cancel()
+        _ui.update {
+            it.copy(
+                updateState = it.updateState.copy(
+                    isDownloading = true,
+                    downloadBytes = 0L,
+                    downloadTotalBytes = release.apkSizeBytes,
+                    downloadProgress = 0f,
+                    downloadError = "",
+                    awaitingInstallPermission = false,
+                )
+            )
+        }
+
+        updateDownloadJob = viewModelScope.launch {
+            val res = AppUpdater.downloadApk(app, release) { progress ->
+                _ui.update {
+                    it.copy(
+                        updateState = it.updateState.copy(
+                            downloadBytes = progress.bytesRead,
+                            downloadTotalBytes = progress.totalBytes,
+                            downloadProgress = progress.fraction,
+                        )
+                    )
+                }
+            }
+            res.onSuccess { apkFile ->
+                _ui.update {
+                    it.copy(
+                        updateState = it.updateState.copy(
+                            isDownloading = false,
+                            downloadProgress = 1f,
+                            downloadedApkPath = apkFile.absolutePath,
+                            downloadError = "",
+                        )
+                    )
+                }
+                installDownloadedUpdate()
+            }.onFailure { err ->
+                if (err is CancellationException) {
+                    _ui.update {
+                        it.copy(
+                            updateState = it.updateState.copy(
+                                isDownloading = false,
+                                downloadProgress = 0f,
+                                downloadBytes = 0L,
+                            )
+                        )
+                    }
+                    return@onFailure
+                }
+                _ui.update {
+                    it.copy(
+                        updateState = it.updateState.copy(
+                            isDownloading = false,
+                            downloadError = err.message ?: "安装包下载失败，请稍后重试或点击打开发布页",
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    fun cancelUpdateDownload() {
+        updateDownloadJob?.cancel()
+        updateDownloadJob = null
+        _ui.update {
+            it.copy(
+                updateState = it.updateState.copy(
+                    isDownloading = false,
+                    downloadBytes = 0L,
+                    downloadProgress = 0f,
+                    downloadError = "",
+                )
+            )
+        }
+        showToast("已取消更新下载")
+    }
+
+    fun installDownloadedUpdate() {
+        val apkPath = _ui.value.updateState.downloadedApkPath
+        val apkFile = File(apkPath)
+        if (apkPath.isBlank() || !apkFile.exists() || apkFile.length() < 1024L) {
+            _ui.update {
+                it.copy(updateState = it.updateState.copy(downloadedApkPath = "", downloadError = "安装包文件不存在，请重新下载"))
+            }
+            return
+        }
+        if (!AppUpdater.canRequestPackageInstalls(app)) {
+            _ui.update { it.copy(updateState = it.updateState.copy(awaitingInstallPermission = true)) }
+            showToast("请在系统设置中开启「允许安装未知应用」，返回后将自动继续安装")
+            runCatching {
+                app.startActivity(AppUpdater.createUnknownSourcesSettingsIntent(app))
+            }.onFailure {
+                showToast("无法自动打开安装权限设置，请前往系统设置授予安装未知应用权限")
+            }
+            return
+        }
+        runCatching {
+            app.startActivity(AppUpdater.createInstallApkIntent(app, apkFile))
+        }.onFailure { err ->
+            _ui.update {
+                it.copy(
+                    updateState = it.updateState.copy(
+                        downloadError = "拉起系统安装器失败：${err.message ?: "未知错误"}",
+                    )
+                )
+            }
+        }
+    }
+
+    fun ignoreLatestUpdateVersion() {
+        val release = _ui.value.updateState.latestRelease ?: return
+        repository.updateSettings { it.copy(ignoredUpdateVersion = release.versionName) }
+        _ui.update { it.copy(updateState = it.updateState.copy(dialogVisible = false)) }
+        showToast("已忽略 ${release.displayTag} 自动提醒，仍可在设置中手动检查更新")
+    }
+
+    fun openReleasePage() {
+        val url = _ui.value.updateState.latestRelease?.htmlUrl?.takeIf { it.isNotBlank() }
+            ?: AppUpdater.RELEASES_PAGE_URL
+        runCatching {
+            app.startActivity(AppUpdater.createOpenUrlIntent(url))
+        }.onFailure {
+            showToast("无法打开浏览器访问发布页：$url")
+        }
     }
 
     private fun generateQrBitmap(content: String, size: Int): Bitmap? = runCatching {

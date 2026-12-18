@@ -27,6 +27,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Login
 import androidx.compose.material.icons.automirrored.filled.Logout
+import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AddToHomeScreen
 import androidx.compose.material.icons.filled.Cancel
@@ -55,6 +56,7 @@ import androidx.compose.material.icons.filled.QrCode2
 import androidx.compose.material.icons.filled.QueueMusic
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Sync
+import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -122,6 +124,7 @@ import com.gomusicdl.android.player.DesktopLyricsService
 import com.gomusicdl.android.player.LyricsOverlayState
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.gomusicdl.android.player.PlaybackUiState
+import com.gomusicdl.android.ui.AppUpdateUiState
 import com.gomusicdl.android.ui.AppViewModel
 import com.gomusicdl.android.ui.MainUiState
 import com.gomusicdl.android.ui.components.CoverArt
@@ -1020,6 +1023,7 @@ fun SettingsScreen(
     notificationsAllowed: Boolean,
     ignoringBatteryOptimizations: Boolean,
     activeLauncherIcon: AppIconPreset,
+    updateState: AppUpdateUiState,
     onOpenLyricsPermission: (Boolean) -> Unit,
     onOpenBatterySettings: () -> Unit,
     onSetDesktopLyrics: (Boolean) -> Unit,
@@ -2027,15 +2031,93 @@ fun SettingsScreen(
             }
         }
 
-        // 5. About
+        // 5. About & GitHub Auto-Update
         item {
+            val latestRelease = updateState.latestRelease
+            val updateGreen = Color(0xFF2E9E63)
             Card(shape = RoundedCornerShape(14.dp), modifier = Modifier.fillMaxWidth()) {
-                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text("关于 ${settings.effectiveAppName} v${com.gomusicdl.android.BuildConfig.VERSION_NAME}", fontWeight = FontWeight.Bold)
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(
+                            text = "关于 ${settings.effectiveAppName} v${com.gomusicdl.android.BuildConfig.VERSION_NAME}",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.weight(1f),
+                        )
+                        when {
+                            updateState.isChecking -> {
+                                CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                            }
+                            updateState.hasUpdate && latestRelease != null -> {
+                                TagPill("新版本 ${latestRelease.displayTag}", updateGreen)
+                            }
+                            latestRelease != null -> {
+                                TagPill("已是最新", MaterialTheme.colorScheme.primary)
+                            }
+                        }
+                    }
+                    if (latestRelease != null) {
+                        Text(
+                            text = if (updateState.hasUpdate) {
+                                "当前版本 v${com.gomusicdl.android.BuildConfig.VERSION_NAME}，GitHub 最新版本 ${latestRelease.displayTag}（可应用内一键下载升级）"
+                            } else {
+                                "当前版本 v${com.gomusicdl.android.BuildConfig.VERSION_NAME}，GitHub 最新版本 ${latestRelease.displayTag}"
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (updateState.hasUpdate) updateGreen else MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    SettingSwitchRow(
+                        title = "启动时自动检查更新",
+                        subtitle = "打开软件时自动查询 GitHub 最新 Release，发现新版本即弹窗提醒",
+                        checked = settings.autoCheckUpdates,
+                        onCheckedChange = { c ->
+                            vm.updateSettings { it.copy(autoCheckUpdates = c) }
+                        },
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Button(
+                            onClick = {
+                                if (updateState.hasUpdate) {
+                                    vm.openUpdateDialog()
+                                } else {
+                                    vm.checkForUpdates(userInitiated = true)
+                                }
+                            },
+                            enabled = !updateState.isChecking,
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Icon(Icons.Default.SystemUpdate, null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(5.dp))
+                            Text(
+                                text = when {
+                                    updateState.isChecking -> "检查中..."
+                                    updateState.hasUpdate -> "查看更新"
+                                    else -> "检查更新"
+                                },
+                                fontSize = 13.sp,
+                            )
+                        }
+                        OutlinedButton(
+                            onClick = vm::openReleasePage,
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Icon(Icons.AutoMirrored.Filled.OpenInNew, null, modifier = Modifier.size(15.dp))
+                            Spacer(Modifier.width(5.dp))
+                            Text("打开发布页", fontSize = 13.sp)
+                        }
+                    }
                     if (settings.effectiveAppName != AppSettings.DEFAULT_APP_NAME) {
                         Text("安装包默认名：${AppSettings.DEFAULT_APP_NAME}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
                     }
-                    Text("参考 go-music-dl (v1.0.15) 与 music-lib 架构打造的原生 Android 手机版多平台音乐搜索、试听与下载软件。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text("参考 go-music-dl 与 music-lib 架构打造的原生 Android 手机版多平台音乐搜索、试听与下载软件。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     Text("引擎：Kotlin + Jetpack Compose + Media3 边听边存 + 网易云同款桌面悬浮逐字歌词 + 原生封面标签 + 12 平台曲库直连", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
             }

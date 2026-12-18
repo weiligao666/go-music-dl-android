@@ -49,6 +49,7 @@ import com.gomusicdl.android.player.DesktopLyricsPermissionActivity
 import com.gomusicdl.android.ui.AppViewModel
 import com.gomusicdl.android.ui.WebLoginActivity
 import com.gomusicdl.android.ui.components.AddToCollectionDialog
+import com.gomusicdl.android.ui.components.AppUpdateDialog
 import com.gomusicdl.android.ui.components.BackupRestorePreviewDialog
 import com.gomusicdl.android.ui.components.EqualizerBottomSheet
 import com.gomusicdl.android.ui.components.LaunchSplash
@@ -331,6 +332,10 @@ private fun GoMusicRoot(
                                         BadgedBox(badge = { Badge { Text(activeDownloadCount.toString()) } }) {
                                             Icon(tab.icon, contentDescription = tab.label)
                                         }
+                                    } else if (tab == MainTab.SETTINGS && ui.updateState.hasUpdate) {
+                                        BadgedBox(badge = { Badge() }) {
+                                            Icon(tab.icon, contentDescription = tab.label)
+                                        }
                                     } else {
                                         Icon(tab.icon, contentDescription = tab.label)
                                     }
@@ -386,6 +391,7 @@ private fun GoMusicRoot(
                         notificationsAllowed = ui.notificationsAllowed,
                         ignoringBatteryOptimizations = ui.ignoringBatteryOptimizations,
                         activeLauncherIcon = ui.activeLauncherIcon,
+                        updateState = ui.updateState,
                         onOpenLyricsPermission = { enableOnGrant ->
                             context.startActivity(DesktopLyricsPermissionActivity.intent(context, enableOnGrant))
                         },
@@ -502,6 +508,20 @@ private fun GoMusicRoot(
                 onSaveAndOpenApp = qrState.bitmap?.let { bmp ->
                     { vm.saveQrAndOpenApp(qrState.source, bmp) }
                 },
+            )
+        }
+
+        if (ui.updateState.dialogVisible) {
+            AppUpdateDialog(
+                appName = settings.effectiveAppName,
+                state = ui.updateState,
+                onDismiss = vm::dismissUpdateDialog,
+                onRetryCheck = { vm.checkForUpdates(userInitiated = true) },
+                onStartDownload = vm::startUpdateDownload,
+                onCancelDownload = vm::cancelUpdateDownload,
+                onInstallDownloaded = vm::installDownloadedUpdate,
+                onOpenReleasePage = vm::openReleasePage,
+                onIgnoreVersion = vm::ignoreLatestUpdateVersion,
             )
         }
 
