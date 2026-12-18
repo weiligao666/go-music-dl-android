@@ -14,6 +14,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.collectIsDraggedAsState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -119,6 +120,8 @@ import com.gomusicdl.android.ui.AppViewModel
 import com.gomusicdl.android.ui.components.CoverArt
 import com.gomusicdl.android.ui.components.LyricsToolsBottomSheet
 import com.gomusicdl.android.ui.components.SourcePill
+import com.gomusicdl.android.ui.components.SurroundGoldPrimary
+import com.gomusicdl.android.ui.components.SurroundHighlightCard
 import com.gomusicdl.android.ui.components.TagPill
 import com.gomusicdl.android.ui.theme.CoverColors
 import com.gomusicdl.android.ui.theme.CoverPaletteExtractor
@@ -361,9 +364,23 @@ fun NowPlayingFullScreen(
         }
         AlertDialog(
             onDismissRequest = { showQualityDialog = false },
-            title = { Text("切换当前播放音质") },
+            title = { Text("当前歌曲音质与环绕声") },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    SurroundHighlightCard(
+                        enabled = settings.surroundEnabled,
+                        preset = settings.surroundPreset,
+                        strengthPercent = settings.normalizedSurroundStrength,
+                        onToggle = vm::setSurroundEnabled,
+                        onOpenDetail = {
+                            showQualityDialog = false
+                            vm.setShowSurroundSheet(true)
+                        },
+                        modifier = Modifier.padding(bottom = 6.dp),
+                    )
                     Surface(
                         shape = RoundedCornerShape(10.dp),
                         color = MaterialTheme.colorScheme.surfaceContainerHigh,
@@ -525,6 +542,18 @@ fun NowPlayingFullScreen(
                     if (state.lyrics.lines.any { it.words.isNotEmpty() }) {
                         TagPill("逐字", MaterialTheme.colorScheme.tertiary)
                     }
+                    FilterChip(
+                        selected = settings.surroundEnabled,
+                        onClick = { vm.setShowSurroundSheet(true) },
+                        label = {
+                            Text(
+                                text = if (settings.surroundEnabled) "5.1 环绕 · 开" else "5.1 环绕",
+                                fontSize = 11.sp,
+                                fontWeight = if (settings.surroundEnabled) FontWeight.Bold else FontWeight.Normal,
+                                color = if (settings.surroundEnabled) SurroundGoldPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        },
+                    )
                     FilterChip(
                         selected = showLyricsView,
                         onClick = { showLyricsView = !showLyricsView },
@@ -832,15 +861,27 @@ fun NowPlayingFullScreen(
                         ) {
                             Text(qualityBtnLabel, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                         }
+                    } else {
+                        TextButton(
+                            onClick = { vm.setShowSurroundSheet(true) },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                        ) {
+                            Text(
+                                text = "5.1环绕",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = if (settings.surroundEnabled) SurroundGoldPrimary else MaterialTheme.colorScheme.primary,
+                            )
+                        }
                     }
                     IconButton(onClick = { vm.setShowEqualizerSheet(true) }) {
                         Icon(
                             Icons.Default.GraphicEq,
                             contentDescription = "均衡器与音效",
-                            tint = if (settings.eqEnabled || settings.volumeLevelingEnabled) {
-                                MaterialTheme.colorScheme.primary
-                            } else {
-                                MaterialTheme.colorScheme.onSurfaceVariant
+                            tint = when {
+                                settings.surroundEnabled -> SurroundGoldPrimary
+                                settings.eqEnabled || settings.volumeLevelingEnabled -> MaterialTheme.colorScheme.primary
+                                else -> MaterialTheme.colorScheme.onSurfaceVariant
                             },
                         )
                     }

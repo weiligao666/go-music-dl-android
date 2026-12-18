@@ -121,6 +121,18 @@ fun EqualizerBottomSheet(
                 }
             }
 
+            // Virtual 5.1 Surround Audio DSP Engine quick entry
+            SurroundHighlightCard(
+                enabled = settings.surroundEnabled,
+                preset = settings.surroundPreset,
+                strengthPercent = settings.normalizedSurroundStrength,
+                onToggle = vm::setSurroundEnabled,
+                onOpenDetail = {
+                    vm.setShowEqualizerSheet(false)
+                    vm.setShowSurroundSheet(true)
+                },
+            )
+
             // Master EQ Switch
             SheetSwitchRow(
                 title = "启用多段均衡器 (EQ)",

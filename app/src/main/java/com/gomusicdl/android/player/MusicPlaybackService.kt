@@ -22,7 +22,10 @@ import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.cache.CacheDataSource
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
+import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.audio.AudioSink
+import androidx.media3.exoplayer.audio.DefaultAudioSink
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.session.CommandButton
 import androidx.media3.session.DefaultMediaNotificationProvider
@@ -64,6 +67,7 @@ class MusicPlaybackService : MediaLibraryService() {
     private var mediaSession: MediaLibrarySession? = null
     private var player: ExoPlayer? = null
     private val audioEffects = AudioEffectsController()
+    private val surroundProcessor = SurroundAudioProcessor()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val playbackActive = MutableStateFlow(false)
     private var transitionWakeLock: PowerManager.WakeLock? = null
@@ -645,7 +649,22 @@ class MusicPlaybackService : MediaLibraryService() {
             .setPrioritizeTimeOverSizeThresholds(true)
             .build()
 
-        val exoPlayer = ExoPlayer.Builder(this)
+        surroundProcessor.applySettings(app.repository.settings.value)
+        val renderersFactory = object : DefaultRenderersFactory(this) {
+            override fun buildAudioSink(
+                context: Context,
+                enableFloatOutput: Boolean,
+                enableAudioTrackPlaybackParams: Boolean,
+            ): AudioSink {
+                return DefaultAudioSink.Builder(context)
+                    .setAudioProcessors(arrayOf(surroundProcessor))
+                    .setEnableFloatOutput(enableFloatOutput)
+                    .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
+                    .build()
+            }
+        }
+
+        val exoPlayer = ExoPlayer.Builder(this, renderersFactory)
             .setMediaSourceFactory(DefaultMediaSourceFactory(dataSourceFactory))
             .setLoadControl(loadControl)
             .setAudioAttributes(audioAttrs, true)
@@ -769,6 +788,9 @@ class MusicPlaybackService : MediaLibraryService() {
                         s.eqPreset,
                         s.normalizedEqBands,
                         s.bassBoostStrength,
+                        s.surroundEnabled,
+                        s.surroundPreset,
+                        s.normalizedSurroundStrength,
                         s.volumeLevelingEnabled,
                     )
                 }
@@ -777,6 +799,7 @@ class MusicPlaybackService : MediaLibraryService() {
                     val p = player
                     val sid = p?.audioSessionId ?: C.AUDIO_SESSION_ID_UNSET
                     val currentSettings = app.repository.settings.value
+                    surroundProcessor.applySettings(currentSettings)
                     if (sid != C.AUDIO_SESSION_ID_UNSET && sid != 0) {
                         audioEffects.attach(sid, currentSettings)
                     } else {

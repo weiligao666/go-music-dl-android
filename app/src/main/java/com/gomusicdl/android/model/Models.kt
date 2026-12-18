@@ -559,6 +559,68 @@ enum class EqPreset(val value: String, val label: String, val bandLevelsMb: List
     }
 }
 
+enum class SurroundPreset(
+    val value: String,
+    val label: String,
+    val subtitle: String,
+    val centerGain: Float,
+    val frontGain: Float,
+    val surroundGain: Float,
+    val lfeBoost: Float,
+    val airGain: Float,
+    val decayFactor: Float,
+) {
+    SURROUND_51(
+        value = "surround_51",
+        label = "沉浸环绕 5.1",
+        subtitle = "均衡 5.1 声场，中置人声凝实、后环绕自然包围",
+        centerGain = 1.00f,
+        frontGain = 1.02f,
+        surroundGain = 1.00f,
+        lfeBoost = 0.34f,
+        airGain = 1.00f,
+        decayFactor = 1.00f,
+    ),
+    VOCAL_STAGE(
+        value = "vocal_stage",
+        label = "人声剧场",
+        subtitle = "强化中置人声聚光感与高频空气细节，伴奏环绕外展",
+        centerGain = 1.18f,
+        frontGain = 0.96f,
+        surroundGain = 0.88f,
+        lfeBoost = 0.20f,
+        airGain = 1.25f,
+        decayFactor = 0.88f,
+    ),
+    CONCERT_LIVE(
+        value = "concert_live",
+        label = "现场全景",
+        subtitle = "拉大前后声场纵深与早期反射包络，营造音乐厅临场感",
+        centerGain = 0.94f,
+        frontGain = 1.08f,
+        surroundGain = 1.24f,
+        lfeBoost = 0.32f,
+        airGain = 1.10f,
+        decayFactor = 1.28f,
+    ),
+    CINEMA_BASS(
+        value = "cinema_bass",
+        label = "影院低音 5.1",
+        subtitle = "强化 .1 超低音声道下潜与宽银幕环绕动态",
+        centerGain = 0.98f,
+        frontGain = 1.04f,
+        surroundGain = 1.12f,
+        lfeBoost = 0.62f,
+        airGain = 0.95f,
+        decayFactor = 1.10f,
+    );
+
+    companion object {
+        fun fromValue(v: String?): SurroundPreset =
+            entries.firstOrNull { it.value.equals(v?.trim(), ignoreCase = true) } ?: SURROUND_51
+    }
+}
+
 data class LyricOverride(
     val targetSong: Song,
     val updatedAtMs: Long = System.currentTimeMillis(),
@@ -596,6 +658,9 @@ data class AppSettings(
     val eqPreset: EqPreset = EqPreset.FLAT,
     val eqBandLevelsMb: List<Int> = EqPreset.FLAT.bandLevelsMb,
     val bassBoostStrength: Int = 0,
+    val surroundEnabled: Boolean = false,
+    val surroundPreset: SurroundPreset = SurroundPreset.SURROUND_51,
+    val surroundStrength: Int = DEFAULT_SURROUND_STRENGTH,
     val volumeLevelingEnabled: Boolean = false,
     val smoothFadeEnabled: Boolean = true,
     val crossfadeDurationSec: Int = 0,
@@ -625,8 +690,12 @@ data class AppSettings(
     val normalizedEqBands: List<Int>
         get() = List(5) { idx -> (eqBandLevelsMb.getOrNull(idx) ?: 0).coerceIn(-1200, 1200) }
 
+    val normalizedSurroundStrength: Int
+        get() = surroundStrength.coerceIn(0, 100)
+
     companion object {
         const val DEFAULT_APP_NAME = "Go Music"
+        const val DEFAULT_SURROUND_STRENGTH = 70
         val CACHE_LIMIT_OPTIONS_MB: List<Int> = listOf(256, 512, 1024, 2048)
         val CROSSFADE_OPTIONS_SEC: List<Int> = listOf(0, 2, 4, 6, 8)
     }

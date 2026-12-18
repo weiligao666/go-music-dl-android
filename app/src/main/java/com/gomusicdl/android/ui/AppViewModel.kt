@@ -62,6 +62,7 @@ import com.gomusicdl.android.model.QRLoginSession
 import com.gomusicdl.android.model.QRLoginStatus
 import com.gomusicdl.android.model.Song
 import com.gomusicdl.android.model.SplashCoverMode
+import com.gomusicdl.android.model.SurroundPreset
 import com.gomusicdl.android.model.TopList
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.EncodeHintType
@@ -182,6 +183,7 @@ data class MainUiState(
     val showNowPlaying: Boolean = false,
     val showQueueSheet: Boolean = false,
     val showEqualizerSheet: Boolean = false,
+    val showSurroundSheet: Boolean = false,
     val songsForCollectionDialog: List<Song> = emptyList(),
     val songForSwitchSource: Song? = null,
     val alternativeSources: List<Song> = emptyList(),
@@ -341,6 +343,7 @@ class AppViewModel(
         val detail = st.detailPage
         return AppBackStackResolver.resolveBackAction(
             diagnosticViewerVisible = st.diagnosticViewerVisible,
+            showSurroundSheet = st.showSurroundSheet,
             showEqualizerSheet = st.showEqualizerSheet,
             showQueueSheet = st.showQueueSheet,
             showNowPlaying = st.showNowPlaying,
@@ -356,6 +359,10 @@ class AppViewModel(
         return when (currentBackAction()) {
             BackNavigationAction.CLOSE_DIAGNOSTIC_VIEWER -> {
                 dismissDiagnosticViewer()
+                true
+            }
+            BackNavigationAction.CLOSE_SURROUND_SHEET -> {
+                setShowSurroundSheet(false)
                 true
             }
             BackNavigationAction.CLOSE_EQUALIZER_SHEET -> {
@@ -1495,6 +1502,10 @@ class AppViewModel(
         _ui.update { it.copy(showEqualizerSheet = show) }
     }
 
+    fun setShowSurroundSheet(show: Boolean) {
+        _ui.update { it.copy(showSurroundSheet = show) }
+    }
+
     fun openAddToCollection(song: Song) {
         _ui.update { it.copy(songsForCollectionDialog = listOf(song)) }
     }
@@ -1574,6 +1585,44 @@ class AppViewModel(
             )
         }
         showToast("已重置均衡器曲线与重低音")
+    }
+
+    fun setSurroundEnabled(enabled: Boolean) {
+        repository.updateSettings { it.copy(surroundEnabled = enabled) }
+    }
+
+    fun toggleSurroundAudio() {
+        val next = !repository.settings.value.surroundEnabled
+        repository.updateSettings { it.copy(surroundEnabled = next) }
+        showToast(if (next) "已开启沉浸环绕声 (${repository.settings.value.surroundPreset.label})" else "已切换为标准原声")
+    }
+
+    fun selectSurroundPreset(preset: SurroundPreset) {
+        repository.updateSettings {
+            it.copy(
+                surroundEnabled = true,
+                surroundPreset = preset,
+            )
+        }
+    }
+
+    fun setSurroundStrength(strength: Int) {
+        repository.updateSettings {
+            it.copy(
+                surroundEnabled = true,
+                surroundStrength = strength.coerceIn(0, 100),
+            )
+        }
+    }
+
+    fun resetSurroundAudio() {
+        repository.updateSettings {
+            it.copy(
+                surroundPreset = SurroundPreset.SURROUND_51,
+                surroundStrength = AppSettings.DEFAULT_SURROUND_STRENGTH,
+            )
+        }
+        showToast("已恢复默认 5.1 环绕声参数")
     }
 
     // --- Manual Lyric Search & Replace ---

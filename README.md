@@ -1,4 +1,4 @@
-# Go Music Android (v1.7.1)
+# Go Music Android (v1.7.2)
 
 基于 Windows 桌面端 `music-dl-desktop.exe`（`go-music-dl v1.0.15` + `music-lib`）核心协议与功能架构，使用 **Kotlin + Jetpack Compose + Material 3 + Media3 (ExoPlayer)** 原生构建的 Android 手机端多平台音乐搜索、试听与下载软件。
 
@@ -7,6 +7,11 @@
 - **Gradle Release 输出路径**：`app/build/outputs/apk/release/app-release.apk`
 - **升级**：延用 v1.1.0 起的 Release 签名，可覆盖安装；v1.0.0 Debug 的签名不同。
 - **图标未刷新**：小米／澎湃 OS 覆盖安装或切换图标后，桌面可能需 2～5 秒刷新；首次从 v1.5.0/v1.5.1 升级到双入口别名架构时，若原桌面图标消失，从应用抽屉/桌尾重新拖出即可。
+
+## v1.7.2 本地实时「沉浸环绕声 Surround Audio」5.1 声道 DSP 引擎
+- **免 VIP 全平台与本地通用 5.1 环绕声引擎**：新增纯 Kotlin 零分配实时 PCM 空间声场处理器 `SurroundDspEngine` 与 Media3 `SurroundAudioProcessor`，直接挂载于 ExoPlayer 音频渲染管线，对 **12 个在线平台流媒体、缓存离线曲目与本机音频（MP3 / FLAC / WAV / M4A，支持 16/24/32-bit 与 Float PCM，以及单声道 / 立体声 / 原生 5.1 / 7.1 输入）** 全部通用生效。
+- **虚拟 5.1 六声道声场解耦与双耳虚拟化**：实时将立体声解耦为 **中置人声 `C`**（250 Hz–4.4 kHz 零时差结像锁定，防止传统立体声展宽造成的人声发空）、**左前/右前器乐 `FL/FR`**（高频空气感增强 + HRTF 微交叉馈送）、**左/右后环绕 `SL/SR`**（175 Hz 高通滤除浑浊低频 + 非对称质数双抽头延迟与空气吸收阻尼反馈 + 双耳耳廓头影滤波）以及 **`.1` LFE 超低音声道**（92 Hz 二阶低通独立下潜），配合响度补偿矩阵与软拐点真峰值限幅器，0 dBFS 母带亦不爆音削波。
+- **「沉浸环绕声」交互面板与无缝 A/B 实时对比**：在播放页顶栏 `5.1 环绕` 胶囊、音质弹窗顶部黄金卡片、均衡器面板与设置页均可一键开关或唤出 5.1 声场面板；内置 **动态金色轨道 5.1 球形声场可视化**、**6 声道（FL / C / FR / SL / SR / LFE）实时能量电平条**、**「标准原声 ↔ 沉浸环绕声」45 ms 交叉淡化无缝对比按钮**（切模式不断流、零爆音）、**4 套 5.1 声场预设**（沉浸环绕 5.1 / 人声剧场 / 现场全景 / 影院低音 5.1）及 **0%~100% 环绕强度滑块**，配置自动随本地 JSON 与 WebDAV 备份同步。
 
 ## v1.7.1 稳定性、速度、车载、断点续传与歌词自由浏览升级
 - **后台播放与桌面悬浮歌词稳定性**：`DesktopLyricsService` 新增本地 `Binder` 通道供前台播放服务绑定保活（规避 Android 12+ 后台 `startService` 限制）、3.5s 挂载看门狗防 `STARTING` 卡死、横竖屏/折叠屏 Y 轴边界自动修正与亮屏即刻刷新；`MusicPlaybackService` 定制 1s 快速起播 + 20~55s 抗断网缓冲 `DefaultLoadControl` 与 22s 切歌保活守卫；`PlaybackRecovery` 补齐 `onAvailable` 路由回调与 `MediaController` 指数退避重连。

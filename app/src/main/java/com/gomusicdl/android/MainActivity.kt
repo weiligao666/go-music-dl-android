@@ -71,6 +71,7 @@ import com.gomusicdl.android.ui.components.EqualizerBottomSheet
 import com.gomusicdl.android.ui.components.LaunchSplash
 import com.gomusicdl.android.ui.components.MiniPlayerBar
 import com.gomusicdl.android.ui.components.QrLoginDialog
+import com.gomusicdl.android.ui.components.SurroundAudioBottomSheet
 import com.gomusicdl.android.ui.components.SwitchSourceBottomSheet
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -329,6 +330,7 @@ private fun GoMusicRoot(
 
     val backAction = AppBackStackResolver.resolveBackAction(
         diagnosticViewerVisible = ui.diagnosticViewerVisible,
+        showSurroundSheet = ui.showSurroundSheet,
         showEqualizerSheet = ui.showEqualizerSheet,
         showQueueSheet = ui.showQueueSheet,
         showNowPlaying = ui.showNowPlaying,
@@ -585,6 +587,14 @@ private fun GoMusicRoot(
                 settings = settings,
                 vm = vm,
                 onDismiss = { vm.setShowEqualizerSheet(false) },
+            )
+        }
+
+        if (ui.showSurroundSheet) {
+            SurroundAudioBottomSheet(
+                settings = settings,
+                vm = vm,
+                onDismiss = { vm.setShowSurroundSheet(false) },
             )
         }
 

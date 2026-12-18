@@ -19,6 +19,7 @@ enum class MainTabRoute(val id: String, val label: String) {
 enum class BackNavigationAction {
     NONE,
     CLOSE_DIAGNOSTIC_VIEWER,
+    CLOSE_SURROUND_SHEET,
     CLOSE_EQUALIZER_SHEET,
     CLOSE_QUEUE_SHEET,
     CLOSE_NOW_PLAYING,
@@ -44,6 +45,7 @@ object AppBackStackResolver {
 
     fun resolveBackAction(
         diagnosticViewerVisible: Boolean = false,
+        showSurroundSheet: Boolean = false,
         showEqualizerSheet: Boolean = false,
         showQueueSheet: Boolean = false,
         showNowPlaying: Boolean = false,
@@ -55,6 +57,7 @@ object AppBackStackResolver {
     ): BackNavigationAction {
         return when {
             diagnosticViewerVisible -> BackNavigationAction.CLOSE_DIAGNOSTIC_VIEWER
+            showSurroundSheet -> BackNavigationAction.CLOSE_SURROUND_SHEET
             showEqualizerSheet -> BackNavigationAction.CLOSE_EQUALIZER_SHEET
             showQueueSheet -> BackNavigationAction.CLOSE_QUEUE_SHEET
             showNowPlaying -> BackNavigationAction.CLOSE_NOW_PLAYING

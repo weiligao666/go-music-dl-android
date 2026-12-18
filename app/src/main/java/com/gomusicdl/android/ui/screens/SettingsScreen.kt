@@ -603,7 +603,7 @@ fun SettingsScreen(
             }
         }
 
-        // 1.5 Equalizer, Volume Leveling & Smooth Fade
+        // 1.5 Surround Audio 5.1, Equalizer, Volume Leveling & Smooth Fade
         item {
             Card(shape = RoundedCornerShape(14.dp), modifier = Modifier.fillMaxWidth()) {
                 Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -611,21 +611,42 @@ fun SettingsScreen(
                         Icon(Icons.Default.GraphicEq, null, tint = MaterialTheme.colorScheme.primary)
                         Spacer(Modifier.width(8.dp))
                         Column(modifier = Modifier.weight(1f)) {
-                            Text("内置均衡器与听感音效", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                            Text("沉浸环绕声与均衡器音效", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
                             Text(
-                                text = if (settings.eqEnabled) "EQ 已开启 · ${settings.eqPreset.label}（重低音 ${settings.bassBoostStrength / 10}%）"
-                                else "多段均衡器、重低音增强、跨平台音量均衡与淡入淡出",
+                                text = when {
+                                    settings.surroundEnabled && settings.eqEnabled ->
+                                        "5.1 环绕 (${settings.surroundPreset.label} ${settings.normalizedSurroundStrength}%) · EQ ${settings.eqPreset.label}"
+                                    settings.surroundEnabled ->
+                                        "沉浸环绕声已开启 · ${settings.surroundPreset.label}（强度 ${settings.normalizedSurroundStrength}%）"
+                                    settings.eqEnabled ->
+                                        "EQ 已开启 · ${settings.eqPreset.label}（重低音 ${settings.bassBoostStrength / 10}%）"
+                                    else -> "免 VIP 本地实时 5.1 沉浸环绕声、多段均衡器、音量均衡与淡入淡出"
+                                },
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                         }
-                        FilledTonalButton(
-                            onClick = { vm.setShowEqualizerSheet(true) },
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
-                        ) {
-                            Text("调节音效", fontSize = 12.sp)
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            OutlinedButton(
+                                onClick = { vm.setShowSurroundSheet(true) },
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                            ) {
+                                Text("5.1 声场", fontSize = 12.sp)
+                            }
+                            FilledTonalButton(
+                                onClick = { vm.setShowEqualizerSheet(true) },
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                            ) {
+                                Text("均衡器", fontSize = 12.sp)
+                            }
                         }
                     }
+                    SettingSwitchRow(
+                        title = "沉浸环绕声 Surround Audio（最高 5.1 声道）",
+                        subtitle = "12 平台与本地歌曲通用，实时中置人声锁定 + 前后环绕声场与 .1 低音增强",
+                        checked = settings.surroundEnabled,
+                        onCheckedChange = vm::setSurroundEnabled,
+                    )
                     SettingSwitchRow(
                         title = "启用多段均衡器 (EQ)",
                         subtitle = "支持流行/人声/重低音/摇滚/ACG/古典/爵士及 5 段自定义曲线",

@@ -19,6 +19,7 @@ import com.gomusicdl.android.model.Playlist
 import com.gomusicdl.android.model.SavedPlaybackState
 import com.gomusicdl.android.model.Song
 import com.gomusicdl.android.model.SplashCoverMode
+import com.gomusicdl.android.model.SurroundPreset
 import com.gomusicdl.android.model.ThemeMode
 import com.gomusicdl.android.model.WebDavConfig
 import com.gomusicdl.android.player.DesktopLyricsCycle
@@ -212,6 +213,9 @@ class AppRepository(private val context: Context) {
             eqPreset = eqPreset,
             eqBandLevelsMb = eqBands,
             bassBoostStrength = prefs.getInt("bass_boost_strength", 0).coerceIn(0, 1000),
+            surroundEnabled = prefs.getBoolean("surround_enabled", false),
+            surroundPreset = SurroundPreset.fromValue(prefs.getString("surround_preset", SurroundPreset.SURROUND_51.value)),
+            surroundStrength = prefs.getInt("surround_strength", AppSettings.DEFAULT_SURROUND_STRENGTH).coerceIn(0, 100),
             volumeLevelingEnabled = prefs.getBoolean("volume_leveling_enabled", false),
             smoothFadeEnabled = prefs.getBoolean("smooth_fade_enabled", true),
             crossfadeDurationSec = prefs.getInt("crossfade_duration_sec", 0).coerceIn(0, 10),
@@ -272,6 +276,9 @@ class AppRepository(private val context: Context) {
             .putString("eq_preset", s.eqPreset.value)
             .putString("eq_bands_mb", s.normalizedEqBands.joinToString(","))
             .putInt("bass_boost_strength", s.bassBoostStrength)
+            .putBoolean("surround_enabled", s.surroundEnabled)
+            .putString("surround_preset", s.surroundPreset.value)
+            .putInt("surround_strength", s.normalizedSurroundStrength)
             .putBoolean("volume_leveling_enabled", s.volumeLevelingEnabled)
             .putBoolean("smooth_fade_enabled", s.smoothFadeEnabled)
             .putInt("crossfade_duration_sec", s.crossfadeDurationSec)
@@ -1069,6 +1076,9 @@ class AppRepository(private val context: Context) {
             put("eqPreset", s.eqPreset.value)
             put("eqBandLevelsMb", JSONArray(s.normalizedEqBands))
             put("bassBoostStrength", s.bassBoostStrength)
+            put("surroundEnabled", s.surroundEnabled)
+            put("surroundPreset", s.surroundPreset.value)
+            put("surroundStrength", s.normalizedSurroundStrength)
             put("volumeLevelingEnabled", s.volumeLevelingEnabled)
             put("smoothFadeEnabled", s.smoothFadeEnabled)
             put("crossfadeDurationSec", s.crossfadeDurationSec)
@@ -1152,6 +1162,9 @@ class AppRepository(private val context: Context) {
                 eqPreset = eqPreset,
                 eqBandLevelsMb = eqBands,
                 bassBoostStrength = obj.optInt("bassBoostStrength", fallback.bassBoostStrength).coerceIn(0, 1000),
+                surroundEnabled = obj.optBoolean("surroundEnabled", fallback.surroundEnabled),
+                surroundPreset = if (obj.has("surroundPreset")) SurroundPreset.fromValue(obj.optString("surroundPreset")) else fallback.surroundPreset,
+                surroundStrength = obj.optInt("surroundStrength", fallback.surroundStrength).coerceIn(0, 100),
                 volumeLevelingEnabled = obj.optBoolean("volumeLevelingEnabled", fallback.volumeLevelingEnabled),
                 smoothFadeEnabled = obj.optBoolean("smoothFadeEnabled", fallback.smoothFadeEnabled),
                 crossfadeDurationSec = obj.optInt("crossfadeDurationSec", fallback.crossfadeDurationSec).coerceIn(0, 10),
