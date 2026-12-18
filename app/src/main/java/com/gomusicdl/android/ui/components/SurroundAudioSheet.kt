@@ -63,6 +63,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.rotate
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -79,13 +80,8 @@ import kotlin.math.cos
 import kotlin.math.roundToInt
 import kotlin.math.sin
 
-val SurroundGoldPrimary = Color(0xFFD4A853)
-val SurroundGoldLight = Color(0xFFF3D999)
-val SurroundGoldDeep = Color(0xFF231C11)
-val SurroundGoldSurface = Color(0xFF17130C)
-
 /**
- * Prominent golden "沉浸环绕声 Surround Audio" highlight card for the Quality Dialog & Equalizer Sheet.
+ * Purple-themed "沉浸环绕声 Surround Audio" highlight card for the Quality Dialog & Equalizer Sheet.
  */
 @Composable
 fun SurroundHighlightCard(
@@ -96,8 +92,10 @@ fun SurroundHighlightCard(
     onOpenDetail: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val cs = MaterialTheme.colorScheme
+    val isDark = cs.surface.luminance() < 0.5f
     val borderColor by animateColorAsState(
-        targetValue = if (enabled) SurroundGoldPrimary else MaterialTheme.colorScheme.outlineVariant,
+        targetValue = if (enabled) cs.primary else cs.outlineVariant,
         animationSpec = tween(220),
         label = "surround_card_border",
     )
@@ -115,15 +113,13 @@ fun SurroundHighlightCard(
                 .background(
                     Brush.horizontalGradient(
                         colors = if (enabled) {
-                            listOf(
-                                SurroundGoldDeep,
-                                Color(0xFF332613),
-                            )
+                            if (isDark) {
+                                listOf(cs.primaryContainer, cs.secondaryContainer)
+                            } else {
+                                listOf(Color(0xFFEDE0FF), Color(0xFFF6EEFF))
+                            }
                         } else {
-                            listOf(
-                                MaterialTheme.colorScheme.surfaceContainerHigh,
-                                MaterialTheme.colorScheme.surfaceContainer,
-                            )
+                            listOf(cs.surfaceContainerHigh, cs.surfaceContainer)
                         },
                     )
                 )
@@ -142,39 +138,26 @@ fun SurroundHighlightCard(
                             text = "沉浸环绕声",
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.Bold,
-                            color = if (enabled) SurroundGoldLight else MaterialTheme.colorScheme.onSurface,
+                            color = if (enabled) cs.onPrimaryContainer else cs.onSurface,
                         )
                         Box(
                             modifier = Modifier
                                 .clip(RoundedCornerShape(4.dp))
-                                .background(SurroundGoldPrimary.copy(alpha = 0.22f))
+                                .background(cs.primary.copy(alpha = if (enabled) 0.16f else 0.12f))
                                 .padding(horizontal = 5.dp, vertical = 1.dp),
                         ) {
                             Text(
                                 text = "听感升级",
                                 fontSize = 10.sp,
                                 fontWeight = FontWeight.SemiBold,
-                                color = SurroundGoldPrimary,
-                            )
-                        }
-                        Box(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(4.dp))
-                                .background(Color(0xFF16A34A).copy(alpha = 0.18f))
-                                .padding(horizontal = 5.dp, vertical = 1.dp),
-                        ) {
-                            Text(
-                                text = "免VIP通用",
-                                fontSize = 10.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = Color(0xFF22C55E),
+                                color = cs.primary,
                             )
                         }
                     }
                     Text(
                         text = "Surround Audio · 环绕音感 最高 5.1 声道",
                         style = MaterialTheme.typography.labelSmall,
-                        color = if (enabled) SurroundGoldLight.copy(alpha = 0.82f) else MaterialTheme.colorScheme.onSurfaceVariant,
+                        color = if (enabled) cs.onPrimaryContainer.copy(alpha = 0.80f) else cs.onSurfaceVariant,
                     )
                     Text(
                         text = if (enabled) {
@@ -183,7 +166,7 @@ fun SurroundHighlightCard(
                             "12 平台与本地歌曲实时 5.1 声场渲染（点此试听对比）"
                         },
                         style = MaterialTheme.typography.labelSmall,
-                        color = if (enabled) SurroundGoldPrimary else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.8f),
+                        color = if (enabled) cs.primary else cs.onSurfaceVariant.copy(alpha = 0.85f),
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
@@ -212,10 +195,12 @@ fun SurroundAudioBottomSheet(
     val enabled = settings.surroundEnabled
     val preset = settings.surroundPreset
     val strength = settings.normalizedSurroundStrength
+    val cs = MaterialTheme.colorScheme
+    val isDark = cs.surface.luminance() < 0.5f
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
-        containerColor = MaterialTheme.colorScheme.surface,
+        containerColor = cs.surface,
     ) {
         Column(
             modifier = Modifier
@@ -243,21 +228,21 @@ fun SurroundAudioBottomSheet(
                         Box(
                             modifier = Modifier
                                 .clip(RoundedCornerShape(5.dp))
-                                .background(SurroundGoldPrimary.copy(alpha = 0.2f))
+                                .background(cs.primaryContainer)
                                 .padding(horizontal = 6.dp, vertical = 2.dp),
                         ) {
                             Text(
                                 text = "听感升级",
                                 fontSize = 11.sp,
                                 fontWeight = FontWeight.Bold,
-                                color = SurroundGoldPrimary,
+                                color = cs.primary,
                             )
                         }
                     }
                     Text(
-                        text = "Surround Audio · 虚拟 5.1 声道实时声场引擎（免 VIP 全平台与本地通用）",
+                        text = "Surround Audio · 虚拟 5.1 声道实时声场引擎（全平台与本地通用）",
                         style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        color = cs.onSurfaceVariant,
                     )
                 }
                 TextButton(onClick = vm::resetSurroundAudio) {
@@ -267,26 +252,24 @@ fun SurroundAudioBottomSheet(
                 }
             }
 
-            // Golden 5.1 Orbital Soundstage Card + Live A/B Toggle
+            // Violet 5.1 Orbital Soundstage Card + Live A/B Toggle
+            val stageGradient = if (isDark) {
+                listOf(Color(0xFF2D1D4D), Color(0xFF1C1330))
+            } else {
+                listOf(Color(0xFFF3EAFF), Color(0xFFE9DBFF))
+            }
             Surface(
                 shape = RoundedCornerShape(18.dp),
-                color = SurroundGoldSurface,
+                color = Color.Transparent,
                 border = BorderStroke(
                     width = 1.dp,
-                    color = if (enabled) SurroundGoldPrimary.copy(alpha = 0.55f) else Color.White.copy(alpha = 0.10f),
+                    color = if (enabled) cs.primary.copy(alpha = 0.45f) else cs.outlineVariant,
                 ),
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 Column(
                     modifier = Modifier
-                        .background(
-                            Brush.verticalGradient(
-                                colors = listOf(
-                                    Color(0xFF251D11),
-                                    Color(0xFF14100A),
-                                ),
-                            )
-                        )
+                        .background(Brush.verticalGradient(colors = stageGradient))
                         .padding(16.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -294,7 +277,7 @@ fun SurroundAudioBottomSheet(
                     Text(
                         text = "实时分离中置人声、左前/右前器乐、左/右环绕空间与 .1 低音声道，锁定人声清晰结像并展开头外 3D 环绕声场。",
                         style = MaterialTheme.typography.bodySmall,
-                        color = SurroundGoldLight.copy(alpha = 0.82f),
+                        color = cs.onPrimaryContainer.copy(alpha = 0.84f),
                         lineHeight = 18.sp,
                     )
 
@@ -302,6 +285,10 @@ fun SurroundAudioBottomSheet(
                         enabled = enabled,
                         levels = runtime.levels,
                         strengthPercent = strength,
+                        primaryColor = cs.primary,
+                        accentColor = if (isDark) Color(0xFFB18CFF) else Color(0xFF8B5CF6),
+                        tertiaryColor = cs.tertiary,
+                        coreCenterColor = if (isDark) cs.onPrimaryContainer else Color(0xFFFAF5FF),
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(178.dp),
@@ -321,7 +308,8 @@ fun SurroundAudioBottomSheet(
                     Text(
                         text = pipelineLabel,
                         style = MaterialTheme.typography.labelSmall,
-                        color = if (enabled) SurroundGoldPrimary else Color.White.copy(alpha = 0.55f),
+                        fontWeight = if (enabled) FontWeight.Medium else FontWeight.Normal,
+                        color = if (enabled) cs.primary else cs.onSurfaceVariant,
                     )
 
                     // Seamless Live A/B Comparison Buttons ([标准] vs [沉浸环绕声])
@@ -333,8 +321,8 @@ fun SurroundAudioBottomSheet(
                             Button(
                                 onClick = { vm.setSurroundEnabled(false) },
                                 colors = ButtonDefaults.buttonColors(
-                                    containerColor = Color.White.copy(alpha = 0.18f),
-                                    contentColor = Color.White,
+                                    containerColor = cs.secondaryContainer,
+                                    contentColor = cs.onSecondaryContainer,
                                 ),
                                 shape = RoundedCornerShape(24.dp),
                                 modifier = Modifier.weight(1f),
@@ -346,18 +334,18 @@ fun SurroundAudioBottomSheet(
                         } else {
                             OutlinedButton(
                                 onClick = { vm.setSurroundEnabled(false) },
-                                border = BorderStroke(1.dp, Color.White.copy(alpha = 0.28f)),
+                                border = BorderStroke(1.dp, cs.primary.copy(alpha = 0.35f)),
                                 shape = RoundedCornerShape(24.dp),
                                 modifier = Modifier.weight(1f),
                             ) {
                                 Icon(
                                     Icons.Default.PlayArrow,
                                     contentDescription = null,
-                                    tint = Color.White.copy(alpha = 0.85f),
+                                    tint = cs.onPrimaryContainer,
                                     modifier = Modifier.size(16.dp),
                                 )
                                 Spacer(Modifier.width(4.dp))
-                                Text("切换标准对比", fontSize = 13.sp, color = Color.White.copy(alpha = 0.88f))
+                                Text("切换标准对比", fontSize = 13.sp, color = cs.onPrimaryContainer)
                             }
                         }
 
@@ -365,8 +353,8 @@ fun SurroundAudioBottomSheet(
                             Button(
                                 onClick = { vm.setSurroundEnabled(true) },
                                 colors = ButtonDefaults.buttonColors(
-                                    containerColor = SurroundGoldPrimary,
-                                    contentColor = Color(0xFF1A1307),
+                                    containerColor = cs.primary,
+                                    contentColor = cs.onPrimary,
                                 ),
                                 shape = RoundedCornerShape(24.dp),
                                 modifier = Modifier.weight(1f),
@@ -378,18 +366,18 @@ fun SurroundAudioBottomSheet(
                         } else {
                             OutlinedButton(
                                 onClick = { vm.setSurroundEnabled(true) },
-                                border = BorderStroke(1.2.dp, SurroundGoldPrimary),
+                                border = BorderStroke(1.2.dp, cs.primary),
                                 shape = RoundedCornerShape(24.dp),
                                 modifier = Modifier.weight(1f),
                             ) {
                                 Icon(
                                     Icons.Default.AutoAwesome,
                                     contentDescription = null,
-                                    tint = SurroundGoldPrimary,
+                                    tint = cs.primary,
                                     modifier = Modifier.size(16.dp),
                                 )
                                 Spacer(Modifier.width(6.dp))
-                                Text("开启沉浸环绕", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = SurroundGoldLight)
+                                Text("开启沉浸环绕", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = cs.primary)
                             }
                         }
                     }
@@ -409,13 +397,13 @@ fun SurroundAudioBottomSheet(
                             selected = selected,
                             onClick = { vm.selectSurroundPreset(item) },
                             colors = FilterChipDefaults.filterChipColors(
-                                selectedContainerColor = SurroundGoldPrimary.copy(alpha = 0.24f),
-                                selectedLabelColor = MaterialTheme.colorScheme.onSurface,
+                                selectedContainerColor = cs.primaryContainer,
+                                selectedLabelColor = cs.onPrimaryContainer,
                             ),
                             border = FilterChipDefaults.filterChipBorder(
                                 enabled = true,
                                 selected = selected,
-                                selectedBorderColor = SurroundGoldPrimary,
+                                selectedBorderColor = cs.primary,
                             ),
                             label = {
                                 Text(
@@ -430,7 +418,7 @@ fun SurroundAudioBottomSheet(
                 Text(
                     text = preset.subtitle,
                     style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    color = cs.onSurfaceVariant,
                 )
             }
 
@@ -450,7 +438,7 @@ fun SurroundAudioBottomSheet(
                         text = "${strength}%",
                         style = MaterialTheme.typography.labelLarge,
                         fontWeight = FontWeight.Bold,
-                        color = if (enabled) SurroundGoldPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
+                        color = if (enabled) cs.primary else cs.onSurfaceVariant,
                     )
                 }
                 Slider(
@@ -458,16 +446,16 @@ fun SurroundAudioBottomSheet(
                     onValueChange = { v -> vm.setSurroundStrength((v / 5f).roundToInt() * 5) },
                     valueRange = 0f..100f,
                     colors = SliderDefaults.colors(
-                        thumbColor = SurroundGoldPrimary,
-                        activeTrackColor = SurroundGoldPrimary,
+                        thumbColor = cs.primary,
+                        activeTrackColor = cs.primary,
                     ),
                 )
                 Row(modifier = Modifier.fillMaxWidth()) {
-                    Text("自然微宽", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text("自然微宽", style = MaterialTheme.typography.labelSmall, color = cs.onSurfaceVariant)
                     Spacer(Modifier.weight(1f))
-                    Text("标准 70%", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text("标准 70%", style = MaterialTheme.typography.labelSmall, color = cs.onSurfaceVariant)
                     Spacer(Modifier.weight(1f))
-                    Text("全景包裹", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text("全景包裹", style = MaterialTheme.typography.labelSmall, color = cs.onSurfaceVariant)
                 }
             }
 
@@ -485,7 +473,7 @@ fun SurroundAudioBottomSheet(
                     Text(
                         text = "FL · C · FR · SL · SR · LFE",
                         style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        color = cs.onSurfaceVariant,
                     )
                 }
                 val lv = if (enabled) runtime.levels else SurroundChannelLevels()
@@ -512,6 +500,9 @@ private fun ChannelMeterBar(
     enabled: Boolean,
     modifier: Modifier = Modifier,
 ) {
+    val cs = MaterialTheme.colorScheme
+    val isDark = cs.surface.luminance() < 0.5f
+    val topBarColor = if (isDark) cs.tertiary else Color(0xFF9B6DFF)
     val animatedLevel by animateFloatAsState(
         targetValue = if (enabled) level.coerceIn(0.04f, 1f) else 0.04f,
         animationSpec = tween(durationMillis = 120),
@@ -527,7 +518,7 @@ private fun ChannelMeterBar(
                 .width(16.dp)
                 .height(44.dp)
                 .clip(RoundedCornerShape(8.dp))
-                .background(MaterialTheme.colorScheme.surfaceContainerHighest),
+                .background(cs.surfaceContainerHighest),
             contentAlignment = Alignment.BottomCenter,
         ) {
             Box(
@@ -537,9 +528,14 @@ private fun ChannelMeterBar(
                     .clip(RoundedCornerShape(8.dp))
                     .background(
                         if (enabled) {
-                            Brush.verticalGradient(listOf(SurroundGoldLight, SurroundGoldPrimary))
+                            Brush.verticalGradient(listOf(topBarColor, cs.primary))
                         } else {
-                            Brush.verticalGradient(listOf(Color.Gray.copy(alpha = 0.35f), Color.Gray.copy(alpha = 0.25f)))
+                            Brush.verticalGradient(
+                                listOf(
+                                    cs.outlineVariant.copy(alpha = 0.65f),
+                                    cs.outlineVariant.copy(alpha = 0.45f),
+                                )
+                            )
                         }
                     ),
             )
@@ -547,7 +543,7 @@ private fun ChannelMeterBar(
         Text(
             text = label,
             fontSize = 10.sp,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            color = cs.onSurfaceVariant,
             maxLines = 1,
         )
     }
@@ -558,6 +554,10 @@ private fun SurroundSoundstageCanvas(
     enabled: Boolean,
     levels: SurroundChannelLevels,
     strengthPercent: Int,
+    primaryColor: Color,
+    accentColor: Color,
+    tertiaryColor: Color,
+    coreCenterColor: Color,
     modifier: Modifier = Modifier,
 ) {
     val infinite = rememberInfiniteTransition(label = "surround_orbit")
@@ -581,7 +581,7 @@ private fun SurroundSoundstageCanvas(
     )
 
     val activeGlow by animateFloatAsState(
-        targetValue = if (enabled) 1f else 0.25f,
+        targetValue = if (enabled) 1f else 0.30f,
         animationSpec = tween(320),
         label = "active_glow",
     )
@@ -592,12 +592,12 @@ private fun SurroundSoundstageCanvas(
         val maxR = (minOf(size.width, size.height) / 2f) * 0.88f
         val spread = 0.72f + 0.28f * (strengthPercent / 100f)
 
-        // Ambient golden radial nebula
+        // Ambient violet radial nebula
         drawCircle(
             brush = Brush.radialGradient(
                 colors = listOf(
-                    SurroundGoldPrimary.copy(alpha = 0.30f * activeGlow),
-                    SurroundGoldPrimary.copy(alpha = 0.10f * activeGlow),
+                    accentColor.copy(alpha = 0.28f * activeGlow),
+                    primaryColor.copy(alpha = 0.10f * activeGlow),
                     Color.Transparent,
                 ),
                 center = Offset(cx, cy),
@@ -610,24 +610,24 @@ private fun SurroundSoundstageCanvas(
         // Outer & middle acoustic soundstage rings
         val outerR = maxR * spread * (if (enabled) pulse else 1f)
         drawCircle(
-            color = SurroundGoldLight.copy(alpha = 0.22f * activeGlow + 0.08f),
+            color = primaryColor.copy(alpha = 0.26f * activeGlow + 0.10f),
             radius = outerR,
             center = Offset(cx, cy),
             style = Stroke(width = 1.4.dp.toPx()),
         )
         drawCircle(
-            color = SurroundGoldPrimary.copy(alpha = 0.32f * activeGlow + 0.08f),
+            color = accentColor.copy(alpha = 0.36f * activeGlow + 0.10f),
             radius = maxR * 0.62f,
             center = Offset(cx, cy),
             style = Stroke(width = 1.2.dp.toPx()),
         )
 
-        // Tilted planetary orbital ring (inspired by Surround Audio emblem)
+        // Tilted planetary orbital ring
         rotate(degrees = -18f + (if (enabled) sin(orbitAngle * PI / 180.0).toFloat() * 4f else 0f), pivot = Offset(cx, cy)) {
             val ovalW = outerR * 2.25f
             val ovalH = outerR * 0.72f
             drawOval(
-                color = SurroundGoldLight.copy(alpha = 0.36f * activeGlow + 0.06f),
+                color = primaryColor.copy(alpha = 0.42f * activeGlow + 0.08f),
                 topLeft = Offset(cx - ovalW / 2f, cy - ovalH / 2f),
                 size = Size(ovalW, ovalH),
                 style = Stroke(width = 1.5.dp.toPx()),
@@ -638,7 +638,7 @@ private fun SurroundSoundstageCanvas(
         val lfeEnergy = if (enabled) levels.lfe else 0f
         val lfeRadius = maxR * (0.34f + 0.16f * lfeEnergy)
         drawCircle(
-            color = SurroundGoldPrimary.copy(alpha = (0.18f + 0.32f * lfeEnergy) * activeGlow),
+            color = tertiaryColor.copy(alpha = (0.16f + 0.28f * lfeEnergy) * activeGlow),
             radius = lfeRadius,
             center = Offset(cx, cy),
         )
@@ -649,8 +649,9 @@ private fun SurroundSoundstageCanvas(
         drawCircle(
             brush = Brush.radialGradient(
                 colors = listOf(
-                    SurroundGoldLight.copy(alpha = 0.92f * activeGlow + 0.15f),
-                    SurroundGoldPrimary.copy(alpha = 0.72f * activeGlow + 0.12f),
+                    coreCenterColor.copy(alpha = 0.94f * activeGlow + 0.12f),
+                    accentColor.copy(alpha = 0.84f * activeGlow + 0.12f),
+                    primaryColor.copy(alpha = 0.78f * activeGlow + 0.12f),
                 ),
                 center = Offset(cx, cy),
                 radius = coreRadius,
@@ -674,12 +675,12 @@ private fun SurroundSoundstageCanvas(
             val ny = cy + (outerR * sin(rad)).toFloat()
             val nodeR = (node.baseRadiusDp.dp.toPx()) * (1f + 0.65f * node.energy)
             drawCircle(
-                color = SurroundGoldPrimary.copy(alpha = (0.24f + 0.45f * node.energy) * activeGlow),
+                color = accentColor.copy(alpha = (0.24f + 0.42f * node.energy) * activeGlow),
                 radius = nodeR * 1.9f,
                 center = Offset(nx, ny),
             )
             drawCircle(
-                color = SurroundGoldLight.copy(alpha = 0.55f * activeGlow + 0.25f),
+                color = primaryColor.copy(alpha = 0.68f * activeGlow + 0.22f),
                 radius = nodeR,
                 center = Offset(nx, ny),
             )

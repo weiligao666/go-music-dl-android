@@ -120,7 +120,6 @@ import com.gomusicdl.android.ui.AppViewModel
 import com.gomusicdl.android.ui.components.CoverArt
 import com.gomusicdl.android.ui.components.LyricsToolsBottomSheet
 import com.gomusicdl.android.ui.components.SourcePill
-import com.gomusicdl.android.ui.components.SurroundGoldPrimary
 import com.gomusicdl.android.ui.components.SurroundHighlightCard
 import com.gomusicdl.android.ui.components.TagPill
 import com.gomusicdl.android.ui.theme.CoverColors
@@ -834,8 +833,8 @@ fun NowPlayingFullScreen(
                             Text(
                                 text = "5.1环绕",
                                 fontSize = 12.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = if (settings.surroundEnabled) SurroundGoldPrimary else MaterialTheme.colorScheme.primary,
+                                fontWeight = if (settings.surroundEnabled) FontWeight.Bold else FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.primary,
                             )
                         }
                     }
@@ -843,10 +842,10 @@ fun NowPlayingFullScreen(
                         Icon(
                             Icons.Default.GraphicEq,
                             contentDescription = "均衡器与音效",
-                            tint = when {
-                                settings.surroundEnabled -> SurroundGoldPrimary
-                                settings.eqEnabled || settings.volumeLevelingEnabled -> MaterialTheme.colorScheme.primary
-                                else -> MaterialTheme.colorScheme.onSurfaceVariant
+                            tint = if (settings.surroundEnabled || settings.eqEnabled || settings.volumeLevelingEnabled) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
                             },
                         )
                     }

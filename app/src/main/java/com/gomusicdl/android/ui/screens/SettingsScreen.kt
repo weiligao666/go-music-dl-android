@@ -620,7 +620,7 @@ fun SettingsScreen(
                                         "沉浸环绕声已开启 · ${settings.surroundPreset.label}（强度 ${settings.normalizedSurroundStrength}%）"
                                     settings.eqEnabled ->
                                         "EQ 已开启 · ${settings.eqPreset.label}（重低音 ${settings.bassBoostStrength / 10}%）"
-                                    else -> "免 VIP 本地实时 5.1 沉浸环绕声、多段均衡器、音量均衡与淡入淡出"
+                                    else -> "本地实时 5.1 沉浸环绕声、多段均衡器、音量均衡与淡入淡出"
                                 },
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
