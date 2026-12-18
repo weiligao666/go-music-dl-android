@@ -29,7 +29,7 @@ import androidx.compose.material.icons.automirrored.filled.Login
 import androidx.compose.material.icons.automirrored.filled.Logout
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.AddToHomeScreen
+import androidx.compose.material.icons.automirrored.filled.AddToHomeScreen
 import androidx.compose.material.icons.filled.Cancel
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Clear
@@ -53,7 +53,7 @@ import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.QrCode2
-import androidx.compose.material.icons.filled.QueueMusic
+import androidx.compose.material.icons.automirrored.filled.QueueMusic
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material.icons.filled.SystemUpdate
@@ -99,6 +99,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import coil.compose.AsyncImage
 import com.gomusicdl.android.R
 import com.gomusicdl.android.data.AppAppearanceManager
+import com.gomusicdl.android.data.DiagnosticSummary
 import com.gomusicdl.android.model.AppIconPreset
 import com.gomusicdl.android.model.AppSettings
 import com.gomusicdl.android.model.AudioQuality
@@ -132,884 +133,6 @@ import com.gomusicdl.android.ui.components.SongRow
 import com.gomusicdl.android.ui.components.SourcePill
 import com.gomusicdl.android.ui.components.TagPill
 
-@Composable
-fun DownloadsScreen(
-    tasks: List<DownloadTask>,
-    vm: AppViewModel,
-) {
-    val activeCount = tasks.count { it.status.isActive }
-    val failedCount = tasks.count { it.status == DownloadStatus.FAILED || it.status == DownloadStatus.CANCELLED }
-    val doneCount = tasks.count { it.status.isPlayable }
-
-    Column(modifier = Modifier.fillMaxSize()) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 12.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Column(modifier = Modifier.weight(1f)) {
-                Text("下载管理", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
-                Text(
-                    text = if (tasks.isEmpty()) "支持后台流式下载、内嵌封面与歌词、断点历史保留"
-                    else "进行中 $activeCount · 已完成 $doneCount · 失败/取消 $failedCount",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-            if (failedCount > 0) {
-                TextButton(onClick = { vm.downloadManager.retryAllFailed() }) {
-                    Icon(Icons.Default.Refresh, null, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(3.dp))
-                    Text("重试失败", fontSize = 12.sp)
-                }
-            }
-            if (tasks.any { !it.status.isActive }) {
-                TextButton(onClick = { vm.downloadManager.clearFinished() }) {
-                    Icon(Icons.Default.DeleteSweep, null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text("清理记录", fontSize = 12.sp)
-                }
-            }
-        }
-        HorizontalDivider(thickness = 0.5.dp)
-
-        if (tasks.isEmpty()) {
-            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                Text("暂无下载任务，在搜索或歌单页点击下载即可添加", color = MaterialTheme.colorScheme.onSurfaceVariant)
-            }
-            return
-        }
-
-        LazyColumn(
-            contentPadding = PaddingValues(12.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-            modifier = Modifier.fillMaxSize(),
-        ) {
-            items(tasks, key = { it.id }) { task ->
-                DownloadTaskCard(task = task, vm = vm)
-            }
-        }
-    }
-}
-
-@Composable
-private fun DownloadTaskCard(task: DownloadTask, vm: AppViewModel) {
-    val active = task.status.isActive
-    Card(shape = RoundedCornerShape(14.dp), modifier = Modifier.fillMaxWidth()) {
-        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                CoverArt(url = task.song.cover, modifier = Modifier.size(44.dp), cornerRadius = 8)
-                Spacer(Modifier.width(10.dp))
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(task.song.name, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                        SourcePill(task.song.source)
-                        if (task.ext.isNotBlank()) TagPill(task.ext.uppercase(), MaterialTheme.colorScheme.secondary)
-                        Text(task.song.artist, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
-                    }
-                }
-                when {
-                    task.status.isPlayable -> {
-                        IconButton(onClick = {
-                            if (task.savedUri.isNotBlank()) {
-                                val localSong = task.song.copy(isLocal = true, localUri = task.savedUri, ext = task.ext)
-                                vm.playerController.playSong(localSong, listOf(localSong))
-                            }
-                        }) {
-                            Icon(Icons.Default.PlayArrow, contentDescription = "播放本地文件", tint = MaterialTheme.colorScheme.primary)
-                        }
-                        IconButton(onClick = { vm.downloadManager.removeTask(task.id) }) {
-                            Icon(Icons.Default.Delete, contentDescription = "移除记录", tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(18.dp))
-                        }
-                    }
-                    task.status == DownloadStatus.FAILED || task.status == DownloadStatus.CANCELLED -> {
-                        IconButton(onClick = { vm.downloadManager.retry(task.id) }) {
-                            Icon(Icons.Default.Refresh, contentDescription = "重试")
-                        }
-                        IconButton(onClick = { vm.downloadManager.removeTask(task.id) }) {
-                            Icon(Icons.Default.Delete, contentDescription = "移除记录", tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(18.dp))
-                        }
-                    }
-                    else -> {
-                        IconButton(onClick = { vm.downloadManager.cancel(task.id) }) {
-                            Icon(Icons.Default.Cancel, contentDescription = "取消")
-                        }
-                    }
-                }
-            }
-
-            if (active) {
-                LinearProgressIndicator(
-                    progress = { task.progress.coerceIn(0f, 1f) },
-                    modifier = Modifier.fillMaxWidth(),
-                )
-            }
-
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                val icon = when {
-                    task.status == DownloadStatus.COMPLETED || task.status == DownloadStatus.SKIPPED -> Icons.Default.CheckCircle
-                    task.status == DownloadStatus.FAILED -> Icons.Default.ErrorOutline
-                    else -> null
-                }
-                if (icon != null) {
-                    Icon(
-                        icon,
-                        null,
-                        tint = if (task.status == DownloadStatus.FAILED) MaterialTheme.colorScheme.error else Color(0xFF16A34A),
-                        modifier = Modifier.size(15.dp),
-                    )
-                    Spacer(Modifier.width(4.dp))
-                }
-                Text(
-                    text = "${task.status.label} · ${task.message}",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = if (task.status == DownloadStatus.FAILED) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 2,
-                )
-            }
-            if (task.warning.isNotBlank()) {
-                Text("提示：${task.warning}", style = MaterialTheme.typography.labelSmall, color = Color(0xFFD97706))
-            }
-        }
-    }
-}
-
-@Composable
-fun LibraryScreen(
-    ui: MainUiState,
-    playback: PlaybackUiState,
-    favorites: List<Song>,
-    recentPlayed: List<Song>,
-    collections: List<LocalCollection>,
-    listeningStats: ListeningStats,
-    cookies: Map<String, String>,
-    onWebLogin: (MusicSource) -> Unit,
-    onImportM3u8: () -> Unit,
-    vm: AppViewModel,
-) {
-    var showCreateDialog by remember { mutableStateOf(false) }
-    var newColName by remember { mutableStateOf("") }
-    var renamingCol by remember { mutableStateOf<LocalCollection?>(null) }
-    var renameColInput by remember { mutableStateOf("") }
-
-    renamingCol?.let { col ->
-        AlertDialog(
-            onDismissRequest = { renamingCol = null },
-            title = { Text("重命名歌单") },
-            text = {
-                OutlinedTextField(
-                    value = renameColInput,
-                    onValueChange = { renameColInput = it.take(40) },
-                    label = { Text("新歌单名称") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-            },
-            confirmButton = {
-                TextButton(
-                    enabled = renameColInput.isNotBlank(),
-                    onClick = {
-                        vm.renameLocalCollection(col.id, renameColInput)
-                        renamingCol = null
-                    },
-                ) { Text("保存") }
-            },
-            dismissButton = { TextButton(onClick = { renamingCol = null }) { Text("取消") } },
-        )
-    }
-
-    if (showCreateDialog) {
-        AlertDialog(
-            onDismissRequest = { showCreateDialog = false },
-            title = { Text("新建本地歌单") },
-            text = {
-                OutlinedTextField(
-                    value = newColName,
-                    onValueChange = { newColName = it },
-                    label = { Text("歌单名称") },
-                    singleLine = true,
-                )
-            },
-            confirmButton = {
-                TextButton(onClick = {
-                    if (newColName.isNotBlank()) {
-                        vm.repository.createCollection(newColName.trim())
-                        newColName = ""
-                        showCreateDialog = false
-                    }
-                }) { Text("创建") }
-            },
-            dismissButton = { TextButton(onClick = { showCreateDialog = false }) { Text("取消") } },
-        )
-    }
-
-    LazyColumn(
-        contentPadding = PaddingValues(14.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
-        modifier = Modifier.fillMaxSize(),
-    ) {
-        item {
-            Text("我的音乐库", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
-        }
-
-        // Listening Duration & 4-Platform Sync Summary Card
-        item {
-            ListeningDurationSummaryCard(
-                stats = listeningStats,
-                syncingSources = ui.syncingListenSources,
-                cookies = cookies,
-                onSyncAll = vm::syncAllFourPlatformListenStats,
-                onSyncSingle = { src -> vm.syncSinglePlatformListenStat(src) },
-                onSaveManual = { src, h, m -> vm.setManualPlatformListenDuration(src, h, m) },
-                onClearManual = { src -> vm.clearManualPlatformListenDuration(src) },
-                onTogglePlatformIncluded = { src, included -> vm.setPlatformListenIncluded(src, included) },
-                onToggleLocalIncluded = vm::setLocalListenIncluded,
-                onResetLocal = vm::resetLocalListenStats,
-                onWebLogin = onWebLogin,
-                onQrLogin = vm::startQrLogin,
-            )
-        }
-
-        // Quick cards: Favorites & Recent & Local
-        item {
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
-                Card(
-                    onClick = { vm.openFavorites() },
-                    modifier = Modifier.weight(1f),
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f)),
-                ) {
-                    Column(modifier = Modifier.padding(14.dp)) {
-                        Icon(Icons.Default.Favorite, null, tint = MaterialTheme.colorScheme.tertiary)
-                        Spacer(Modifier.height(8.dp))
-                        Text("我喜欢的音乐", fontWeight = FontWeight.Bold)
-                        Text("${favorites.size} 首", style = MaterialTheme.typography.bodySmall)
-                    }
-                }
-                Card(
-                    onClick = { vm.openRecentPlayed() },
-                    modifier = Modifier.weight(1f),
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.65f)),
-                ) {
-                    Column(modifier = Modifier.padding(14.dp)) {
-                        Icon(Icons.Default.History, null, tint = MaterialTheme.colorScheme.secondary)
-                        Spacer(Modifier.height(8.dp))
-                        Text("最近播放", fontWeight = FontWeight.Bold)
-                        Text("${recentPlayed.size} 首", style = MaterialTheme.typography.bodySmall)
-                    }
-                }
-            }
-        }
-
-        // Local Collections
-        item {
-            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-                Text("自建歌单 (${collections.size})", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-                Spacer(Modifier.weight(1f))
-                TextButton(onClick = onImportM3u8) {
-                    Icon(Icons.Default.FileDownload, null, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(2.dp))
-                    Text("导入M3U8", fontSize = 12.sp)
-                }
-                TextButton(onClick = { showCreateDialog = true }) {
-                    Icon(Icons.Default.Add, null, modifier = Modifier.size(18.dp))
-                    Text("新建歌单")
-                }
-            }
-        }
-        if (collections.isEmpty()) {
-            item {
-                Text("还没有自建歌单，可新建或在歌单详情页点击右上角一键导入", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            }
-        } else {
-            items(collections, key = { it.id }) { col ->
-                Card(
-                    onClick = { vm.openLocalCollection(col) },
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Row(
-                        modifier = Modifier.padding(12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        CoverArt(url = col.cover, modifier = Modifier.size(48.dp))
-                        Spacer(Modifier.width(12.dp))
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(col.name, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            Text("${col.trackCount} 首曲目", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        }
-                        IconButton(onClick = {
-                            renamingCol = col
-                            renameColInput = col.name
-                        }) {
-                            Icon(Icons.Default.Edit, contentDescription = "重命名歌单", tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(18.dp))
-                        }
-                        IconButton(onClick = { vm.repository.deleteCollection(col.id) }) {
-                            Icon(Icons.Default.Delete, contentDescription = "删除歌单", tint = MaterialTheme.colorScheme.onSurfaceVariant)
-                        }
-                    }
-                }
-            }
-        }
-
-        // Local Device Audio
-        item {
-            Spacer(Modifier.height(6.dp))
-            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-                Icon(Icons.Default.Folder, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(20.dp))
-                Spacer(Modifier.width(6.dp))
-                Text("本地音频 (${ui.localSongs.size})", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-                Spacer(Modifier.weight(1f))
-                if (ui.isScanningLocal) {
-                    CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
-                } else {
-                    TextButton(onClick = vm::scanLocalMusic) {
-                        Icon(Icons.Default.Refresh, null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("重新扫描")
-                    }
-                }
-            }
-        }
-
-        if (ui.localSongs.isEmpty()) {
-            item {
-                Text("未扫描到本地音频文件（授予音频读取权限或下载歌曲后刷新即可看到）", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            }
-        } else {
-            items(ui.localSongs, key = { it.uniqueKey }) { song ->
-                SongRow(
-                    song = song,
-                    isPlayingCurrent = playback.currentSong?.uniqueKey == song.uniqueKey,
-                    onClick = { vm.playerController.playSong(song, ui.localSongs) },
-                    onDownload = {},
-                    onPlayNext = { vm.playerController.addToQueueNext(song) },
-                    onToggleFavorite = { vm.repository.toggleFavorite(song) },
-                    onAddToCollection = { vm.openAddToCollection(song) },
-                )
-            }
-        }
-    }
-}
-
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-private fun ListeningDurationSummaryCard(
-    stats: ListeningStats,
-    syncingSources: Set<String>,
-    cookies: Map<String, String>,
-    onSyncAll: () -> Unit,
-    onSyncSingle: (MusicSource) -> Unit,
-    onSaveManual: (MusicSource, Long, Long) -> Unit,
-    onClearManual: (MusicSource) -> Unit,
-    onTogglePlatformIncluded: (MusicSource, Boolean) -> Unit,
-    onToggleLocalIncluded: (Boolean) -> Unit,
-    onResetLocal: () -> Unit,
-    onWebLogin: (MusicSource) -> Unit,
-    onQrLogin: (MusicSource) -> Unit,
-) {
-    var expanded by remember { mutableStateOf(false) }
-    var editingSource by remember { mutableStateOf<MusicSource?>(null) }
-    var showResetConfirm by remember { mutableStateOf(false) }
-
-    val todayKey = ListeningStats.dateKeyFor()
-    val todaySec = stats.todaySecondsFor(todayKey)
-    val grandTotalSec = stats.grandTotalSeconds
-    val daysHint = formatListenDurationDaysHint(grandTotalSec)
-    val isSyncingAll = ListeningStats.SYNCED_LISTEN_SOURCES.any { it.id in syncingSources }
-
-    editingSource?.let { src ->
-        val stat = stats.platforms[src.id] ?: PlatformListenStat(sourceId = src.id)
-        ManualListenDurationDialog(
-            source = src,
-            stat = stat,
-            onDismiss = { editingSource = null },
-            onSave = { h, m ->
-                onSaveManual(src, h, m)
-                editingSource = null
-            },
-            onClear = {
-                onClearManual(src)
-                editingSource = null
-            },
-        )
-    }
-
-    if (showResetConfirm) {
-        AlertDialog(
-            onDismissRequest = { showResetConfirm = false },
-            title = { Text("清空本机听歌时长？") },
-            text = { Text("仅清空 Go Music 本机累计与今日听歌记录，不会影响网易云、QQ、酷狗、酷我已同步或校准的时长。") },
-            confirmButton = {
-                TextButton(onClick = {
-                    onResetLocal()
-                    showResetConfirm = false
-                }) { Text("确认清空", color = MaterialTheme.colorScheme.error) }
-            },
-            dismissButton = {
-                TextButton(onClick = { showResetConfirm = false }) { Text("取消") }
-            },
-        )
-    }
-
-    Card(
-        shape = RoundedCornerShape(16.dp),
-        colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
-        ),
-        modifier = Modifier.fillMaxWidth(),
-    ) {
-        Column(
-            modifier = Modifier.padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            // Header row
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Icon(
-                    Icons.Default.Headphones,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.size(20.dp),
-                )
-                Spacer(Modifier.width(6.dp))
-                Column(modifier = Modifier.weight(1f)) {
-                    Text("全平台听歌时长", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-                    Text(
-                        "本机 + 网易云 / QQ / 酷狗 / 酷我 累加",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-                FilledTonalButton(
-                    onClick = onSyncAll,
-                    enabled = !isSyncingAll,
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                ) {
-                    if (isSyncingAll) {
-                        CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
-                        Spacer(Modifier.width(6.dp))
-                        Text("同步中", fontSize = 12.sp)
-                    } else {
-                        Icon(Icons.Default.Sync, null, modifier = Modifier.size(15.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("同步四平台", fontSize = 12.sp)
-                    }
-                }
-            }
-
-            // Hero total duration
-            Row(
-                verticalAlignment = Alignment.Bottom,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Text(
-                    text = formatListenDuration(grandTotalSec),
-                    style = MaterialTheme.typography.headlineSmall,
-                    fontWeight = FontWeight.Bold,
-                    color = MaterialTheme.colorScheme.primary,
-                )
-                if (daysHint.isNotBlank()) {
-                    Text(
-                        text = daysHint,
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(bottom = 3.dp),
-                    )
-                }
-            }
-
-            // Today + Local summary chips
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Surface(
-                    shape = RoundedCornerShape(10.dp),
-                    color = MaterialTheme.colorScheme.surface.copy(alpha = 0.8f),
-                    modifier = Modifier.weight(1f),
-                ) {
-                    Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)) {
-                        Text("今日听歌", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        Text(formatListenDuration(todaySec), style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
-                    }
-                }
-                Surface(
-                    shape = RoundedCornerShape(10.dp),
-                    color = MaterialTheme.colorScheme.surface.copy(alpha = 0.8f),
-                    modifier = Modifier.weight(1f),
-                ) {
-                    Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)) {
-                        Text("本机累计", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        Text(
-                            formatListenDuration(stats.localTotalSeconds),
-                            style = MaterialTheme.typography.bodyMedium,
-                            fontWeight = FontWeight.SemiBold,
-                        )
-                    }
-                }
-            }
-
-            // Compact 4-platform overview pills
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                ListeningStats.SYNCED_LISTEN_SOURCES.forEach { src ->
-                    val stat = stats.platforms[src.id] ?: PlatformListenStat(sourceId = src.id)
-                    Surface(
-                        onClick = { expanded = true },
-                        shape = RoundedCornerShape(10.dp),
-                        color = MaterialTheme.colorScheme.surface.copy(
-                            alpha = if (stat.includeInTotal) 0.85f else 0.45f,
-                        ),
-                        modifier = Modifier.weight(1f),
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 6.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                        ) {
-                            Text(
-                                text = src.shortName,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 1,
-                            )
-                            Text(
-                                text = if (stat.effectiveSeconds > 0L) formatListenDuration(stat.effectiveSeconds, compact = true) else "--",
-                                style = MaterialTheme.typography.labelMedium,
-                                fontWeight = FontWeight.SemiBold,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                    }
-                }
-            }
-
-            // Expand / collapse toggle
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(8.dp))
-                    .clickable { expanded = !expanded }
-                    .padding(vertical = 2.dp),
-                horizontalArrangement = Arrangement.Center,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    text = if (expanded) "收起四平台明细与校准" else "展开四平台明细与校准",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.primary,
-                )
-                Spacer(Modifier.width(4.dp))
-                Icon(
-                    imageVector = if (expanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.size(18.dp),
-                )
-            }
-
-            AnimatedVisibility(visible = expanded) {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    HorizontalDivider(thickness = 0.5.dp)
-
-                    // Local breakdown row
-                    Surface(
-                        shape = RoundedCornerShape(12.dp),
-                        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.85f),
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(10.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Checkbox(
-                                    checked = stats.includeLocalInTotal,
-                                    onCheckedChange = onToggleLocalIncluded,
-                                    modifier = Modifier.size(32.dp),
-                                )
-                                Spacer(Modifier.width(4.dp))
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text("Go Music 本机播放", fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.bodyMedium)
-                                    Text(
-                                        "仅在真实播放时自动累计（暂停/拖拽不计入）",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    )
-                                }
-                                Text(
-                                    formatListenDuration(stats.localTotalSeconds),
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    fontWeight = FontWeight.Bold,
-                                )
-                                if (stats.localTotalSeconds > 0L) {
-                                    IconButton(
-                                        onClick = { showResetConfirm = true },
-                                        modifier = Modifier.size(30.dp),
-                                    ) {
-                                        Icon(
-                                            Icons.Default.DeleteSweep,
-                                            contentDescription = "清空本机记录",
-                                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            modifier = Modifier.size(17.dp),
-                                        )
-                                    }
-                                }
-                            }
-                            if (stats.localBySourceSeconds.isNotEmpty()) {
-                                FlowRow(
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                    verticalArrangement = Arrangement.spacedBy(4.dp),
-                                ) {
-                                    stats.localBySourceSeconds.entries
-                                        .sortedByDescending { it.value }
-                                        .forEach { (srcId, sec) ->
-                                            val label = MusicSource.fromId(srcId)?.shortName ?: srcId
-                                            TagPill(
-                                                text = "$label ${formatListenDuration(sec, compact = true)}",
-                                                color = MaterialTheme.colorScheme.secondary,
-                                            )
-                                        }
-                                }
-                            }
-                        }
-                    }
-
-                    // Four platforms detail cards
-                    ListeningStats.SYNCED_LISTEN_SOURCES.forEach { src ->
-                        val stat = stats.platforms[src.id] ?: PlatformListenStat(sourceId = src.id)
-                        val isSyncing = src.id in syncingSources
-                        val hasCookie = !cookies[src.id].isNullOrBlank()
-                        PlatformListenStatRow(
-                            source = src,
-                            stat = stat,
-                            isSyncing = isSyncing,
-                            hasCookie = hasCookie,
-                            onToggleIncluded = { onTogglePlatformIncluded(src, it) },
-                            onSync = { onSyncSingle(src) },
-                            onEditManual = { editingSource = src },
-                            onWebLogin = { onWebLogin(src) },
-                            onQrLogin = { onQrLogin(src) },
-                        )
-                    }
-
-                    Text(
-                        text = "提示：网易云与酷狗支持登录态直拉云端累计时长；QQ 与酷我受平台接口限制若未能直拉，可点击「校准」填入官方 App 个人页时长参与累加。勾选左侧复选框可自由决定哪些来源计入总时长。",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun PlatformListenStatRow(
-    source: MusicSource,
-    stat: PlatformListenStat,
-    isSyncing: Boolean,
-    hasCookie: Boolean,
-    onToggleIncluded: (Boolean) -> Unit,
-    onSync: () -> Unit,
-    onEditManual: () -> Unit,
-    onWebLogin: () -> Unit,
-    onQrLogin: () -> Unit,
-) {
-    val badgeColor = when {
-        stat.isManualOverride -> Color(0xFF2563EB)
-        stat.status == PlatformListenSyncStatus.SYNCED -> Color(0xFF16A34A)
-        stat.status == PlatformListenSyncStatus.NEED_LOGIN -> Color(0xFFD97706)
-        stat.status == PlatformListenSyncStatus.ERROR -> MaterialTheme.colorScheme.error
-        else -> MaterialTheme.colorScheme.secondary
-    }
-    val badgeLabel = if (stat.isManualOverride) "手动校准" else stat.status.label
-
-    Surface(
-        shape = RoundedCornerShape(12.dp),
-        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.85f),
-        modifier = Modifier.fillMaxWidth(),
-    ) {
-        Column(
-            modifier = Modifier.padding(10.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Checkbox(
-                    checked = stat.includeInTotal,
-                    onCheckedChange = onToggleIncluded,
-                    modifier = Modifier.size(32.dp),
-                )
-                Spacer(Modifier.width(4.dp))
-                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        SourcePill(source.id)
-                        TagPill(badgeLabel, badgeColor)
-                        if (stat.levelText.isNotBlank()) {
-                            TagPill(stat.levelText, MaterialTheme.colorScheme.tertiary)
-                        }
-                    }
-                    val meta = buildList {
-                        if (stat.accountName.isNotBlank()) add(stat.accountName)
-                        if (stat.listenSongsCount > 0L) add("累计 ${stat.listenSongsCount} 首")
-                    }.joinToString(" · ")
-                    if (meta.isNotBlank()) {
-                        Text(
-                            meta,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                }
-                Text(
-                    text = if (stat.effectiveSeconds > 0L) formatListenDuration(stat.effectiveSeconds) else "0 分钟",
-                    style = MaterialTheme.typography.bodyMedium,
-                    fontWeight = FontWeight.Bold,
-                    color = if (stat.includeInTotal) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-
-            if (stat.message.isNotBlank()) {
-                Text(
-                    text = stat.message,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                OutlinedButton(
-                    onClick = onSync,
-                    enabled = !isSyncing,
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                    modifier = Modifier.height(32.dp),
-                ) {
-                    if (isSyncing) {
-                        CircularProgressIndicator(modifier = Modifier.size(12.dp), strokeWidth = 2.dp)
-                        Spacer(Modifier.width(4.dp))
-                        Text("同步中", fontSize = 11.sp)
-                    } else {
-                        Icon(Icons.Default.Refresh, null, modifier = Modifier.size(14.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("同步", fontSize = 11.sp)
-                    }
-                }
-                OutlinedButton(
-                    onClick = onEditManual,
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                    modifier = Modifier.height(32.dp),
-                ) {
-                    Icon(Icons.Default.Edit, null, modifier = Modifier.size(13.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text("校准", fontSize = 11.sp)
-                }
-                if (!hasCookie || stat.status == PlatformListenSyncStatus.NEED_LOGIN) {
-                    if (source == MusicSource.KUGOU) {
-                        TextButton(
-                            onClick = onQrLogin,
-                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                            modifier = Modifier.height(32.dp),
-                        ) {
-                            Icon(Icons.Default.QrCode2, null, modifier = Modifier.size(14.dp))
-                            Spacer(Modifier.width(3.dp))
-                            Text("扫码登录", fontSize = 11.sp)
-                        }
-                    } else {
-                        TextButton(
-                            onClick = onWebLogin,
-                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                            modifier = Modifier.height(32.dp),
-                        ) {
-                            Icon(Icons.AutoMirrored.Filled.Login, null, modifier = Modifier.size(14.dp))
-                            Spacer(Modifier.width(3.dp))
-                            Text("去登录", fontSize = 11.sp)
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun ManualListenDurationDialog(
-    source: MusicSource,
-    stat: PlatformListenStat,
-    onDismiss: () -> Unit,
-    onSave: (Long, Long) -> Unit,
-    onClear: () -> Unit,
-) {
-    val initSec = stat.effectiveSeconds
-    var hoursText by remember(source, initSec) { mutableStateOf((initSec / 3600L).toString()) }
-    var minutesText by remember(source, initSec) { mutableStateOf(((initSec % 3600L) / 60L).toString()) }
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("校准 ${source.displayName} 听歌时长") },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text(
-                    text = "可对照 ${source.displayName} 官方 App 个人主页的累计听歌时长填入（小时 + 分钟），保存后将直接参与全平台累加。",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                if (stat.syncedSeconds > 0L) {
-                    Text(
-                        text = "当前云端同步值：${formatListenDuration(stat.syncedSeconds)}",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.primary,
-                    )
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedTextField(
-                        value = hoursText,
-                        onValueChange = { s -> hoursText = s.filter { it.isDigit() }.take(6) },
-                        label = { Text("小时") },
-                        singleLine = true,
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                        modifier = Modifier.weight(1f),
-                    )
-                    OutlinedTextField(
-                        value = minutesText,
-                        onValueChange = { s -> minutesText = s.filter { it.isDigit() }.take(4) },
-                        label = { Text("分钟") },
-                        singleLine = true,
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                        modifier = Modifier.weight(1f),
-                    )
-                }
-            }
-        },
-        confirmButton = {
-            TextButton(onClick = {
-                val h = hoursText.toLongOrNull() ?: 0L
-                val m = minutesText.toLongOrNull() ?: 0L
-                onSave(h, m)
-            }) { Text("保存") }
-        },
-        dismissButton = {
-            Row {
-                if (stat.isManualOverride) {
-                    TextButton(onClick = onClear) { Text("恢复云端值") }
-                }
-                TextButton(onClick = onDismiss) { Text("取消") }
-            }
-        },
-    )
-}
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -1024,6 +147,7 @@ fun SettingsScreen(
     ignoringBatteryOptimizations: Boolean,
     activeLauncherIcon: AppIconPreset,
     updateState: AppUpdateUiState,
+    diagnosticSummary: DiagnosticSummary,
     onOpenLyricsPermission: (Boolean) -> Unit,
     onOpenBatterySettings: () -> Unit,
     onSetDesktopLyrics: (Boolean) -> Unit,
@@ -1185,7 +309,7 @@ fun SettingsScreen(
                             onClick = { vm.createCustomDesktopShortcut(appNameInput) },
                             modifier = Modifier.fillMaxWidth(),
                         ) {
-                            Icon(Icons.Default.AddToHomeScreen, contentDescription = null, modifier = Modifier.size(17.dp))
+                            Icon(Icons.AutoMirrored.Filled.AddToHomeScreen, contentDescription = null, modifier = Modifier.size(17.dp))
                             Spacer(Modifier.width(6.dp))
                             Text("一键生成「$previewAppName」桌面图标", maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
@@ -1973,7 +1097,7 @@ fun SettingsScreen(
                         onClick = onImportM3u8,
                         modifier = Modifier.fillMaxWidth(),
                     ) {
-                        Icon(Icons.Default.QueueMusic, null, modifier = Modifier.size(16.dp))
+                        Icon(Icons.AutoMirrored.Filled.QueueMusic, null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(6.dp))
                         Text("导入通用 .m3u8 歌单到自建歌单", fontSize = 12.sp)
                     }
@@ -2025,6 +1149,81 @@ fun SettingsScreen(
                                 label = { Text(chipLabel, fontSize = 11.sp) },
                                 modifier = Modifier.weight(1f),
                             )
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4.8 Diagnostic Blackbox & Crash Log Export
+        item {
+            val sizeLabel = remember(diagnosticSummary.totalBytes) {
+                when {
+                    diagnosticSummary.totalBytes <= 0L -> "0 KB"
+                    diagnosticSummary.totalBytes < 1024L -> "${diagnosticSummary.totalBytes} B"
+                    else -> String.format(Locale.ROOT, "%.1f KB", diagnosticSummary.totalBytes / 1024.0)
+                }
+            }
+            Card(shape = RoundedCornerShape(14.dp), modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(
+                            text = "运行诊断与崩溃日志",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.weight(1f),
+                        )
+                        if (diagnosticSummary.hasCrashLog) {
+                            TagPill("含崩溃记录", MaterialTheme.colorScheme.error)
+                        } else {
+                            TagPill("运行正常", Color(0xFF2E9E63))
+                        }
+                    }
+                    Text(
+                        text = buildString {
+                            append("当前记录 ${diagnosticSummary.entryCount} 条（磁盘占用 $sizeLabel，上限 384 KB 自动滚动覆盖）")
+                            if (diagnosticSummary.hasCrashLog && diagnosticSummary.lastCrashTimeText.isNotBlank()) {
+                                append(" · 上次异常：${diagnosticSummary.lastCrashTimeText}")
+                            }
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (diagnosticSummary.hasCrashLog) {
+                            MaterialTheme.colorScheme.error
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        },
+                    )
+                    Text(
+                        text = "自动记录播放状态流转、音频焦点抢占、桌面悬浮窗挂载与更新校验事件，导出时自动脱敏账号 Cookie、密码与签名参数。",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        FilledTonalButton(
+                            onClick = vm::openDiagnosticViewer,
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Text("查看日志", fontSize = 12.sp)
+                        }
+                        Button(
+                            onClick = vm::shareDiagnosticReport,
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Icon(Icons.Default.FileUpload, null, modifier = Modifier.size(15.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("导出分享", fontSize = 12.sp)
+                        }
+                        OutlinedButton(
+                            onClick = vm::clearDiagnosticLogs,
+                        ) {
+                            Text("清空", fontSize = 12.sp)
                         }
                     }
                 }

@@ -315,6 +315,7 @@ class DesktopLyricsService : Service() {
                     uiHandler.removeCallbacks(attachTimeout)
                     _overlayState.value = LyricsOverlayState.ATTACHED
                     GoMusicApp.instance.playerController.setDesktopLyricsHighFrequency(true)
+                    com.gomusicdl.android.data.DiagnosticLogger.info("DesktopLyrics", "Overlay window attached")
                 }
             }
 
@@ -322,6 +323,7 @@ class DesktopLyricsService : Service() {
                 if (rootContainer === view) {
                     _overlayState.value = LyricsOverlayState.DETACHED
                     GoMusicApp.instance.playerController.setDesktopLyricsHighFrequency(false)
+                    com.gomusicdl.android.data.DiagnosticLogger.info("DesktopLyrics", "Overlay window detached")
                     uiHandler.post { if (rootContainer === view) detachOverlayWindow() }
                 }
             }
@@ -457,6 +459,7 @@ class DesktopLyricsService : Service() {
 
     private fun failOverlay(reason: String) {
         Log.w("DesktopLyrics", reason)
+        com.gomusicdl.android.data.DiagnosticLogger.warn("DesktopLyrics", "Overlay failed: $reason")
         _overlayState.value = LyricsOverlayState.FAILED
         detachOverlayWindow()
         stopSelf()
@@ -524,6 +527,10 @@ class DesktopLyricsService : Service() {
     }
 
     override fun onDestroy() {
+        com.gomusicdl.android.data.DiagnosticLogger.info(
+            "DesktopLyrics",
+            "Service onDestroy (overlayState=${_overlayState.value})",
+        )
         runCatching { getSystemService(AppOpsManager::class.java).stopWatchingMode(overlayPermissionListener) }
         uiHandler.removeCallbacksAndMessages(null)
         collectJob?.cancel()

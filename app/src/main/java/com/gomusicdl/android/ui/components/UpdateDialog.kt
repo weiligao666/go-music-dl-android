@@ -436,3 +436,94 @@ fun AppUpdateDialog(
         }
     }
 }
+
+@Composable
+fun DiagnosticLogViewerDialog(
+    reportText: String,
+    onDismiss: () -> Unit,
+    onCopyAll: () -> Unit,
+    onShareFile: () -> Unit,
+    onClearLogs: () -> Unit,
+) {
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Surface(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp),
+            shape = RoundedCornerShape(22.dp),
+            color = MaterialTheme.colorScheme.surface,
+            tonalElevation = 6.dp,
+            shadowElevation = 14.dp,
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(18.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Text(
+                    text = "运行诊断与崩溃日志（已自动脱敏）",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold,
+                )
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerLow,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 200.dp, max = 380.dp),
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .padding(10.dp)
+                            .verticalScroll(rememberScrollState()),
+                    ) {
+                        Text(
+                            text = reportText.ifBlank { "(暂无诊断记录)" },
+                            style = MaterialTheme.typography.bodySmall.copy(
+                                fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace,
+                                fontSize = 11.sp,
+                                lineHeight = 16.sp,
+                            ),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    OutlinedButton(
+                        onClick = onClearLogs,
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Text("清空", fontSize = 12.sp)
+                    }
+                    FilledTonalButton(
+                        onClick = onCopyAll,
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Text("复制全部", fontSize = 12.sp)
+                    }
+                    Button(
+                        onClick = onShareFile,
+                        modifier = Modifier.weight(1.1f),
+                    ) {
+                        Text("导出分享", fontSize = 12.sp)
+                    }
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End,
+                ) {
+                    TextButton(onClick = onDismiss) {
+                        Text("关闭")
+                    }
+                }
+            }
+        }
+    }
+}

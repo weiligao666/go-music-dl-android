@@ -1,5 +1,6 @@
 package com.gomusicdl.android
 
+import com.gomusicdl.android.data.ApkArchiveInspection
 import com.gomusicdl.android.data.AppUpdater
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -108,5 +109,95 @@ class AppUpdaterTest {
         assertEquals("https://github.com/weiligao666/go-music-dl-android/releases/tag/v1.7.0", rel?.htmlUrl)
 
         assertNull(AppUpdater.parseReleaseRedirectLocation("https://github.com/weiligao666/go-music-dl-android/releases"))
+    }
+
+    @Test
+    fun validateApkAgainstInstalled_enforcesPackageSignerAndVersionNonDowngrade() {
+        val releaseCert = "cd5ab8bd70805b2d01feed8fd197591787cbd7ae44d63048296b211649fc5d00"
+        val debugOrAttackerCert = "1111111111111111111111111111111111111111111111111111111111111111"
+
+        // 1. Valid same-signer upgrade (supports colon-formatted / uppercase normalization too)
+        val validUpgrade = AppUpdater.validateApkAgainstInstalled(
+            archive = ApkArchiveInspection(
+                packageName = "com.gomusicdl.android",
+                versionCode = 24L,
+                versionName = "1.6.4",
+                signerSha256Digests = setOf("CD:5A:B8:BD:70:80:5B:2D:01:FE:ED:8F:D1:97:59:17:87:CB:D7:AE:44:D6:30:48:29:6B:21:16:49:FC:5D:00"),
+            ),
+            installedPackageName = "com.gomusicdl.android",
+            installedVersionCode = 23L,
+            installedSignerSha256Digests = setOf(releaseCert),
+        )
+        assertTrue(validUpgrade.isValid)
+
+        // 2. Corrupted / unparseable archive
+        val corrupted = AppUpdater.validateApkAgainstInstalled(
+            archive = null,
+            installedPackageName = "com.gomusicdl.android",
+            installedVersionCode = 23L,
+            installedSignerSha256Digests = setOf(releaseCert),
+        )
+        assertFalse(corrupted.isValid)
+        assertTrue(corrupted.errorMessage.contains("解析失败"))
+
+        // 3. Wrong package name
+        val wrongPkg = AppUpdater.validateApkAgainstInstalled(
+            archive = ApkArchiveInspection(
+                packageName = "com.evil.trojan",
+                versionCode = 24L,
+                versionName = "1.6.4",
+                signerSha256Digests = setOf(releaseCert),
+            ),
+            installedPackageName = "com.gomusicdl.android",
+            installedVersionCode = 23L,
+            installedSignerSha256Digests = setOf(releaseCert),
+        )
+        assertFalse(wrongPkg.isValid)
+        assertTrue(wrongPkg.errorMessage.contains("包名不匹配"))
+
+        // 4. Unsigned APK
+        val unsigned = AppUpdater.validateApkAgainstInstalled(
+            archive = ApkArchiveInspection(
+                packageName = "com.gomusicdl.android",
+                versionCode = 24L,
+                versionName = "1.6.4",
+                signerSha256Digests = emptySet(),
+            ),
+            installedPackageName = "com.gomusicdl.android",
+            installedVersionCode = 23L,
+            installedSignerSha256Digests = setOf(releaseCert),
+        )
+        assertFalse(unsigned.isValid)
+        assertTrue(unsigned.errorMessage.contains("缺少有效签名"))
+
+        // 5. Mismatched signing certificate (e.g. debug-signed or MITM-tampered APK)
+        val wrongSigner = AppUpdater.validateApkAgainstInstalled(
+            archive = ApkArchiveInspection(
+                packageName = "com.gomusicdl.android",
+                versionCode = 24L,
+                versionName = "1.6.4",
+                signerSha256Digests = setOf(debugOrAttackerCert),
+            ),
+            installedPackageName = "com.gomusicdl.android",
+            installedVersionCode = 23L,
+            installedSignerSha256Digests = setOf(releaseCert),
+        )
+        assertFalse(wrongSigner.isValid)
+        assertTrue(wrongSigner.errorMessage.contains("签名证书与当前版本不一致"))
+
+        // 6. Downgrade versionCode blocked
+        val downgrade = AppUpdater.validateApkAgainstInstalled(
+            archive = ApkArchiveInspection(
+                packageName = "com.gomusicdl.android",
+                versionCode = 20L,
+                versionName = "1.6.0",
+                signerSha256Digests = setOf(releaseCert),
+            ),
+            installedPackageName = "com.gomusicdl.android",
+            installedVersionCode = 23L,
+            installedSignerSha256Digests = setOf(releaseCert),
+        )
+        assertFalse(downgrade.isValid)
+        assertTrue(downgrade.errorMessage.contains("低于当前已安装版本"))
     }
 }

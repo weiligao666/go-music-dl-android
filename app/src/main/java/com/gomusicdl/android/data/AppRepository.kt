@@ -6,7 +6,6 @@ import com.gomusicdl.android.model.AppSettings
 import com.gomusicdl.android.model.AudioQuality
 import com.gomusicdl.android.model.DesktopLyricsCardStep
 import com.gomusicdl.android.model.DownloadDirMode
-import com.gomusicdl.android.model.DownloadStatus
 import com.gomusicdl.android.model.DownloadTask
 import com.gomusicdl.android.model.EqPreset
 import com.gomusicdl.android.model.ListeningStats
@@ -14,7 +13,6 @@ import com.gomusicdl.android.model.LocalCollection
 import com.gomusicdl.android.model.LyricOverride
 import com.gomusicdl.android.model.LyricSecondaryMode
 import com.gomusicdl.android.model.MusicSource
-import com.gomusicdl.android.model.PlayMode
 import com.gomusicdl.android.model.PlatformListenStat
 import com.gomusicdl.android.model.PlatformListenSyncStatus
 import com.gomusicdl.android.model.Playlist
@@ -30,41 +28,74 @@ import kotlinx.coroutines.flow.asStateFlow
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
 
 class AppRepository(private val context: Context) {
 
     private val prefs = context.getSharedPreferences("go_music_dl_prefs", Context.MODE_PRIVATE)
-    private val cookiePrefs = context.getSharedPreferences("go_music_dl_cookies", Context.MODE_PRIVATE)
-    private val dataDir: File by lazy { File(context.filesDir, "library").apply { mkdirs() } }
+    private val legacyCookiePrefs = context.getSharedPreferences("go_music_dl_cookies", Context.MODE_PRIVATE)
+    private val legacyDataDir: File by lazy { File(context.filesDir, "library") }
+
+    // Hardware-backed AndroidKeyStore AES-256-GCM vault (auto-migrates & scrubs legacy plaintext secrets)
+    private val credentialVault = CredentialVault(
+        context = context,
+        legacyCookiePrefs = legacyCookiePrefs,
+        legacyAppPrefs = prefs,
+    )
+
+    // WAL-mode SQLite relational database (auto-migrates legacy library/*.json on first boot)
+    private val database = LibraryDatabase(context).also { db ->
+        runCatching {
+            db.migrateFromLegacyJsonIfNeeded(
+                legacyDir = legacyDataDir,
+                savedPlaybackSongKey = prefs.getString("playback_position_song_key", null),
+                savedPlaybackPositionMs = if (prefs.contains("playback_position_ms")) {
+                    prefs.getLong("playback_position_ms", 0L)
+                } else {
+                    null
+                },
+            )
+        }.onFailure { err ->
+            DiagnosticLogger.error("AppRepository", "Legacy JSON -> SQLite migration failed", err)
+        }
+    }
+
+    // Dedicated single-thread FIFO persistence queue so mutations never perform disk I/O on the UI thread
+    private val dbWriteExecutor = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "GoMusicDbWriter").apply { isDaemon = true }
+    }
+
+    private val collectionSongsCache = ConcurrentHashMap<Long, List<Song>>()
 
     private val _settings = MutableStateFlow(loadSettings())
     val settings: StateFlow<AppSettings> = _settings.asStateFlow()
 
-    private val _cookies = MutableStateFlow(loadAllCookies())
+    private val _cookies = MutableStateFlow(credentialVault.loadAllCookies())
     val cookies: StateFlow<Map<String, String>> = _cookies.asStateFlow()
 
     private val _searchHistory = MutableStateFlow(loadSearchHistory())
     val searchHistory: StateFlow<List<String>> = _searchHistory.asStateFlow()
 
-    private val _favorites = MutableStateFlow(loadSongList("favorites.json"))
+    private val _favorites = MutableStateFlow(database.loadSongList(LibraryDatabase.LIST_FAVORITES))
     val favorites: StateFlow<List<Song>> = _favorites.asStateFlow()
 
-    private val _recentPlayed = MutableStateFlow(loadSongList("recent.json"))
+    private val _recentPlayed = MutableStateFlow(database.loadSongList(LibraryDatabase.LIST_RECENT))
     val recentPlayed: StateFlow<List<Song>> = _recentPlayed.asStateFlow()
 
-    private val _collections = MutableStateFlow(loadCollections())
+    private val _collections = MutableStateFlow(database.loadCollections())
     val collections: StateFlow<List<LocalCollection>> = _collections.asStateFlow()
 
-    private val _boundPlaylists = MutableStateFlow(loadBoundPlaylists())
+    private val _boundPlaylists = MutableStateFlow(database.loadBoundPlaylists())
     val boundPlaylists: StateFlow<List<Playlist>> = _boundPlaylists.asStateFlow()
 
     private val _listeningStats = MutableStateFlow(loadListeningStats())
     val listeningStats: StateFlow<ListeningStats> = _listeningStats.asStateFlow()
 
-    private val _lyricOffsets = MutableStateFlow(loadLyricOffsets())
+    private val _lyricOffsets = MutableStateFlow(database.loadLyricOffsets())
     val lyricOffsets: StateFlow<Map<String, Long>> = _lyricOffsets.asStateFlow()
 
-    private val _lyricOverrides = MutableStateFlow(loadLyricOverrides())
+    private val _lyricOverrides = MutableStateFlow(database.loadLyricOverrides())
     val lyricOverrides: StateFlow<Map<String, LyricOverride>> = _lyricOverrides.asStateFlow()
 
     private val _lastWebDavBackupMs = MutableStateFlow(prefs.getLong("last_webdav_backup_ms", 0L))
@@ -73,13 +104,27 @@ class AppRepository(private val context: Context) {
     @Volatile
     private var lastListeningSaveMs: Long = 0L
 
+    @Volatile
+    private var cachedDownloadHistory: List<DownloadTask>? = null
+
+    @Volatile
+    private var cachedPlaybackState: SavedPlaybackState? = null
+
+    private fun enqueueWrite(opName: String, task: () -> Unit) {
+        dbWriteExecutor.execute {
+            runCatching(task).onFailure { err ->
+                DiagnosticLogger.warn("AppRepository", "Async DB write failed ($opName)", err)
+            }
+        }
+    }
+
     fun updateSettings(transform: (AppSettings) -> AppSettings) {
         val previous = _settings.value
-        val candidate = normalizeSettingsRelations(previous, transform(previous))
+        val candidate = normalizeSettingsRelations(transform(previous))
         storeSettings(DesktopLyricsCycle.normalize(previous, candidate))
     }
 
-    private fun normalizeSettingsRelations(previous: AppSettings, updated: AppSettings): AppSettings {
+    private fun normalizeSettingsRelations(updated: AppSettings): AppSettings {
         return updated.copy(
             audioCacheMaxMb = updated.audioCacheMaxMb.coerceIn(128, 4096),
             bassBoostStrength = updated.bassBoostStrength.coerceIn(0, 1000),
@@ -94,7 +139,9 @@ class AppRepository(private val context: Context) {
 
     private fun storeSettings(updated: AppSettings) {
         _settings.value = updated
-        saveSettings(updated)
+        enqueueWrite("saveSettings") {
+            saveSettings(updated)
+        }
     }
 
     private fun loadSettings(): AppSettings {
@@ -109,7 +156,6 @@ class AppRepository(private val context: Context) {
         val lyricsCloseNext = lyricsEnabled && !lyricsLocked && prefs.getBoolean("desktop_lyrics_close_next", false)
         var desktopTwoLine = prefs.getBoolean("desktop_lyrics_show_trans", true)
         val desktopSecRaw = prefs.getString("desktop_lyrics_secondary_mode", null)
-        // One-time migration from v1.6.0 where selecting "仅原文" (off) unintentionally disabled two-line desktop lyrics.
         if (!prefs.getBoolean("desktop_lyrics_twoline_decoupled_v161", false)) {
             if (!desktopTwoLine && desktopSecRaw == LyricSecondaryMode.OFF.value) {
                 desktopTwoLine = true
@@ -128,6 +174,11 @@ class AppRepository(private val context: Context) {
             ?.mapNotNull { it.trim().toIntOrNull()?.coerceIn(-1200, 1200) }
             ?.takeIf { it.size == 5 }
             ?: eqPreset.bandLevelsMb
+
+        // Sensitive secrets are loaded exclusively from AndroidKeyStore AES-256-GCM CredentialVault
+        val encryptedWebDavPass = credentialVault.getSecret(CredentialVault.KEY_WEBDAV_PASSWORD)
+        val encryptedSodaToken = credentialVault.getSecret(CredentialVault.KEY_SODA_SIGNER_TOKEN)
+
         return AppSettings(
             defaultQuality = AudioQuality.normalize(prefs.getString("default_quality", "auto")),
             preferLocalDownloadedPlayback = prefs.getBoolean("prefer_local_downloaded", true),
@@ -173,11 +224,11 @@ class AppRepository(private val context: Context) {
                 enabled = prefs.getBoolean("webdav_enabled", false),
                 url = prefs.getString("webdav_url", "").orEmpty(),
                 username = prefs.getString("webdav_user", "").orEmpty(),
-                password = prefs.getString("webdav_pass", "").orEmpty(),
+                password = encryptedWebDavPass,
                 remoteDir = prefs.getString("webdav_dir", "music-dl").orEmpty().ifBlank { "music-dl" },
             ),
             sodaSignerUrl = prefs.getString("soda_signer_url", "").orEmpty(),
-            sodaSignerToken = prefs.getString("soda_signer_token", "").orEmpty(),
+            sodaSignerToken = encryptedSodaToken,
             selectedSearchSources = sources,
             autoCheckUpdates = prefs.getBoolean("auto_check_updates", true),
             ignoredUpdateVersion = prefs.getString("ignored_update_version", "").orEmpty(),
@@ -185,6 +236,10 @@ class AppRepository(private val context: Context) {
     }
 
     private fun saveSettings(s: AppSettings) {
+        // Persist sensitive secrets only inside AndroidKeyStore AES-256-GCM CredentialVault
+        credentialVault.setSecret(CredentialVault.KEY_WEBDAV_PASSWORD, s.webDav.password)
+        credentialVault.setSecret(CredentialVault.KEY_SODA_SIGNER_TOKEN, s.sodaSignerToken)
+
         prefs.edit()
             .putString("default_quality", s.defaultQuality.value)
             .putBoolean("prefer_local_downloaded", s.preferLocalDownloadedPlayback)
@@ -228,33 +283,25 @@ class AppRepository(private val context: Context) {
             .putBoolean("webdav_enabled", s.webDav.enabled)
             .putString("webdav_url", s.webDav.url)
             .putString("webdav_user", s.webDav.username)
-            .putString("webdav_pass", s.webDav.password)
+            .remove("webdav_pass")
             .putString("webdav_dir", s.webDav.remoteDir)
             .putString("soda_signer_url", s.sodaSignerUrl)
-            .putString("soda_signer_token", s.sodaSignerToken)
+            .remove("soda_signer_token")
             .putString("selected_sources", s.selectedSearchSources.joinToString(","))
             .putBoolean("auto_check_updates", s.autoCheckUpdates)
             .putString("ignored_update_version", s.ignoredUpdateVersion)
             .apply()
     }
 
-    private fun loadAllCookies(): Map<String, String> {
-        val map = linkedMapOf<String, String>()
-        MusicSource.onlineSources.forEach { src ->
-            val v = cookiePrefs.getString(src.id, "").orEmpty().trim()
-            if (v.isNotEmpty()) map[src.id] = v
-        }
-        return map
-    }
-
     fun setCookie(sourceId: String, cookie: String) {
         val cleaned = cookie.trim()
         if (cleaned.isEmpty()) {
-            cookiePrefs.edit().remove(sourceId).apply()
             _cookies.value = _cookies.value - sourceId
         } else {
-            cookiePrefs.edit().putString(sourceId, cleaned).apply()
             _cookies.value = _cookies.value + (sourceId to cleaned)
+        }
+        enqueueWrite("setCookie") {
+            credentialVault.setCookie(sourceId, cleaned)
         }
     }
 
@@ -263,30 +310,51 @@ class AppRepository(private val context: Context) {
         if (q.isEmpty()) return
         val next = (listOf(q) + _searchHistory.value.filterNot { it.equals(q, ignoreCase = true) }).take(20)
         _searchHistory.value = next
-        val arr = JSONArray()
-        next.forEach { arr.put(it) }
-        prefs.edit().putString("search_history", arr.toString()).apply()
+        persistSearchHistoryAsync(next)
     }
 
     fun clearSearchHistory() {
         _searchHistory.value = emptyList()
-        prefs.edit().remove("search_history").apply()
+        enqueueWrite("clearSearchHistory") {
+            database.deleteDocument(LibraryDatabase.DOC_SEARCH_HISTORY)
+            prefs.edit().remove("search_history").apply()
+        }
     }
 
     private fun loadSearchHistory(): List<String> {
-        val raw = prefs.getString("search_history", null) ?: return emptyList()
+        val raw = database.getDocument(LibraryDatabase.DOC_SEARCH_HISTORY)
+            ?: prefs.getString("search_history", null)
+            ?: return emptyList()
         return runCatching {
             val arr = JSONArray(raw)
             (0 until arr.length()).mapNotNull { arr.optString(it).takeIf { s -> s.isNotBlank() } }
         }.getOrDefault(emptyList())
     }
 
+    private fun persistSearchHistoryAsync(history: List<String>) {
+        enqueueWrite("saveSearchHistory") {
+            val arr = JSONArray()
+            history.forEach { arr.put(it) }
+            database.putDocument(LibraryDatabase.DOC_SEARCH_HISTORY, arr.toString())
+        }
+    }
+
+    // --- Favorites & Recent Played (Incremental SQLite WAL) ---
+
     fun toggleFavorite(song: Song): Boolean {
         val current = _favorites.value
         val exists = current.any { it.uniqueKey == song.uniqueKey }
-        val next = if (exists) current.filterNot { it.uniqueKey == song.uniqueKey } else listOf(song) + current
-        _favorites.value = next
-        saveSongList("favorites.json", next)
+        if (exists) {
+            _favorites.value = current.filterNot { it.uniqueKey == song.uniqueKey }
+            enqueueWrite("removeFavorite") {
+                database.removeSongs(LibraryDatabase.LIST_FAVORITES, listOf(song.uniqueKey))
+            }
+        } else {
+            _favorites.value = listOf(song) + current
+            enqueueWrite("addFavorite") {
+                database.prependSongs(LibraryDatabase.LIST_FAVORITES, listOf(song))
+            }
+        }
         return !exists
     }
 
@@ -298,12 +366,16 @@ class AppRepository(private val context: Context) {
     fun recordPlayed(song: Song) {
         val next = (listOf(song) + _recentPlayed.value.filterNot { it.uniqueKey == song.uniqueKey }).take(100)
         _recentPlayed.value = next
-        saveSongList("recent.json", next)
+        enqueueWrite("recordPlayed") {
+            database.prependSongs(LibraryDatabase.LIST_RECENT, listOf(song), maxCap = 100)
+        }
     }
 
     fun reorderFavorites(songs: List<Song>) {
         _favorites.value = songs
-        saveSongList("favorites.json", songs)
+        enqueueWrite("reorderFavorites") {
+            database.replaceSongList(LibraryDatabase.LIST_FAVORITES, songs)
+        }
     }
 
     fun addFavoritesBatch(songs: List<Song>): Int {
@@ -311,9 +383,10 @@ class AppRepository(private val context: Context) {
         val existingKeys = _favorites.value.mapTo(HashSet()) { it.uniqueKey }
         val toAdd = songs.filter { existingKeys.add(it.uniqueKey) }
         if (toAdd.isEmpty()) return 0
-        val next = toAdd + _favorites.value
-        _favorites.value = next
-        saveSongList("favorites.json", next)
+        _favorites.value = toAdd + _favorites.value
+        enqueueWrite("addFavoritesBatch") {
+            database.prependSongs(LibraryDatabase.LIST_FAVORITES, toAdd)
+        }
         return toAdd.size
     }
 
@@ -324,14 +397,19 @@ class AppRepository(private val context: Context) {
         val removed = prev.size - next.size
         if (removed > 0) {
             _favorites.value = next
-            saveSongList("favorites.json", next)
+            enqueueWrite("removeFavoritesBatch") {
+                database.removeSongs(LibraryDatabase.LIST_FAVORITES, songKeys)
+            }
         }
         return removed
     }
 
     fun reorderRecentPlayed(songs: List<Song>) {
-        _recentPlayed.value = songs
-        saveSongList("recent.json", songs)
+        val capped = songs.take(100)
+        _recentPlayed.value = capped
+        enqueueWrite("reorderRecentPlayed") {
+            database.replaceSongList(LibraryDatabase.LIST_RECENT, capped)
+        }
     }
 
     fun removeRecentPlayedBatch(songKeys: Set<String>): Int {
@@ -341,12 +419,14 @@ class AppRepository(private val context: Context) {
         val removed = prev.size - next.size
         if (removed > 0) {
             _recentPlayed.value = next
-            saveSongList("recent.json", next)
+            enqueueWrite("removeRecentPlayedBatch") {
+                database.removeSongs(LibraryDatabase.LIST_RECENT, songKeys)
+            }
         }
         return removed
     }
 
-    // --- Local Collections (自建歌单) ---
+    // --- Local Collections (自建歌单 — Relational SQLite with Cascade) ---
 
     fun createCollection(name: String, description: String = "", songs: List<Song> = emptyList()): LocalCollection {
         var id = System.currentTimeMillis()
@@ -359,41 +439,47 @@ class AppRepository(private val context: Context) {
             trackCount = songs.size,
             createdAt = id,
         )
-        saveSongList("col_$id.json", songs)
-        val next = listOf(col) + _collections.value
-        _collections.value = next
-        saveCollections(next)
+        collectionSongsCache[id] = songs
+        _collections.value = listOf(col) + _collections.value
+        enqueueWrite("createCollection") {
+            database.insertCollectionAtFront(col, songs)
+        }
         return col
     }
 
     fun renameCollection(collectionId: Long, newName: String, newDescription: String? = null): Boolean {
         val cleaned = newName.trim()
         if (cleaned.isEmpty()) return false
-        var changed = false
+        var updatedMeta: LocalCollection? = null
         val next = _collections.value.map { col ->
             if (col.id == collectionId) {
-                changed = true
                 col.copy(
                     name = cleaned,
                     description = newDescription?.trim() ?: col.description,
-                )
+                ).also { updatedMeta = it }
             } else col
         }
-        if (changed) {
-            _collections.value = next
-            saveCollections(next)
+        val target = updatedMeta ?: return false
+        _collections.value = next
+        enqueueWrite("renameCollection") {
+            database.updateCollectionMeta(target)
         }
-        return changed
+        return true
     }
 
     fun deleteCollection(collectionId: Long) {
-        File(dataDir, "col_$collectionId.json").delete()
-        val next = _collections.value.filterNot { it.id == collectionId }
-        _collections.value = next
-        saveCollections(next)
+        collectionSongsCache.remove(collectionId)
+        _collections.value = _collections.value.filterNot { it.id == collectionId }
+        enqueueWrite("deleteCollection") {
+            database.deleteCollection(collectionId)
+        }
     }
 
-    fun getCollectionSongs(collectionId: Long): List<Song> = loadSongList("col_$collectionId.json")
+    fun getCollectionSongs(collectionId: Long): List<Song> {
+        return collectionSongsCache.computeIfAbsent(collectionId) { id ->
+            database.loadCollectionSongs(id)
+        }
+    }
 
     fun addSongToCollection(collectionId: Long, song: Song) {
         addSongsToCollection(collectionId, listOf(song))
@@ -406,8 +492,7 @@ class AppRepository(private val context: Context) {
         val toAdd = songs.filter { existingKeys.add(it.uniqueKey) }
         if (toAdd.isEmpty()) return 0
         val nextSongs = toAdd + cur
-        saveSongList("col_$collectionId.json", nextSongs)
-        updateCollectionMeta(collectionId, nextSongs)
+        persistCollectionSongsAndMeta(collectionId, nextSongs)
         return toAdd.size
     }
 
@@ -421,73 +506,43 @@ class AppRepository(private val context: Context) {
         val nextSongs = cur.filterNot { it.uniqueKey in songKeys }
         val removed = cur.size - nextSongs.size
         if (removed > 0) {
-            saveSongList("col_$collectionId.json", nextSongs)
-            updateCollectionMeta(collectionId, nextSongs)
+            persistCollectionSongsAndMeta(collectionId, nextSongs)
         }
         return removed
     }
 
     fun reorderCollectionSongs(collectionId: Long, songs: List<Song>) {
-        saveSongList("col_$collectionId.json", songs)
-        updateCollectionMeta(collectionId, songs)
+        persistCollectionSongsAndMeta(collectionId, songs)
     }
 
-    private fun updateCollectionMeta(collectionId: Long, songs: List<Song>) {
+    private fun persistCollectionSongsAndMeta(collectionId: Long, songs: List<Song>) {
+        collectionSongsCache[collectionId] = songs
+        var updatedCol: LocalCollection? = null
         val next = _collections.value.map { col ->
             if (col.id == collectionId) {
                 col.copy(
                     trackCount = songs.size,
                     cover = col.cover.ifBlank { songs.firstOrNull()?.cover.orEmpty() },
-                )
+                ).also { updatedCol = it }
             } else col
         }
         _collections.value = next
-        saveCollections(next)
-    }
-
-    private fun loadCollections(): List<LocalCollection> {
-        val file = File(dataDir, "collections.json")
-        if (!file.exists()) return emptyList()
-        return runCatching {
-            val arr = JSONArray(file.readText())
-            (0 until arr.length()).mapNotNull { idx ->
-                val obj = arr.optJSONObject(idx) ?: return@mapNotNull null
-                LocalCollection(
-                    id = obj.optLong("id"),
-                    name = obj.optString("name"),
-                    description = obj.optString("description"),
-                    cover = obj.optString("cover"),
-                    trackCount = obj.optInt("trackCount"),
-                    createdAt = obj.optLong("createdAt"),
-                )
-            }
-        }.getOrDefault(emptyList())
-    }
-
-    private fun saveCollections(list: List<LocalCollection>) {
-        val arr = JSONArray()
-        list.forEach { c ->
-            arr.put(
-                JSONObject()
-                    .put("id", c.id)
-                    .put("name", c.name)
-                    .put("description", c.description)
-                    .put("cover", c.cover)
-                    .put("trackCount", c.trackCount)
-                    .put("createdAt", c.createdAt)
-            )
+        val meta = updatedCol ?: return
+        enqueueWrite("updateCollectionSongs") {
+            database.updateCollectionSongsAndMeta(meta, songs)
         }
-        File(dataDir, "collections.json").writeText(arr.toString())
     }
 
-    // --- Bound Platform Playlists (通过分享链接绑定的平台歌单) ---
+    // --- Bound Platform Playlists ---
 
     fun addBoundPlaylist(playlist: Playlist) {
         val marked = playlist.copy(extra = playlist.extra + ("bound" to "true"))
         val key = "${marked.source}::${marked.id}"
         val next = listOf(marked) + _boundPlaylists.value.filterNot { "${it.source}::${it.id}" == key }
         _boundPlaylists.value = next
-        saveBoundPlaylists(next)
+        enqueueWrite("addBoundPlaylist") {
+            database.prependBoundPlaylist(marked)
+        }
     }
 
     fun removeBoundPlaylist(sourceId: String, playlistId: String) {
@@ -495,7 +550,9 @@ class AppRepository(private val context: Context) {
         val next = _boundPlaylists.value.filterNot { "${it.source}::${it.id}" == key }
         if (next.size != _boundPlaylists.value.size) {
             _boundPlaylists.value = next
-            saveBoundPlaylists(next)
+            enqueueWrite("removeBoundPlaylist") {
+                database.deleteBoundPlaylist(key)
+            }
         }
     }
 
@@ -503,68 +560,13 @@ class AppRepository(private val context: Context) {
         val key = "${playlist.source}::${playlist.id}"
         if (_boundPlaylists.value.none { "${it.source}::${it.id}" == key }) return
         val marked = playlist.copy(extra = playlist.extra + ("bound" to "true"))
-        val next = _boundPlaylists.value.map { if ("${it.source}::${it.id}" == key) marked else it }
-        _boundPlaylists.value = next
-        saveBoundPlaylists(next)
-    }
-
-    private fun loadBoundPlaylists(): List<Playlist> {
-        val file = File(dataDir, "bound_playlists.json")
-        if (!file.exists()) return emptyList()
-        return runCatching {
-            val arr = JSONArray(file.readText())
-            (0 until arr.length()).mapNotNull { idx ->
-                val obj = arr.optJSONObject(idx) ?: return@mapNotNull null
-                val id = obj.optString("id").trim()
-                val src = obj.optString("source").trim()
-                if (id.isEmpty() || src.isEmpty()) return@mapNotNull null
-                val extraMap = mutableMapOf<String, String>("bound" to "true")
-                obj.optJSONObject("extra")?.let { ex ->
-                    for (k in ex.keys()) extraMap[k] = ex.optString(k)
-                }
-                Playlist(
-                    id = id,
-                    name = obj.optString("name"),
-                    cover = obj.optString("cover"),
-                    trackCount = obj.optInt("trackCount"),
-                    playCount = obj.optLong("playCount"),
-                    creator = obj.optString("creator"),
-                    description = obj.optString("description"),
-                    source = src,
-                    link = obj.optString("link"),
-                    isAlbum = obj.optBoolean("isAlbum", false),
-                    extra = extraMap,
-                )
-            }
-        }.getOrDefault(emptyList())
-    }
-
-    private fun saveBoundPlaylists(list: List<Playlist>) {
-        runCatching {
-            val arr = JSONArray()
-            list.forEach { p ->
-                val extraObj = JSONObject()
-                (p.extra + ("bound" to "true")).forEach { (k, v) -> extraObj.put(k, v) }
-                arr.put(
-                    JSONObject()
-                        .put("id", p.id)
-                        .put("name", p.name)
-                        .put("cover", p.cover)
-                        .put("trackCount", p.trackCount)
-                        .put("playCount", p.playCount)
-                        .put("creator", p.creator)
-                        .put("description", p.description)
-                        .put("source", p.source)
-                        .put("link", p.link)
-                        .put("isAlbum", p.isAlbum)
-                        .put("extra", extraObj)
-                )
-            }
-            File(dataDir, "bound_playlists.json").writeText(arr.toString())
+        _boundPlaylists.value = _boundPlaylists.value.map { if ("${it.source}::${it.id}" == key) marked else it }
+        enqueueWrite("updateBoundPlaylist") {
+            database.updateBoundPlaylist(marked)
         }
     }
 
-    // --- Listening Duration Stats (本机听歌时长 + 四平台同步累加) ---
+    // --- Listening Duration Stats ---
 
     @Synchronized
     fun addLocalListenSeconds(
@@ -574,7 +576,7 @@ class AppRepository(private val context: Context) {
         forcePersist: Boolean = false,
     ) {
         if (deltaSeconds <= 0L) {
-            if (forcePersist) saveListeningStats(_listeningStats.value)
+            if (forcePersist) saveListeningStatsAsync(_listeningStats.value)
             return
         }
         val dateKey = ListeningStats.dateKeyFor(nowMs)
@@ -582,14 +584,14 @@ class AppRepository(private val context: Context) {
         _listeningStats.value = next
         if (forcePersist || nowMs - lastListeningSaveMs >= 10_000L) {
             lastListeningSaveMs = nowMs
-            saveListeningStats(next)
+            saveListeningStatsAsync(next)
         }
     }
 
     @Synchronized
     fun flushListeningStats() {
         lastListeningSaveMs = System.currentTimeMillis()
-        saveListeningStats(_listeningStats.value)
+        saveListeningStatsAsync(_listeningStats.value)
     }
 
     @Synchronized
@@ -597,7 +599,7 @@ class AppRepository(private val context: Context) {
         val next = _listeningStats.value.withPlatformStat(stat)
         _listeningStats.value = next
         lastListeningSaveMs = System.currentTimeMillis()
-        saveListeningStats(next)
+        saveListeningStatsAsync(next)
     }
 
     @Synchronized
@@ -605,7 +607,7 @@ class AppRepository(private val context: Context) {
         val next = _listeningStats.value.withManualPlatformSeconds(sourceId, manualSeconds)
         _listeningStats.value = next
         lastListeningSaveMs = System.currentTimeMillis()
-        saveListeningStats(next)
+        saveListeningStatsAsync(next)
     }
 
     @Synchronized
@@ -613,7 +615,7 @@ class AppRepository(private val context: Context) {
         val next = _listeningStats.value.withPlatformIncluded(sourceId, included)
         _listeningStats.value = next
         lastListeningSaveMs = System.currentTimeMillis()
-        saveListeningStats(next)
+        saveListeningStatsAsync(next)
     }
 
     @Synchronized
@@ -621,7 +623,7 @@ class AppRepository(private val context: Context) {
         val next = _listeningStats.value.copy(includeLocalInTotal = included)
         _listeningStats.value = next
         lastListeningSaveMs = System.currentTimeMillis()
-        saveListeningStats(next)
+        saveListeningStatsAsync(next)
     }
 
     @Synchronized
@@ -634,28 +636,22 @@ class AppRepository(private val context: Context) {
         )
         _listeningStats.value = next
         lastListeningSaveMs = System.currentTimeMillis()
-        saveListeningStats(next)
+        saveListeningStatsAsync(next)
     }
 
     private fun loadListeningStats(): ListeningStats {
-        val file = File(dataDir, "listening_stats.json")
-        if (!file.exists()) return ListeningStats()
+        val raw = database.getDocument(LibraryDatabase.DOC_LISTENING_STATS) ?: return ListeningStats()
         return runCatching {
-            jsonToListeningStats(JSONObject(file.readText()))
+            jsonToListeningStats(JSONObject(raw))
         }.getOrDefault(ListeningStats())
     }
 
-    @Synchronized
-    private fun saveListeningStats(stats: ListeningStats) {
-        runCatching {
-            val root = listeningStatsToJson(stats)
-            val tmp = File(dataDir, "listening_stats.json.tmp")
-            val target = File(dataDir, "listening_stats.json")
-            tmp.writeText(root.toString())
-            if (!tmp.renameTo(target)) {
-                target.writeText(root.toString())
-                tmp.delete()
-            }
+    private fun saveListeningStatsAsync(stats: ListeningStats) {
+        enqueueWrite("saveListeningStats") {
+            database.putDocument(
+                LibraryDatabase.DOC_LISTENING_STATS,
+                listeningStatsToJson(stats).toString(),
+            )
         }
     }
 
@@ -679,7 +675,9 @@ class AppRepository(private val context: Context) {
             }
         }
         _lyricOffsets.value = next
-        saveLyricOffsets(next)
+        enqueueWrite("setLyricOffsetMs") {
+            database.upsertLyricOffset(songKey, clamped, maxCap = 500)
+        }
     }
 
     fun replaceLyricOffsets(map: Map<String, Long>) {
@@ -689,34 +687,8 @@ class AppRepository(private val context: Context) {
             if (k.isNotBlank() && c != 0L) cleaned[k] = c
         }
         _lyricOffsets.value = cleaned
-        saveLyricOffsets(cleaned)
-    }
-
-    private fun loadLyricOffsets(): Map<String, Long> {
-        val file = File(dataDir, "lyric_offsets.json")
-        if (!file.exists()) return emptyMap()
-        return runCatching {
-            val obj = JSONObject(file.readText())
-            val out = LinkedHashMap<String, Long>()
-            for (k in obj.keys()) {
-                val v = obj.optLong(k, 0L).coerceIn(-30_000L, 30_000L)
-                if (k.isNotBlank() && v != 0L) out[k] = v
-            }
-            out
-        }.getOrDefault(emptyMap())
-    }
-
-    private fun saveLyricOffsets(map: Map<String, Long>) {
-        runCatching {
-            val obj = JSONObject()
-            map.forEach { (k, v) -> if (v != 0L) obj.put(k, v) }
-            val tmp = File(dataDir, "lyric_offsets.json.tmp")
-            val target = File(dataDir, "lyric_offsets.json")
-            tmp.writeText(obj.toString())
-            if (!tmp.renameTo(target)) {
-                target.writeText(obj.toString())
-                tmp.delete()
-            }
+        enqueueWrite("replaceLyricOffsets") {
+            database.replaceLyricOffsets(cleaned)
         }
     }
 
@@ -725,15 +697,18 @@ class AppRepository(private val context: Context) {
     @Synchronized
     fun setLyricOverride(songKey: String, targetSong: Song) {
         if (songKey.isBlank()) return
+        val entry = LyricOverride(targetSong = targetSong, updatedAtMs = System.currentTimeMillis())
         val next = LinkedHashMap(_lyricOverrides.value)
         next.remove(songKey)
-        next[songKey] = LyricOverride(targetSong = targetSong, updatedAtMs = System.currentTimeMillis())
+        next[songKey] = entry
         while (next.size > 300) {
             val eldest = next.keys.firstOrNull() ?: break
             next.remove(eldest)
         }
         _lyricOverrides.value = next
-        saveLyricOverrides(next)
+        enqueueWrite("setLyricOverride") {
+            database.upsertLyricOverride(songKey, entry, maxCap = 300)
+        }
     }
 
     @Synchronized
@@ -742,52 +717,17 @@ class AppRepository(private val context: Context) {
         val next = LinkedHashMap(_lyricOverrides.value)
         next.remove(songKey)
         _lyricOverrides.value = next
-        saveLyricOverrides(next)
+        enqueueWrite("clearLyricOverride") {
+            database.deleteLyricOverride(songKey)
+        }
     }
 
     fun replaceLyricOverrides(map: Map<String, LyricOverride>) {
         val cleaned = LinkedHashMap<String, LyricOverride>()
         map.forEach { (k, v) -> if (k.isNotBlank()) cleaned[k] = v }
         _lyricOverrides.value = cleaned
-        saveLyricOverrides(cleaned)
-    }
-
-    private fun loadLyricOverrides(): Map<String, LyricOverride> {
-        val file = File(dataDir, "lyric_overrides.json")
-        if (!file.exists()) return emptyMap()
-        return runCatching {
-            val obj = JSONObject(file.readText())
-            val out = LinkedHashMap<String, LyricOverride>()
-            for (k in obj.keys()) {
-                val item = obj.optJSONObject(k) ?: continue
-                val songObj = item.optJSONObject("targetSong") ?: continue
-                out[k] = LyricOverride(
-                    targetSong = jsonToSong(songObj),
-                    updatedAtMs = item.optLong("updatedAtMs", 0L),
-                )
-            }
-            out
-        }.getOrDefault(emptyMap())
-    }
-
-    private fun saveLyricOverrides(map: Map<String, LyricOverride>) {
-        runCatching {
-            val obj = JSONObject()
-            map.forEach { (k, v) ->
-                obj.put(
-                    k,
-                    JSONObject()
-                        .put("targetSong", songToJson(v.targetSong))
-                        .put("updatedAtMs", v.updatedAtMs)
-                )
-            }
-            val tmp = File(dataDir, "lyric_overrides.json.tmp")
-            val target = File(dataDir, "lyric_overrides.json")
-            tmp.writeText(obj.toString())
-            if (!tmp.renameTo(target)) {
-                target.writeText(obj.toString())
-                tmp.delete()
-            }
+        enqueueWrite("replaceLyricOverrides") {
+            database.replaceLyricOverrides(cleaned)
         }
     }
 
@@ -795,56 +735,61 @@ class AppRepository(private val context: Context) {
 
     fun setLastWebDavBackupMs(ms: Long) {
         _lastWebDavBackupMs.value = ms
-        prefs.edit().putLong("last_webdav_backup_ms", ms).apply()
+        enqueueWrite("setLastWebDavBackupMs") {
+            prefs.edit().putLong("last_webdav_backup_ms", ms).apply()
+        }
     }
 
     fun replaceFavorites(songs: List<Song>) {
         _favorites.value = songs
-        saveSongList("favorites.json", songs)
+        enqueueWrite("replaceFavorites") {
+            database.replaceSongList(LibraryDatabase.LIST_FAVORITES, songs)
+        }
     }
 
     fun replaceRecentPlayed(songs: List<Song>) {
         val capped = songs.take(100)
         _recentPlayed.value = capped
-        saveSongList("recent.json", capped)
+        enqueueWrite("replaceRecentPlayed") {
+            database.replaceSongList(LibraryDatabase.LIST_RECENT, capped)
+        }
     }
 
     fun replaceCollections(items: List<Pair<LocalCollection, List<Song>>>) {
-        val oldIds = _collections.value.map { it.id }.toSet()
-        val newIds = items.map { it.first.id }.toSet()
-        (oldIds - newIds).forEach { removedId ->
-            File(dataDir, "col_$removedId.json").delete()
-        }
-        val metas = items.map { (col, songs) ->
-            saveSongList("col_${col.id}.json", songs)
-            col.copy(
+        collectionSongsCache.clear()
+        val normalized = items.map { (col, songs) ->
+            val fixed = col.copy(
                 trackCount = songs.size,
                 cover = col.cover.ifBlank { songs.firstOrNull()?.cover.orEmpty() },
             )
+            collectionSongsCache[fixed.id] = songs
+            fixed to songs
         }
-        _collections.value = metas
-        saveCollections(metas)
+        _collections.value = normalized.map { it.first }
+        enqueueWrite("replaceCollections") {
+            database.replaceAllCollections(normalized)
+        }
     }
 
     fun replaceBoundPlaylists(list: List<Playlist>) {
         val marked = list.map { it.copy(extra = it.extra + ("bound" to "true")) }
         _boundPlaylists.value = marked
-        saveBoundPlaylists(marked)
+        enqueueWrite("replaceBoundPlaylists") {
+            database.replaceBoundPlaylists(marked)
+        }
     }
 
     @Synchronized
     fun replaceListeningStats(stats: ListeningStats) {
         _listeningStats.value = stats
         lastListeningSaveMs = System.currentTimeMillis()
-        saveListeningStats(stats)
+        saveListeningStatsAsync(stats)
     }
 
     fun replaceSearchHistory(history: List<String>) {
         val cleaned = history.map { it.trim() }.filter { it.isNotEmpty() }.distinct().take(20)
         _searchHistory.value = cleaned
-        val arr = JSONArray()
-        cleaned.forEach { arr.put(it) }
-        prefs.edit().putString("search_history", arr.toString()).apply()
+        persistSearchHistoryAsync(cleaned)
     }
 
     fun applyRestoredSettings(restored: AppSettings) {
@@ -853,167 +798,90 @@ class AppRepository(private val context: Context) {
 
     fun applyRestoredCookies(restored: Map<String, String>, overwrite: Boolean) {
         if (restored.isEmpty()) return
-        val editor = cookiePrefs.edit()
         val next = _cookies.value.toMutableMap()
+        val delta = linkedMapOf<String, String>()
         restored.forEach { (srcId, cookie) ->
             val cleaned = cookie.trim()
             if (cleaned.isNotEmpty() && (overwrite || next[srcId].isNullOrBlank())) {
-                editor.putString(srcId, cleaned)
                 next[srcId] = cleaned
+                delta[srcId] = cleaned
             }
         }
-        editor.apply()
+        if (delta.isEmpty()) return
         _cookies.value = next
-    }
-
-    private fun loadSongList(filename: String): List<Song> {
-        val file = File(dataDir, filename)
-        if (!file.exists()) return emptyList()
-        return runCatching {
-            val arr = JSONArray(file.readText())
-            (0 until arr.length()).mapNotNull { idx -> arr.optJSONObject(idx)?.let(::jsonToSong) }
-        }.getOrDefault(emptyList())
-    }
-
-    private fun saveSongList(filename: String, songs: List<Song>) {
-        val arr = JSONArray()
-        songs.forEach { arr.put(songToJson(it)) }
-        File(dataDir, filename).writeText(arr.toString())
+        enqueueWrite("applyRestoredCookies") {
+            credentialVault.setCookiesBatch(delta)
+        }
     }
 
     // --- Persistent Download History ---
 
     fun loadDownloadHistory(): List<DownloadTask> {
-        val file = File(dataDir, "downloads.json")
-        if (!file.exists()) return emptyList()
-        return runCatching {
-            val arr = JSONArray(file.readText())
-            (0 until arr.length()).mapNotNull { idx ->
-                val obj = arr.optJSONObject(idx) ?: return@mapNotNull null
-                val songObj = obj.optJSONObject("song") ?: return@mapNotNull null
-                val rawStatus = runCatching { DownloadStatus.valueOf(obj.optString("status")) }
-                    .getOrDefault(DownloadStatus.CANCELLED)
-                val restoredStatus = if (rawStatus.isActive) DownloadStatus.CANCELLED else rawStatus
-                val restoredMsg = if (rawStatus.isActive) {
-                    "上次下载未完成，可点击重试"
-                } else {
-                    obj.optString("message")
-                }
-                DownloadTask(
-                    id = obj.optString("id"),
-                    song = jsonToSong(songObj),
-                    requestedQuality = obj.optString("requestedQuality", "auto"),
-                    status = restoredStatus,
-                    progress = if (restoredStatus.isPlayable) 1f else 0f,
-                    bytesDownloaded = obj.optLong("bytesDownloaded"),
-                    totalBytes = obj.optLong("totalBytes"),
-                    savedPath = obj.optString("savedPath"),
-                    savedUri = obj.optString("savedUri"),
-                    lyricPath = obj.optString("lyricPath"),
-                    ext = obj.optString("ext"),
-                    message = restoredMsg,
-                    warning = obj.optString("warning"),
-                    createdAt = obj.optLong("createdAt"),
-                )
-            }
-        }.getOrDefault(emptyList())
+        cachedDownloadHistory?.let { return it }
+        return database.loadDownloadHistory().also { cachedDownloadHistory = it }
     }
 
     @Synchronized
     fun saveDownloadHistory(tasks: List<DownloadTask>) {
-        runCatching {
-            val arr = JSONArray()
-            tasks.take(200).forEach { t ->
-                arr.put(
-                    JSONObject()
-                        .put("id", t.id)
-                        .put("song", songToJson(t.song))
-                        .put("requestedQuality", t.requestedQuality)
-                        .put("status", t.status.name)
-                        .put("bytesDownloaded", t.bytesDownloaded)
-                        .put("totalBytes", t.totalBytes)
-                        .put("savedPath", t.savedPath)
-                        .put("savedUri", t.savedUri)
-                        .put("lyricPath", t.lyricPath)
-                        .put("ext", t.ext)
-                        .put("message", t.message)
-                        .put("warning", t.warning)
-                        .put("createdAt", t.createdAt)
-                )
-            }
-            val tmp = File(dataDir, "downloads.json.tmp")
-            val dst = File(dataDir, "downloads.json")
-            tmp.writeText(arr.toString())
-            if (!tmp.renameTo(dst)) {
-                dst.writeText(arr.toString())
-                tmp.delete()
-            }
+        val snapshot = tasks.take(200)
+        cachedDownloadHistory = snapshot
+        enqueueWrite("saveDownloadHistory") {
+            database.replaceDownloadHistory(snapshot)
         }
     }
 
     // --- Persistent Playback Queue & Position Resume ---
 
     fun loadPlaybackState(): SavedPlaybackState {
-        val file = File(dataDir, "playback_state.json")
-        if (!file.exists()) return SavedPlaybackState()
+        cachedPlaybackState?.let { return it }
+        val raw = database.getDocument(LibraryDatabase.DOC_PLAYBACK_STATE) ?: return SavedPlaybackState()
         return runCatching {
-            val obj = JSONObject(file.readText())
-            val qArr = obj.optJSONArray("queue") ?: JSONArray()
-            val queue = (0 until qArr.length()).mapNotNull { idx -> qArr.optJSONObject(idx)?.let(::jsonToSong) }
-            val idx = obj.optInt("currentIndex", -1).let { if (it in queue.indices) it else if (queue.isNotEmpty()) 0 else -1 }
-            val currentKey = queue.getOrNull(idx)?.uniqueKey
-            val jsonPos = obj.optLong("positionMs", 0L).coerceAtLeast(0L)
-            val pos = if (currentKey != null && prefs.getString("playback_position_song_key", null) == currentKey) {
-                prefs.getLong("playback_position_ms", jsonPos).coerceAtLeast(0L)
-            } else {
-                jsonPos
-            }
-            val mode = runCatching { PlayMode.valueOf(obj.optString("playMode", PlayMode.ORDER.name)) }
-                .getOrDefault(PlayMode.ORDER)
-            val speed = obj.optDouble("playbackSpeed", 1.0).toFloat().coerceIn(0.5f, 2.0f)
-            SavedPlaybackState(
-                queue = queue,
-                currentIndex = idx,
-                positionMs = pos,
-                playMode = mode,
-                playbackSpeed = speed,
+            LibraryDatabase.jsonToPlaybackState(
+                obj = JSONObject(raw),
+                savedSongKey = prefs.getString("playback_position_song_key", null),
+                savedPosMs = if (prefs.contains("playback_position_ms")) {
+                    prefs.getLong("playback_position_ms", 0L)
+                } else {
+                    null
+                },
             )
-        }.getOrDefault(SavedPlaybackState())
+        }.getOrDefault(SavedPlaybackState()).also { cachedPlaybackState = it }
     }
 
-    /** Lightweight periodic position persistence without re-serializing the full queue JSON. */
+    /** Lightweight periodic position persistence without re-serializing the full queue. */
     fun savePlaybackPosition(songKey: String, positionMs: Long) {
-        prefs.edit()
-            .putString("playback_position_song_key", songKey)
-            .putLong("playback_position_ms", positionMs.coerceAtLeast(0L))
-            .apply()
+        val safePos = positionMs.coerceAtLeast(0L)
+        cachedPlaybackState?.let { cur ->
+            if (cur.queue.getOrNull(cur.currentIndex)?.uniqueKey == songKey) {
+                cachedPlaybackState = cur.copy(positionMs = safePos)
+            }
+        }
+        enqueueWrite("savePlaybackPosition") {
+            prefs.edit()
+                .putString("playback_position_song_key", songKey)
+                .putLong("playback_position_ms", safePos)
+                .apply()
+        }
     }
 
     @Synchronized
     fun savePlaybackState(state: SavedPlaybackState) {
-        runCatching {
-            val safePos = state.positionMs.coerceAtLeast(0L)
-            val currentKey = state.queue.getOrNull(state.currentIndex)?.uniqueKey.orEmpty()
+        val safePos = state.positionMs.coerceAtLeast(0L)
+        val normalized = state.copy(
+            queue = state.queue.take(300),
+            positionMs = safePos,
+        )
+        cachedPlaybackState = normalized
+        val currentKey = normalized.queue.getOrNull(normalized.currentIndex)?.uniqueKey.orEmpty()
+        enqueueWrite("savePlaybackState") {
             prefs.edit()
                 .putString("playback_position_song_key", currentKey)
                 .putLong("playback_position_ms", safePos)
                 .apply()
-            val obj = JSONObject().apply {
-                val arr = JSONArray()
-                state.queue.take(300).forEach { arr.put(songToJson(it)) }
-                put("queue", arr)
-                put("currentIndex", state.currentIndex)
-                put("positionMs", safePos)
-                put("playMode", state.playMode.name)
-                put("playbackSpeed", state.playbackSpeed.toDouble())
-            }
-            val tmp = File(dataDir, "playback_state.json.tmp")
-            val dst = File(dataDir, "playback_state.json")
-            tmp.writeText(obj.toString())
-            if (!tmp.renameTo(dst)) {
-                dst.writeText(obj.toString())
-                tmp.delete()
-            }
+            database.putDocument(
+                LibraryDatabase.DOC_PLAYBACK_STATE,
+                LibraryDatabase.playbackStateToJson(normalized).toString(),
+            )
         }
     }
 

@@ -21,15 +21,19 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.session.CommandButton
 import androidx.media3.session.DefaultMediaNotificationProvider
+import androidx.media3.session.LibraryResult
+import androidx.media3.session.MediaLibraryService
 import androidx.media3.session.MediaSession
-import androidx.media3.session.MediaSessionService
 import androidx.media3.session.SessionCommand
+import androidx.media3.session.SessionError
 import androidx.media3.session.SessionResult
 import com.gomusicdl.android.GoMusicApp
 import com.gomusicdl.android.MainActivity
 import com.gomusicdl.android.R
+import com.gomusicdl.android.data.DiagnosticLogger
 import com.gomusicdl.android.engine.HttpClientFactory
 import com.gomusicdl.android.model.DesktopLyricsCardStep
+import com.gomusicdl.android.model.Song
 import com.google.common.collect.ImmutableList
 import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
@@ -48,9 +52,9 @@ import kotlinx.coroutines.launch
 import okhttp3.Interceptor
 
 @OptIn(UnstableApi::class)
-class MusicPlaybackService : MediaSessionService() {
+class MusicPlaybackService : MediaLibraryService() {
 
-    private var mediaSession: MediaSession? = null
+    private var mediaSession: MediaLibrarySession? = null
     private var player: ExoPlayer? = null
     private val audioEffects = AudioEffectsController()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -58,9 +62,21 @@ class MusicPlaybackService : MediaSessionService() {
     private var transitionWakeLock: PowerManager.WakeLock? = null
     private var transitionGuardActive = false
     private var transitionGuardJob: Job? = null
+    @Volatile
+    private var cachedAutoSearchSongs: List<Song> = emptyList()
     private val app get() = application as GoMusicApp
     private val favoriteCommand = SessionCommand("com.gomusicdl.android.media.TOGGLE_FAVORITE", Bundle.EMPTY)
     private val lyricsCommand = SessionCommand("com.gomusicdl.android.media.TOGGLE_DESKTOP_LYRICS", Bundle.EMPTY)
+
+    private fun currentBrowseSnapshot(): BrowseLibrarySnapshot {
+        val repo = app.repository
+        return BrowseLibrarySnapshot(
+            favorites = repo.favorites.value,
+            recentPlayed = repo.recentPlayed.value,
+            collections = repo.collections.value,
+            collectionSongsLookup = repo::getCollectionSongs,
+        )
+    }
 
     // ExoPlayer holds the resolved track, while the app owns the full (possibly remote) queue.
     private inner class QueuePlayer(private val delegate: ExoPlayer) : ForwardingSimpleBasePlayer(delegate) {
@@ -142,7 +158,7 @@ class MusicPlaybackService : MediaSessionService() {
         }
     }
 
-    private val playbackCallback = object : MediaSession.Callback {
+    private val playbackCallback = object : MediaLibrarySession.Callback {
         override fun onConnect(session: MediaSession, controller: MediaSession.ControllerInfo): MediaSession.ConnectionResult {
             val result = super.onConnect(session, controller)
             if (!canUseCardActions(session, controller)) return result
@@ -173,6 +189,111 @@ class MusicPlaybackService : MediaSessionService() {
                 else -> SessionResult.RESULT_ERROR_NOT_SUPPORTED
             }
             return Futures.immediateFuture(SessionResult(result))
+        }
+
+        override fun onGetLibraryRoot(
+            session: MediaLibrarySession,
+            browser: MediaSession.ControllerInfo,
+            params: LibraryParams?,
+        ): ListenableFuture<LibraryResult<MediaItem>> {
+            val root = MediaBrowseTree.buildRootItem(app.repository.settings.value.effectiveAppName)
+            return Futures.immediateFuture(LibraryResult.ofItem(root, params))
+        }
+
+        override fun onGetChildren(
+            session: MediaLibrarySession,
+            browser: MediaSession.ControllerInfo,
+            parentId: String,
+            page: Int,
+            pageSize: Int,
+            params: LibraryParams?,
+        ): ListenableFuture<LibraryResult<ImmutableList<MediaItem>>> {
+            val children = MediaBrowseTree.getChildren(
+                parentId = parentId,
+                page = page,
+                pageSize = pageSize,
+                snapshot = currentBrowseSnapshot(),
+            ) ?: return Futures.immediateFuture(LibraryResult.ofError(SessionError.ERROR_BAD_VALUE))
+            return Futures.immediateFuture(
+                LibraryResult.ofItemList(ImmutableList.copyOf(children), params)
+            )
+        }
+
+        override fun onGetItem(
+            session: MediaLibrarySession,
+            browser: MediaSession.ControllerInfo,
+            mediaId: String,
+        ): ListenableFuture<LibraryResult<MediaItem>> {
+            val item = MediaBrowseTree.getItem(
+                mediaId = mediaId,
+                snapshot = currentBrowseSnapshot(),
+                cachedSearchSongs = cachedAutoSearchSongs,
+            ) ?: return Futures.immediateFuture(LibraryResult.ofError(SessionError.ERROR_BAD_VALUE))
+            return Futures.immediateFuture(LibraryResult.ofItem(item, null))
+        }
+
+        override fun onSearch(
+            session: MediaLibrarySession,
+            browser: MediaSession.ControllerInfo,
+            query: String,
+            params: LibraryParams?,
+        ): ListenableFuture<LibraryResult<Void>> {
+            val matches = MediaBrowseTree.searchLocalLibrary(query, currentBrowseSnapshot())
+            cachedAutoSearchSongs = matches
+            session.notifySearchResultChanged(browser, query, matches.size, params)
+            return Futures.immediateFuture(LibraryResult.ofVoid(params))
+        }
+
+        override fun onGetSearchResult(
+            session: MediaLibrarySession,
+            browser: MediaSession.ControllerInfo,
+            query: String,
+            page: Int,
+            pageSize: Int,
+            params: LibraryParams?,
+        ): ListenableFuture<LibraryResult<ImmutableList<MediaItem>>> {
+            val matches = MediaBrowseTree.searchLocalLibrary(query, currentBrowseSnapshot())
+            cachedAutoSearchSongs = matches
+            val items = MediaBrowseTree.paginate(
+                matches.map { MediaBrowseTree.songToPlayableItem(MediaBrowseTree.CTX_SEARCH, it) },
+                page,
+                pageSize,
+            )
+            return Futures.immediateFuture(
+                LibraryResult.ofItemList(ImmutableList.copyOf(items), params)
+            )
+        }
+
+        override fun onSetMediaItems(
+            mediaSession: MediaSession,
+            controller: MediaSession.ControllerInfo,
+            mediaItems: List<MediaItem>,
+            startIndex: Int,
+            startPositionMs: Long,
+        ): ListenableFuture<MediaSession.MediaItemsWithStartPosition> {
+            val targetItem = mediaItems.getOrNull(startIndex.coerceAtLeast(0)) ?: mediaItems.firstOrNull()
+            if (targetItem != null && MediaBrowseTree.isBrowseTrackId(targetItem.mediaId)) {
+                val resolved = MediaBrowseTree.resolveBrowseSelection(
+                    mediaId = targetItem.mediaId,
+                    snapshot = currentBrowseSnapshot(),
+                    cachedSearchSongs = cachedAutoSearchSongs,
+                )
+                if (resolved != null) {
+                    val (song, queue) = resolved
+                    DiagnosticLogger.info("PlaybackSvc", "Android Auto / MediaBrowser play request: [${song.source}] ${song.name}")
+                    scope.launch {
+                        app.playerController.playSong(
+                            song = song,
+                            newQueue = queue,
+                            startPositionMs = startPositionMs.coerceAtLeast(0L),
+                        )
+                    }
+                }
+                return Futures.immediateFuture(
+                    MediaSession.MediaItemsWithStartPosition(emptyList(), C.INDEX_UNSET, C.TIME_UNSET)
+                )
+            }
+            return super.onSetMediaItems(mediaSession, controller, mediaItems, startIndex, startPositionMs)
         }
     }
 
@@ -297,12 +418,25 @@ class MusicPlaybackService : MediaSessionService() {
             }
 
             override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+                val reasonLabel = when (reason) {
+                    Player.PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST -> "user_request"
+                    Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_FOCUS_LOSS -> "audio_focus_loss"
+                    Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_BECOMING_NOISY -> "audio_becoming_noisy"
+                    Player.PLAY_WHEN_READY_CHANGE_REASON_REMOTE -> "remote"
+                    Player.PLAY_WHEN_READY_CHANGE_REASON_END_OF_MEDIA_ITEM -> "end_of_media_item"
+                    Player.PLAY_WHEN_READY_CHANGE_REASON_SUPPRESSED_TOO_LONG -> "suppressed_too_long"
+                    else -> "reason_$reason"
+                }
                 Log.i("GoMusicPlayback", "playWhenReady=$playWhenReady reason=$reason")
+                DiagnosticLogger.info("PlaybackSvc", "playWhenReady=$playWhenReady reason=$reasonLabel($reason)")
                 if (!playWhenReady) endTransitionGuard(refreshNotification = true)
             }
 
             override fun onPlaybackSuppressionReasonChanged(playbackSuppressionReason: Int) {
                 Log.i("GoMusicPlayback", "suppression=$playbackSuppressionReason")
+                if (playbackSuppressionReason != Player.PLAYBACK_SUPPRESSION_REASON_NONE) {
+                    DiagnosticLogger.info("PlaybackSvc", "playbackSuppressed reason=$playbackSuppressionReason")
+                }
             }
 
             override fun onPlaybackStateChanged(playbackState: Int) {
@@ -326,6 +460,7 @@ class MusicPlaybackService : MediaSessionService() {
 
             override fun onPlayerError(error: PlaybackException) {
                 Log.w("GoMusicPlayback", "playback error ${error.errorCodeName}")
+                DiagnosticLogger.warn("PlaybackSvc", "ExoPlayer error=${error.errorCodeName}(${error.errorCode})", error.cause ?: error)
                 if (exoPlayer.playWhenReady) {
                     beginTransitionGuard()
                 }
@@ -363,9 +498,8 @@ class MusicPlaybackService : MediaSessionService() {
 
         player = exoPlayer
         val initialSettings = app.repository.settings.value
-        val session = MediaSession.Builder(this, QueuePlayer(exoPlayer))
+        val session = MediaLibrarySession.Builder(this, QueuePlayer(exoPlayer), playbackCallback)
             .setSessionActivity(openAppIntent)
-            .setCallback(playbackCallback)
             .setMediaButtonPreferences(cardButtons(
                 app.repository.isFavorite(app.playerController.state.value.currentSong),
                 DesktopLyricsCycle.visibleStep(
@@ -440,6 +574,24 @@ class MusicPlaybackService : MediaSessionService() {
                 }
             }
         }
+        // Live-refresh Android Auto / external MediaBrowser trees when library contents change
+        scope.launch {
+            app.repository.favorites.collect { list ->
+                session.notifyChildrenChanged(MediaBrowseTree.FOLDER_FAVORITES_ID, list.size, null)
+                session.notifyChildrenChanged(MediaBrowseTree.ROOT_ID, 3, null)
+            }
+        }
+        scope.launch {
+            app.repository.recentPlayed.collect { list ->
+                session.notifyChildrenChanged(MediaBrowseTree.FOLDER_RECENT_ID, list.size, null)
+            }
+        }
+        scope.launch {
+            app.repository.collections.collect { cols ->
+                session.notifyChildrenChanged(MediaBrowseTree.FOLDER_COLLECTIONS_ID, cols.size, null)
+                session.notifyChildrenChanged(MediaBrowseTree.ROOT_ID, 3, null)
+            }
+        }
     }
 
     private fun updatePlaybackActive() {
@@ -490,9 +642,10 @@ class MusicPlaybackService : MediaSessionService() {
         super.onUpdateNotification(session, keepFg)
     }
 
-    override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession? = mediaSession
+    override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaLibrarySession? = mediaSession
 
     override fun onTaskRemoved(rootIntent: Intent?) {
+        DiagnosticLogger.info("PlaybackSvc", "onTaskRemoved playbackActive=${playbackActive.value}")
         // IDLE/ENDED can keep playWhenReady set; only an actually ongoing stream keeps the service.
         if (!playbackActive.value) {
             DesktopLyricsService.hideTemporarily(this)
@@ -502,6 +655,7 @@ class MusicPlaybackService : MediaSessionService() {
     }
 
     override fun onDestroy() {
+        DiagnosticLogger.info("PlaybackSvc", "onDestroy")
         transitionGuardActive = false
         transitionGuardJob?.cancel()
         runCatching { transitionWakeLock?.takeIf { it.isHeld }?.release() }

@@ -16,15 +16,25 @@ import android.provider.Settings
 import java.io.File
 import java.io.FileOutputStream
 import androidx.core.app.NotificationManagerCompat
+import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.createSavedStateHandle
 import androidx.lifecycle.viewModelScope
+import androidx.lifecycle.viewmodel.initializer
+import androidx.lifecycle.viewmodel.viewModelFactory
 import com.gomusicdl.android.BuildConfig
 import com.gomusicdl.android.GoMusicApp
 import com.gomusicdl.android.data.AppAppearanceManager
 import com.gomusicdl.android.data.AppBackupPayload
 import com.gomusicdl.android.data.AppUpdater
 import com.gomusicdl.android.data.BackupManager
+import com.gomusicdl.android.data.DiagnosticSummary
 import com.gomusicdl.android.data.LocalMusicScanner
+import com.gomusicdl.android.di.AppContainer
+import com.gomusicdl.android.ui.navigation.AppBackStackResolver
+import com.gomusicdl.android.ui.navigation.BackNavigationAction
+import com.gomusicdl.android.ui.navigation.MainTabRoute
 import com.gomusicdl.android.data.PinShortcutResult
 import com.gomusicdl.android.data.ReleaseUpdateInfo
 import com.gomusicdl.android.data.RestoreMergeMode
@@ -130,6 +140,7 @@ data class AppUpdateUiState(
 )
 
 data class MainUiState(
+    val activeTab: MainTabRoute = MainTabRoute.SEARCH,
     val query: String = "",
     val searchTab: SearchTab = SearchTab.SONG,
     val isSearching: Boolean = false,
@@ -186,34 +197,171 @@ data class MainUiState(
     val ignoringBatteryOptimizations: Boolean = false,
     val activeLauncherIcon: AppIconPreset = AppIconPreset.GIRL,
     val updateState: AppUpdateUiState = AppUpdateUiState(),
+    val diagnosticSummary: DiagnosticSummary = DiagnosticSummary(),
+    val diagnosticViewerVisible: Boolean = false,
+    val diagnosticPreviewText: String = "",
     val toastMessage: String = "",
 )
 
-class AppViewModel : ViewModel() {
+class AppViewModel(
+    private val savedStateHandle: SavedStateHandle = SavedStateHandle(),
+    private val container: AppContainer = GoMusicApp.instance.container,
+) : ViewModel() {
 
     private val app = GoMusicApp.instance
-    val repository = app.repository
-    val aggregator = app.aggregator
-    val downloadManager = app.downloadManager
-    val playerController = app.playerController
+    val repository = container.repository
+    val aggregator = container.aggregator
+    val downloadManager = container.downloadManager
+    val playerController = container.playerController
 
-    private val _ui = MutableStateFlow(MainUiState())
+    private val _ui = MutableStateFlow(buildInitialUiState())
     val ui: StateFlow<MainUiState> = _ui.asStateFlow()
 
     private var qrPollJob: Job? = null
-    private var updateCheckJob: Job? = null
-    private var updateDownloadJob: Job? = null
     private var detailRequestSeq: Long = 0L
 
+    private val updateAndDiag = UpdateAndDiagnosticCoordinator(
+        appContext = app,
+        repository = repository,
+        scope = viewModelScope,
+        uiState = _ui,
+        onToast = ::showToast,
+    )
+
     init {
-        loadDiscoverData(MusicSource.NETEASE, DiscoverSubTab.TOPLISTS)
+        val initial = _ui.value
+        loadDiscoverData(initial.discoverSource, initial.discoverSubTab)
+        restorePersistedDetailFromSavedState()
         scanLocalMusic()
         refreshCacheSize()
+        refreshDiagnosticSummary()
         if (repository.settings.value.autoCheckUpdates) {
             viewModelScope.launch {
                 delay(1800L)
                 checkForUpdates(userInitiated = false)
             }
+        }
+    }
+
+    private fun buildInitialUiState(): MainUiState {
+        val restoredTab = MainTabRoute.fromId(savedStateHandle[AppBackStackResolver.KEY_ACTIVE_TAB])
+        val restoredQuery = savedStateHandle.get<String>(AppBackStackResolver.KEY_SEARCH_QUERY).orEmpty()
+        val restoredSearchTab = savedStateHandle.get<String>(AppBackStackResolver.KEY_SEARCH_TAB)
+            ?.let { raw -> SearchTab.entries.firstOrNull { it.name == raw } }
+            ?: SearchTab.SONG
+        val restoredDiscoverSrc = MusicSource.fromId(savedStateHandle[AppBackStackResolver.KEY_DISCOVER_SOURCE])
+            ?.takeIf { it != MusicSource.LOCAL }
+            ?: MusicSource.NETEASE
+        val restoredDiscoverSub = savedStateHandle.get<String>(AppBackStackResolver.KEY_DISCOVER_SUBTAB)
+            ?.let { raw -> DiscoverSubTab.entries.firstOrNull { it.name == raw } }
+            ?: DiscoverSubTab.TOPLISTS
+
+        return MainUiState(
+            activeTab = restoredTab,
+            query = restoredQuery,
+            searchTab = restoredSearchTab,
+            discoverSource = restoredDiscoverSrc,
+            discoverSubTab = restoredDiscoverSub,
+        )
+    }
+
+    private fun restorePersistedDetailFromSavedState() {
+        val kind = AppBackStackResolver.decodePersistedDetailKind(
+            savedStateHandle[AppBackStackResolver.KEY_DETAIL_KIND]
+        ) ?: return
+        when (kind) {
+            DetailListKind.FAVORITES -> openFavorites()
+            DetailListKind.RECENT -> openRecentPlayed()
+            DetailListKind.LOCAL_COLLECTION -> {
+                val colId = savedStateHandle.get<Long>(AppBackStackResolver.KEY_DETAIL_COLLECTION_ID) ?: return
+                repository.collections.value.firstOrNull { it.id == colId }?.let { openLocalCollection(it) }
+            }
+            else -> Unit
+        }
+    }
+
+    private fun saveDetailRouteState(kind: DetailListKind?, collectionId: Long? = null) {
+        val encoded = AppBackStackResolver.encodePersistedDetailKind(kind)
+        if (encoded.isEmpty()) {
+            savedStateHandle.remove<String>(AppBackStackResolver.KEY_DETAIL_KIND)
+            savedStateHandle.remove<Long>(AppBackStackResolver.KEY_DETAIL_COLLECTION_ID)
+        } else {
+            savedStateHandle[AppBackStackResolver.KEY_DETAIL_KIND] = encoded
+            if (collectionId != null) {
+                savedStateHandle[AppBackStackResolver.KEY_DETAIL_COLLECTION_ID] = collectionId
+            } else {
+                savedStateHandle.remove<Long>(AppBackStackResolver.KEY_DETAIL_COLLECTION_ID)
+            }
+        }
+    }
+
+    fun selectTab(tab: MainTabRoute, closeDetail: Boolean = true) {
+        if (closeDetail && _ui.value.detailPage != null) {
+            closeDetailPage()
+        }
+        savedStateHandle[AppBackStackResolver.KEY_ACTIVE_TAB] = tab.id
+        _ui.update { it.copy(activeTab = tab) }
+        if (tab == MainTabRoute.SETTINGS) {
+            refreshCacheSize()
+            refreshDiagnosticSummary()
+        }
+    }
+
+    fun currentBackAction(): BackNavigationAction {
+        val st = _ui.value
+        val detail = st.detailPage
+        return AppBackStackResolver.resolveBackAction(
+            diagnosticViewerVisible = st.diagnosticViewerVisible,
+            showEqualizerSheet = st.showEqualizerSheet,
+            showQueueSheet = st.showQueueSheet,
+            showNowPlaying = st.showNowPlaying,
+            hasDetailPage = detail != null,
+            detailBatchMode = detail?.batchMode == true,
+            detailIsReordering = detail?.isReordering == true,
+            detailSearchVisible = detail?.searchVisible == true,
+            activeTab = st.activeTab,
+        )
+    }
+
+    fun handleBackNavigation(): Boolean {
+        return when (currentBackAction()) {
+            BackNavigationAction.CLOSE_DIAGNOSTIC_VIEWER -> {
+                dismissDiagnosticViewer()
+                true
+            }
+            BackNavigationAction.CLOSE_EQUALIZER_SHEET -> {
+                setShowEqualizerSheet(false)
+                true
+            }
+            BackNavigationAction.CLOSE_QUEUE_SHEET -> {
+                setShowQueueSheet(false)
+                true
+            }
+            BackNavigationAction.CLOSE_NOW_PLAYING -> {
+                setShowNowPlaying(false)
+                true
+            }
+            BackNavigationAction.EXIT_DETAIL_BATCH_MODE -> {
+                toggleDetailBatchMode(false)
+                true
+            }
+            BackNavigationAction.EXIT_DETAIL_REORDER -> {
+                setDetailReordering(false)
+                true
+            }
+            BackNavigationAction.EXIT_DETAIL_SEARCH -> {
+                setDetailSearchVisible(false)
+                true
+            }
+            BackNavigationAction.CLOSE_DETAIL_PAGE -> {
+                closeDetailPage()
+                true
+            }
+            BackNavigationAction.RETURN_TO_SEARCH_TAB -> {
+                selectTab(MainTabRoute.SEARCH, closeDetail = false)
+                true
+            }
+            BackNavigationAction.NONE -> false
         }
     }
 
@@ -254,10 +402,12 @@ class AppViewModel : ViewModel() {
     }
 
     fun updateQuery(q: String) {
+        savedStateHandle[AppBackStackResolver.KEY_SEARCH_QUERY] = q
         _ui.update { it.copy(query = q) }
     }
 
     fun setSearchTab(tab: SearchTab) {
+        savedStateHandle[AppBackStackResolver.KEY_SEARCH_TAB] = tab.name
         _ui.update { it.copy(searchTab = tab) }
         if (_ui.value.query.isNotBlank() && !aggregator.looksLikeLink(_ui.value.query)) {
             performSearch(_ui.value.query)
@@ -482,6 +632,8 @@ class AppViewModel : ViewModel() {
     }
 
     fun loadDiscoverData(source: MusicSource, subTab: DiscoverSubTab) {
+        savedStateHandle[AppBackStackResolver.KEY_DISCOVER_SOURCE] = source.id
+        savedStateHandle[AppBackStackResolver.KEY_DISCOVER_SUBTAB] = subTab.name
         _ui.update {
             it.copy(
                 discoverSource = source,
@@ -864,6 +1016,7 @@ class AppViewModel : ViewModel() {
 
     fun openLocalCollection(col: LocalCollection) {
         detailRequestSeq++
+        saveDetailRouteState(DetailListKind.LOCAL_COLLECTION, col.id)
         val songs = repository.getCollectionSongs(col.id)
         _ui.update {
             it.copy(
@@ -884,6 +1037,7 @@ class AppViewModel : ViewModel() {
 
     fun openFavorites() {
         detailRequestSeq++
+        saveDetailRouteState(DetailListKind.FAVORITES)
         val songs = repository.favorites.value
         _ui.update {
             it.copy(
@@ -902,6 +1056,7 @@ class AppViewModel : ViewModel() {
 
     fun openRecentPlayed() {
         detailRequestSeq++
+        saveDetailRouteState(DetailListKind.RECENT)
         val songs = repository.recentPlayed.value
         _ui.update {
             it.copy(
@@ -920,6 +1075,7 @@ class AppViewModel : ViewModel() {
 
     fun openVirtualList(title: String, songs: List<Song>) {
         detailRequestSeq++
+        saveDetailRouteState(null)
         _ui.update {
             it.copy(
                 detailPage = DetailPageState(
@@ -937,6 +1093,7 @@ class AppViewModel : ViewModel() {
 
     fun closeDetailPage() {
         detailRequestSeq++
+        saveDetailRouteState(null)
         _ui.value.detailPage?.let { detail ->
             if (detail.isReordering && detail.isPersistedList) {
                 persistDetailSongs(detail, detail.songs)
@@ -1939,224 +2096,22 @@ class AppViewModel : ViewModel() {
         showToast("已将 ${songs.size} 首歌曲加入下载队列")
     }
 
-    // --- GitHub Release Auto-Update & In-App APK Upgrade ---
+    // --- GitHub Release Auto-Update & Diagnostic Log Delegation ---
 
-    fun openUpdateDialog() {
-        val st = _ui.value.updateState
-        if (st.latestRelease == null && !st.isChecking) {
-            checkForUpdates(userInitiated = true)
-        } else {
-            _ui.update { it.copy(updateState = it.updateState.copy(dialogVisible = true)) }
-        }
-    }
+    fun openUpdateDialog() = updateAndDiag.openUpdateDialog()
+    fun dismissUpdateDialog() = updateAndDiag.dismissUpdateDialog()
+    fun checkForUpdates(userInitiated: Boolean) = updateAndDiag.checkForUpdates(userInitiated)
+    fun startUpdateDownload() = updateAndDiag.startUpdateDownload()
+    fun cancelUpdateDownload() = updateAndDiag.cancelUpdateDownload()
+    fun installDownloadedUpdate() = updateAndDiag.installDownloadedUpdate()
+    fun ignoreLatestUpdateVersion() = updateAndDiag.ignoreLatestUpdateVersion()
+    fun openReleasePage() = updateAndDiag.openReleasePage()
 
-    fun dismissUpdateDialog() {
-        _ui.update { it.copy(updateState = it.updateState.copy(dialogVisible = false)) }
-    }
-
-    fun checkForUpdates(userInitiated: Boolean) {
-        if (_ui.value.updateState.isChecking) {
-            if (userInitiated) {
-                _ui.update { it.copy(updateState = it.updateState.copy(dialogVisible = true)) }
-            }
-            return
-        }
-        updateCheckJob?.cancel()
-        _ui.update {
-            it.copy(
-                updateState = it.updateState.copy(
-                    dialogVisible = if (userInitiated) true else it.updateState.dialogVisible,
-                    isChecking = true,
-                    checkError = "",
-                )
-            )
-        }
-        updateCheckJob = viewModelScope.launch {
-            val result = AppUpdater.checkLatestRelease(BuildConfig.VERSION_NAME)
-            result.onSuccess { check ->
-                val cachedApk = AppUpdater.targetApkFile(app, check.release)
-                val existingPath = if (cachedApk.exists() && cachedApk.length() > 1024L &&
-                    (check.release.apkSizeBytes <= 0L || cachedApk.length() == check.release.apkSizeBytes)
-                ) {
-                    cachedApk.absolutePath
-                } else {
-                    ""
-                }
-                val ignoredVersion = repository.settings.value.ignoredUpdateVersion
-                val shouldAutoPopup = !userInitiated &&
-                    check.hasUpdate &&
-                    !AppUpdater.normalizeVersion(ignoredVersion).equals(check.release.versionName, ignoreCase = true)
-
-                _ui.update {
-                    it.copy(
-                        updateState = it.updateState.copy(
-                            dialogVisible = userInitiated || shouldAutoPopup || it.updateState.dialogVisible,
-                            isChecking = false,
-                            currentVersion = check.currentVersion,
-                            latestRelease = check.release,
-                            hasUpdate = check.hasUpdate,
-                            checkError = "",
-                            downloadedApkPath = if (it.updateState.latestRelease?.versionName == check.release.versionName &&
-                                it.updateState.downloadedApkPath.isNotBlank()
-                            ) {
-                                it.updateState.downloadedApkPath
-                            } else {
-                                existingPath
-                            },
-                            downloadError = "",
-                        )
-                    )
-                }
-            }.onFailure { err ->
-                if (err is CancellationException) return@onFailure
-                _ui.update {
-                    it.copy(
-                        updateState = it.updateState.copy(
-                            isChecking = false,
-                            checkError = if (userInitiated) {
-                                err.message ?: "检查更新失败，请检查网络连接"
-                            } else {
-                                ""
-                            },
-                        )
-                    )
-                }
-            }
-        }
-    }
-
-    fun startUpdateDownload() {
-        val st = _ui.value.updateState
-        val release = st.latestRelease ?: return
-        if (st.isDownloading) return
-
-        updateDownloadJob?.cancel()
-        _ui.update {
-            it.copy(
-                updateState = it.updateState.copy(
-                    isDownloading = true,
-                    downloadBytes = 0L,
-                    downloadTotalBytes = release.apkSizeBytes,
-                    downloadProgress = 0f,
-                    downloadError = "",
-                    awaitingInstallPermission = false,
-                )
-            )
-        }
-
-        updateDownloadJob = viewModelScope.launch {
-            val res = AppUpdater.downloadApk(app, release) { progress ->
-                _ui.update {
-                    it.copy(
-                        updateState = it.updateState.copy(
-                            downloadBytes = progress.bytesRead,
-                            downloadTotalBytes = progress.totalBytes,
-                            downloadProgress = progress.fraction,
-                        )
-                    )
-                }
-            }
-            res.onSuccess { apkFile ->
-                _ui.update {
-                    it.copy(
-                        updateState = it.updateState.copy(
-                            isDownloading = false,
-                            downloadProgress = 1f,
-                            downloadedApkPath = apkFile.absolutePath,
-                            downloadError = "",
-                        )
-                    )
-                }
-                installDownloadedUpdate()
-            }.onFailure { err ->
-                if (err is CancellationException) {
-                    _ui.update {
-                        it.copy(
-                            updateState = it.updateState.copy(
-                                isDownloading = false,
-                                downloadProgress = 0f,
-                                downloadBytes = 0L,
-                            )
-                        )
-                    }
-                    return@onFailure
-                }
-                _ui.update {
-                    it.copy(
-                        updateState = it.updateState.copy(
-                            isDownloading = false,
-                            downloadError = err.message ?: "安装包下载失败，请稍后重试或点击打开发布页",
-                        )
-                    )
-                }
-            }
-        }
-    }
-
-    fun cancelUpdateDownload() {
-        updateDownloadJob?.cancel()
-        updateDownloadJob = null
-        _ui.update {
-            it.copy(
-                updateState = it.updateState.copy(
-                    isDownloading = false,
-                    downloadBytes = 0L,
-                    downloadProgress = 0f,
-                    downloadError = "",
-                )
-            )
-        }
-        showToast("已取消更新下载")
-    }
-
-    fun installDownloadedUpdate() {
-        val apkPath = _ui.value.updateState.downloadedApkPath
-        val apkFile = File(apkPath)
-        if (apkPath.isBlank() || !apkFile.exists() || apkFile.length() < 1024L) {
-            _ui.update {
-                it.copy(updateState = it.updateState.copy(downloadedApkPath = "", downloadError = "安装包文件不存在，请重新下载"))
-            }
-            return
-        }
-        if (!AppUpdater.canRequestPackageInstalls(app)) {
-            _ui.update { it.copy(updateState = it.updateState.copy(awaitingInstallPermission = true)) }
-            showToast("请在系统设置中开启「允许安装未知应用」，返回后将自动继续安装")
-            runCatching {
-                app.startActivity(AppUpdater.createUnknownSourcesSettingsIntent(app))
-            }.onFailure {
-                showToast("无法自动打开安装权限设置，请前往系统设置授予安装未知应用权限")
-            }
-            return
-        }
-        runCatching {
-            app.startActivity(AppUpdater.createInstallApkIntent(app, apkFile))
-        }.onFailure { err ->
-            _ui.update {
-                it.copy(
-                    updateState = it.updateState.copy(
-                        downloadError = "拉起系统安装器失败：${err.message ?: "未知错误"}",
-                    )
-                )
-            }
-        }
-    }
-
-    fun ignoreLatestUpdateVersion() {
-        val release = _ui.value.updateState.latestRelease ?: return
-        repository.updateSettings { it.copy(ignoredUpdateVersion = release.versionName) }
-        _ui.update { it.copy(updateState = it.updateState.copy(dialogVisible = false)) }
-        showToast("已忽略 ${release.displayTag} 自动提醒，仍可在设置中手动检查更新")
-    }
-
-    fun openReleasePage() {
-        val url = _ui.value.updateState.latestRelease?.htmlUrl?.takeIf { it.isNotBlank() }
-            ?: AppUpdater.RELEASES_PAGE_URL
-        runCatching {
-            app.startActivity(AppUpdater.createOpenUrlIntent(url))
-        }.onFailure {
-            showToast("无法打开浏览器访问发布页：$url")
-        }
-    }
+    fun refreshDiagnosticSummary() = updateAndDiag.refreshDiagnosticSummary()
+    fun openDiagnosticViewer() = updateAndDiag.openDiagnosticViewer()
+    fun dismissDiagnosticViewer() = updateAndDiag.dismissDiagnosticViewer()
+    fun shareDiagnosticReport() = updateAndDiag.shareDiagnosticReport()
+    fun clearDiagnosticLogs() = updateAndDiag.clearDiagnosticLogs()
 
     private fun generateQrBitmap(content: String, size: Int): Bitmap? = runCatching {
         val hints = mapOf(EncodeHintType.MARGIN to 1, EncodeHintType.CHARACTER_SET to "UTF-8")
@@ -2172,4 +2127,16 @@ class AppViewModel : ViewModel() {
             setPixels(pixels, 0, size, 0, 0, size, size)
         }
     }.getOrNull()
+
+    companion object {
+        val Factory: ViewModelProvider.Factory = viewModelFactory {
+            initializer {
+                val savedStateHandle = createSavedStateHandle()
+                AppViewModel(
+                    savedStateHandle = savedStateHandle,
+                    container = GoMusicApp.instance.container,
+                )
+            }
+        }
+    }
 }

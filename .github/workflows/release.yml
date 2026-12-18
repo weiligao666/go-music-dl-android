@@ -1,0 +1,154 @@
+name: Release APK
+
+# Required GitHub Repository Secrets for automated cloud signing & release publishing:
+#   SIGNING_KEYSTORE_BASE64 : Base64-encoded content of app/gomusicdl-release.jks
+#   GOMUSICDL_STORE_PASS    : Keystore password
+#   GOMUSICDL_KEY_ALIAS     : Key alias (defaults to "gomusicdl" if omitted)
+#   GOMUSICDL_KEY_PASS      : Key password (defaults to GOMUSICDL_STORE_PASS if omitted)
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: 'Release tag to build & publish (e.g. v1.6.4)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build, Sign & Publish Release APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve release tag
+        id: meta
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag_name }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Android SDK (API 36.1)
+        uses: android-actions/setup-android@v3
+
+      - name: Install required SDK platform & build-tools
+        run: |
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager "platform-tools" "platforms;android-36.1" "build-tools;36.1.0"
+
+      - name: Set up Gradle cache
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Ensure gradlew is executable
+        run: chmod +x ./gradlew
+
+      - name: Run full unit test suite
+        run: ./gradlew testDebugUnitTest --no-daemon --stacktrace
+
+      - name: Check signing secrets availability
+        id: signing
+        env:
+          KEYSTORE_B64: ${{ secrets.SIGNING_KEYSTORE_BASE64 }}
+          STORE_PASS: ${{ secrets.GOMUSICDL_STORE_PASS }}
+        run: |
+          if [ -n "$KEYSTORE_B64" ] && [ -n "$STORE_PASS" ]; then
+            printf '%s' "$KEYSTORE_B64" | tr -d ' \r\n' | base64 -d > app/gomusicdl-release.jks
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+            {
+              echo "### Cloud Signing Skipped (Secrets Not Configured)"
+              echo "Unit tests passed for tag \`${{ steps.meta.outputs.tag }}\`."
+              echo "To enable automated cloud-signed GitHub Release APK publishing on tag push (never debug-signed, preserving in-app update signature pinning), add repository secrets:"
+              echo "- \`SIGNING_KEYSTORE_BASE64\`"
+              echo "- \`GOMUSICDL_STORE_PASS\`"
+              echo "- \`GOMUSICDL_KEY_ALIAS\` (optional, defaults to \`gomusicdl\`)"
+              echo "- \`GOMUSICDL_KEY_PASS\` (optional, defaults to \`GOMUSICDL_STORE_PASS\`)"
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Build & minify signed Release APK
+        if: steps.signing.outputs.configured == 'true'
+        env:
+          GOMUSICDL_STORE_PASS: ${{ secrets.GOMUSICDL_STORE_PASS }}
+          GOMUSICDL_KEY_ALIAS: ${{ secrets.GOMUSICDL_KEY_ALIAS }}
+          GOMUSICDL_KEY_PASS: ${{ secrets.GOMUSICDL_KEY_PASS }}
+        run: ./gradlew assembleRelease --no-daemon --stacktrace
+
+      - name: Verify APK signature & compute SHA-256
+        if: steps.signing.outputs.configured == 'true'
+        id: verify_apk
+        run: |
+          RAW_APK=$(find app/build/outputs/apk/release -name "*.apk" | head -n 1)
+          if [ -z "$RAW_APK" ] || [ ! -f "$RAW_APK" ]; then
+            echo "Release APK not found!" >&2
+            exit 1
+          fi
+          cp "$RAW_APK" go-music-dl-android.apk
+          APKSIGNER="${ANDROID_HOME}/build-tools/36.1.0/apksigner"
+          "$APKSIGNER" verify --print-certs go-music-dl-android.apk > apksigner-certs.txt
+          cat apksigner-certs.txt
+          APK_SHA256=$(sha256sum go-music-dl-android.apk | awk '{print toupper($1)}')
+          APK_BYTES=$(wc -c < go-music-dl-android.apk | tr -d ' ')
+          echo "sha256=${APK_SHA256}" >> "$GITHUB_OUTPUT"
+          echo "bytes=${APK_BYTES}" >> "$GITHUB_OUTPUT"
+
+      - name: Archive R8 mapping.txt artifact for crash deobfuscation
+        if: steps.signing.outputs.configured == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: r8-mapping-${{ steps.meta.outputs.tag }}
+          path: app/build/outputs/mapping/release/mapping.txt
+          if-no-files-found: warn
+          retention-days: 90
+
+      - name: Publish or attach signed APK to GitHub Release
+        if: steps.signing.outputs.configured == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          APK_SHA256: ${{ steps.verify_apk.outputs.sha256 }}
+          APK_BYTES: ${{ steps.verify_apk.outputs.bytes }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" go-music-dl-android.apk --clobber
+          else
+            NOTES_FILE=$(mktemp)
+            {
+              echo "## Go Music Android ${TAG}"
+              echo ""
+              git log --pretty=format:"- %s" -n 5
+              echo ""
+              echo ""
+              echo "---"
+              echo "- 安装包大小：\`${APK_BYTES}\` bytes"
+              echo "- APK SHA-256：\`${APK_SHA256}\`"
+            } > "$NOTES_FILE"
+            gh release create "$TAG" go-music-dl-android.apk \
+              --title "Go Music Android ${TAG}" \
+              --notes-file "$NOTES_FILE"
+          fi
+
+      - name: Remove temporary keystore
+        if: always()
+        run: rm -f app/gomusicdl-release.jks

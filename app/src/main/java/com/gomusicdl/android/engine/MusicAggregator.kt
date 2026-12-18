@@ -14,11 +14,15 @@ import com.gomusicdl.android.model.QRLoginSession
 import com.gomusicdl.android.model.ResolvedStream
 import com.gomusicdl.android.model.Song
 import com.gomusicdl.android.model.TopList
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import java.util.Locale
 
 sealed class ParsedLinkResult {
@@ -26,7 +30,9 @@ sealed class ParsedLinkResult {
     data class TrackCollection(val playlist: Playlist, val songs: List<Song>) : ParsedLinkResult()
 }
 
-class MusicAggregator {
+class MusicAggregator(
+    val circuitBreaker: SourceCircuitBreaker = SourceCircuitBreaker(),
+) {
 
     private val providers: Map<MusicSource, MusicProvider> = mapOf(
         MusicSource.NETEASE to NeteaseProvider(),
@@ -51,10 +57,53 @@ class MusicAggregator {
         providers.forEach { (src, provider) ->
             provider.updateCookie(cookies[src.id].orEmpty())
         }
+        circuitBreaker.resetAll()
     }
 
     fun updateCookie(sourceId: String, cookie: String) {
-        providerFor(sourceId)?.updateCookie(cookie)
+        val src = MusicSource.fromId(sourceId)
+        if (src != null) {
+            providers[src]?.updateCookie(cookie)
+            circuitBreaker.reset(src)
+        }
+    }
+
+    /**
+     * Executes a blocking provider operation under per-source timeout & Circuit Breaker protection.
+     * Interrupts hung OkHttp socket reads cleanly on timeout without penalizing user-initiated cancellations.
+     */
+    private suspend fun <T> callGuarded(
+        source: MusicSource,
+        opName: String,
+        timeoutMs: Long = SEARCH_PROVIDER_TIMEOUT_MS,
+        isExplicitSingleSource: Boolean = false,
+        fallback: T,
+        block: (MusicProvider) -> T,
+    ): T {
+        val provider = providers[source] ?: return fallback
+        if (!circuitBreaker.allowRequest(source, isExplicitSingleSource)) {
+            return fallback
+        }
+        val startMs = System.currentTimeMillis()
+        return try {
+            val result = withTimeout(timeoutMs) {
+                runInterruptible(Dispatchers.IO) {
+                    block(provider)
+                }
+            }
+            val elapsed = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
+            circuitBreaker.recordSuccess(source, elapsed)
+            result
+        } catch (_: TimeoutCancellationException) {
+            circuitBreaker.recordFailure(source, "$opName timeout (${timeoutMs}ms)")
+            fallback
+        } catch (cancelled: CancellationException) {
+            circuitBreaker.onRequestCancelled(source)
+            throw cancelled
+        } catch (err: Throwable) {
+            circuitBreaker.recordFailure(source, "$opName ${err.javaClass.simpleName}: ${err.message.orEmpty()}")
+            fallback
+        }
     }
 
     suspend fun searchSongs(
@@ -66,11 +115,19 @@ class MusicAggregator {
     ): List<Song> = withContext(Dispatchers.IO) {
         val sources = sourceIds.mapNotNull { MusicSource.fromId(it) }.filter { it != MusicSource.LOCAL }
             .ifEmpty { MusicSource.defaultSearchSources }
+        val isSingle = sources.size == 1
         val results = coroutineScope {
             sources.map { src ->
                 async {
-                    runCatching { providers[src]?.searchSongs(keyword, limitPerSource, page).orEmpty() }
-                        .getOrDefault(emptyList())
+                    callGuarded(
+                        source = src,
+                        opName = "searchSongs",
+                        timeoutMs = SEARCH_PROVIDER_TIMEOUT_MS,
+                        isExplicitSingleSource = isSingle,
+                        fallback = emptyList(),
+                    ) { prov ->
+                        prov.searchSongs(keyword, limitPerSource, page)
+                    }
                 }
             }.awaitAll()
         }
@@ -111,11 +168,19 @@ class MusicAggregator {
     ): List<Playlist> = withContext(Dispatchers.IO) {
         val sources = sourceIds.mapNotNull { MusicSource.fromId(it) }.filter { it.supportsPlaylist }
             .ifEmpty { MusicSource.defaultSearchSources }
+        val isSingle = sources.size == 1
         coroutineScope {
             sources.map { src ->
                 async {
-                    runCatching { providers[src]?.searchPlaylists(keyword, limitPerSource, page).orEmpty() }
-                        .getOrDefault(emptyList())
+                    callGuarded(
+                        source = src,
+                        opName = "searchPlaylists",
+                        timeoutMs = SEARCH_PROVIDER_TIMEOUT_MS,
+                        isExplicitSingleSource = isSingle,
+                        fallback = emptyList(),
+                    ) { prov ->
+                        prov.searchPlaylists(keyword, limitPerSource, page)
+                    }
                 }
             }.awaitAll().flatten()
         }
@@ -129,11 +194,19 @@ class MusicAggregator {
     ): List<Playlist> = withContext(Dispatchers.IO) {
         val sources = sourceIds.mapNotNull { MusicSource.fromId(it) }.filter { it.supportsAlbum }
             .ifEmpty { MusicSource.defaultSearchSources }
+        val isSingle = sources.size == 1
         coroutineScope {
             sources.map { src ->
                 async {
-                    runCatching { providers[src]?.searchAlbums(keyword, limitPerSource, page).orEmpty() }
-                        .getOrDefault(emptyList())
+                    callGuarded(
+                        source = src,
+                        opName = "searchAlbums",
+                        timeoutMs = SEARCH_PROVIDER_TIMEOUT_MS,
+                        isExplicitSingleSource = isSingle,
+                        fallback = emptyList(),
+                    ) { prov ->
+                        prov.searchAlbums(keyword, limitPerSource, page)
+                    }
                 }
             }.awaitAll().flatten()
         }
@@ -148,8 +221,20 @@ class MusicAggregator {
         if (song.isLocal && song.localUri.isNotBlank()) {
             return@withContext song to ResolvedStream(url = song.localUri, ext = song.ext.ifBlank { "mp3" }, bitrate = song.bitrate)
         }
-        val primary = providerFor(song.source)
-        val primaryStream = runCatching { primary?.resolveStream(song, quality, forceRefresh) }.getOrNull()
+        val primarySrc = MusicSource.fromId(song.source)
+        val primaryStream = if (primarySrc != null) {
+            callGuarded(
+                source = primarySrc,
+                opName = "resolveStream",
+                timeoutMs = RESOLVE_PROVIDER_TIMEOUT_MS,
+                isExplicitSingleSource = true,
+                fallback = null,
+            ) { prov ->
+                prov.resolveStream(song, quality, forceRefresh)
+            }
+        } else {
+            null
+        }
         if (primaryStream != null && !primaryStream.isPreview) {
             return@withContext song to primaryStream
         }
@@ -167,7 +252,7 @@ class MusicAggregator {
         target: Song,
         quality: AudioQuality,
     ): Pair<Song, ResolvedStream>? {
-        val fallbackOrder = listOf(
+        val baseFallbackOrder = listOf(
             MusicSource.KUWO,
             MusicSource.MIGU,
             MusicSource.NETEASE,
@@ -175,14 +260,23 @@ class MusicAggregator {
             MusicSource.QQ,
             MusicSource.BILIBILI,
         ).filter { it.id != target.source }
+        val rankedOrder = circuitBreaker.rankSources(baseFallbackOrder)
         val query = "${target.name} ${target.artist}".trim()
         if (query.isBlank()) return null
 
         val targetNameNorm = normalizeTitle(target.name)
         val targetArtistNorm = normalizeTitle(target.artist)
-        for (src in fallbackOrder) {
-            val prov = providers[src] ?: continue
-            val candidates = runCatching { prov.searchSongs(query, limit = 6) }.getOrDefault(emptyList())
+        for (src in rankedOrder) {
+            val candidates = callGuarded(
+                source = src,
+                opName = "fallbackSearch",
+                timeoutMs = SEARCH_PROVIDER_TIMEOUT_MS,
+                isExplicitSingleSource = false,
+                fallback = emptyList(),
+            ) { prov ->
+                prov.searchSongs(query, limit = 6)
+            }
+            if (candidates.isEmpty()) continue
             val best = candidates.firstOrNull { cand ->
                 val cn = normalizeTitle(cand.name)
                 val ca = normalizeTitle(cand.artist)
@@ -193,7 +287,15 @@ class MusicAggregator {
                 cn.contains(targetNameNorm) || targetNameNorm.contains(cn)
             }
             if (best != null) {
-                val stream = runCatching { prov.resolveStream(best, quality) }.getOrNull()
+                val stream = callGuarded(
+                    source = src,
+                    opName = "fallbackResolve",
+                    timeoutMs = RESOLVE_PROVIDER_TIMEOUT_MS,
+                    isExplicitSingleSource = false,
+                    fallback = null,
+                ) { prov ->
+                    prov.resolveStream(best, quality)
+                }
                 if (stream != null && !stream.isPreview) {
                     return best to stream
                 }
@@ -205,29 +307,71 @@ class MusicAggregator {
     suspend fun findAlternativeSources(target: Song): List<Song> = withContext(Dispatchers.IO) {
         val query = "${target.name} ${target.artist}".trim()
         if (query.isBlank()) return@withContext emptyList()
-        val sources = listOf(
-            MusicSource.NETEASE, MusicSource.QQ, MusicSource.KUGOU,
-            MusicSource.KUWO, MusicSource.MIGU, MusicSource.BILIBILI,
-        ).filter { it.id != target.source }
+        val sources = circuitBreaker.rankSources(
+            listOf(
+                MusicSource.NETEASE, MusicSource.QQ, MusicSource.KUGOU,
+                MusicSource.KUWO, MusicSource.MIGU, MusicSource.BILIBILI,
+            ).filter { it.id != target.source }
+        )
         coroutineScope {
             sources.map { src ->
                 async {
-                    runCatching { providers[src]?.searchSongs(query, 4).orEmpty() }.getOrDefault(emptyList())
+                    callGuarded(
+                        source = src,
+                        opName = "findAlternatives",
+                        timeoutMs = SEARCH_PROVIDER_TIMEOUT_MS,
+                        isExplicitSingleSource = false,
+                        fallback = emptyList(),
+                    ) { prov ->
+                        prov.searchSongs(query, 4)
+                    }
                 }
             }.awaitAll().flatten()
         }
     }
 
     suspend fun getLyrics(song: Song): ParsedLyrics = withContext(Dispatchers.IO) {
-        val primary = runCatching { providerFor(song.source)?.getLyrics(song) }.getOrNull()
+        val primarySrc = MusicSource.fromId(song.source)
+        val primary = if (primarySrc != null) {
+            callGuarded(
+                source = primarySrc,
+                opName = "getLyrics",
+                timeoutMs = SEARCH_PROVIDER_TIMEOUT_MS,
+                isExplicitSingleSource = true,
+                fallback = null,
+            ) { prov ->
+                prov.getLyrics(song)
+            }
+        } else {
+            null
+        }
         if (primary != null && !primary.isEmpty) return@withContext primary
+
         val query = "${song.name} ${song.artist}".trim()
         if (query.isBlank()) return@withContext ParsedLyrics()
-        for (src in listOf(MusicSource.NETEASE, MusicSource.KUWO, MusicSource.KUGOU, MusicSource.QQ)) {
-            if (src.id == song.source) continue
-            val prov = providers[src] ?: continue
-            val hit = runCatching { prov.searchSongs(query, 3).firstOrNull() }.getOrNull() ?: continue
-            val lrc = runCatching { prov.getLyrics(hit) }.getOrNull()
+        val lyricSources = circuitBreaker.rankSources(
+            listOf(MusicSource.NETEASE, MusicSource.KUWO, MusicSource.KUGOU, MusicSource.QQ)
+                .filter { it.id != song.source }
+        )
+        for (src in lyricSources) {
+            val hit = callGuarded(
+                source = src,
+                opName = "lyricFallbackSearch",
+                timeoutMs = SEARCH_PROVIDER_TIMEOUT_MS,
+                isExplicitSingleSource = false,
+                fallback = null,
+            ) { prov ->
+                prov.searchSongs(query, 3).firstOrNull()
+            } ?: continue
+            val lrc = callGuarded(
+                source = src,
+                opName = "lyricFallbackFetch",
+                timeoutMs = SEARCH_PROVIDER_TIMEOUT_MS,
+                isExplicitSingleSource = false,
+                fallback = null,
+            ) { prov ->
+                prov.getLyrics(hit)
+            }
             if (lrc != null && !lrc.isEmpty) return@withContext lrc
         }
         ParsedLyrics()
@@ -235,7 +379,20 @@ class MusicAggregator {
 
     /** Fetches lyrics specifically for the chosen candidate song (used by manual lyric replacement). */
     suspend fun getLyricsExact(song: Song): ParsedLyrics = withContext(Dispatchers.IO) {
-        val exact = runCatching { providerFor(song.source)?.getLyrics(song) }.getOrNull()
+        val primarySrc = MusicSource.fromId(song.source)
+        val exact = if (primarySrc != null) {
+            callGuarded(
+                source = primarySrc,
+                opName = "getLyricsExact",
+                timeoutMs = SEARCH_PROVIDER_TIMEOUT_MS,
+                isExplicitSingleSource = true,
+                fallback = null,
+            ) { prov ->
+                prov.getLyrics(song)
+            }
+        } else {
+            null
+        }
         if (exact != null && !exact.isEmpty) return@withContext exact
         getLyrics(song)
     }
@@ -248,8 +405,15 @@ class MusicAggregator {
         val lists = coroutineScope {
             sources.map { src ->
                 async {
-                    runCatching { providers[src]?.searchSongs(q, limitPerSource, page = 1).orEmpty() }
-                        .getOrDefault(emptyList())
+                    callGuarded(
+                        source = src,
+                        opName = "searchLyricCandidates",
+                        timeoutMs = SEARCH_PROVIDER_TIMEOUT_MS,
+                        isExplicitSingleSource = false,
+                        fallback = emptyList(),
+                    ) { prov ->
+                        prov.searchSongs(q, limitPerSource, page = 1)
+                    }
                 }
             }.awaitAll()
         }
@@ -265,34 +429,97 @@ class MusicAggregator {
 
     suspend fun getPlaylistDetail(sourceId: String, playlistId: String): Pair<Playlist, List<Song>>? =
         withContext(Dispatchers.IO) {
-            runCatching { providerFor(sourceId)?.getPlaylistDetail(playlistId) }.getOrNull()
+            val src = MusicSource.fromId(sourceId) ?: return@withContext null
+            callGuarded(
+                source = src,
+                opName = "getPlaylistDetail",
+                timeoutMs = DETAIL_PROVIDER_TIMEOUT_MS,
+                isExplicitSingleSource = true,
+                fallback = null,
+            ) { prov ->
+                prov.getPlaylistDetail(playlistId)
+            }
         }
 
     suspend fun getAlbumDetail(sourceId: String, albumId: String): Pair<Playlist, List<Song>>? =
         withContext(Dispatchers.IO) {
-            runCatching { providerFor(sourceId)?.getAlbumDetail(albumId) }.getOrNull()
+            val src = MusicSource.fromId(sourceId) ?: return@withContext null
+            callGuarded(
+                source = src,
+                opName = "getAlbumDetail",
+                timeoutMs = DETAIL_PROVIDER_TIMEOUT_MS,
+                isExplicitSingleSource = true,
+                fallback = null,
+            ) { prov ->
+                prov.getAlbumDetail(albumId)
+            }
         }
 
     suspend fun getTopLists(sourceId: String): List<TopList> = withContext(Dispatchers.IO) {
-        runCatching { providerFor(sourceId)?.getTopLists().orEmpty() }.getOrDefault(emptyList())
+        val src = MusicSource.fromId(sourceId) ?: return@withContext emptyList()
+        callGuarded(
+            source = src,
+            opName = "getTopLists",
+            timeoutMs = DETAIL_PROVIDER_TIMEOUT_MS,
+            isExplicitSingleSource = true,
+            fallback = emptyList(),
+        ) { prov ->
+            prov.getTopLists()
+        }
     }
 
     suspend fun getTopListSongs(sourceId: String, topListId: String, limit: Int = 100): List<Song> =
         withContext(Dispatchers.IO) {
-            runCatching { providerFor(sourceId)?.getTopListSongs(topListId, limit).orEmpty() }.getOrDefault(emptyList())
+            val src = MusicSource.fromId(sourceId) ?: return@withContext emptyList()
+            callGuarded(
+                source = src,
+                opName = "getTopListSongs",
+                timeoutMs = DETAIL_PROVIDER_TIMEOUT_MS,
+                isExplicitSingleSource = true,
+                fallback = emptyList(),
+            ) { prov ->
+                prov.getTopListSongs(topListId, limit)
+            }
         }
 
     suspend fun getPlaylistCategories(sourceId: String): List<PlaylistCategory> = withContext(Dispatchers.IO) {
-        runCatching { providerFor(sourceId)?.getPlaylistCategories().orEmpty() }.getOrDefault(emptyList())
+        val src = MusicSource.fromId(sourceId) ?: return@withContext emptyList()
+        callGuarded(
+            source = src,
+            opName = "getPlaylistCategories",
+            timeoutMs = DETAIL_PROVIDER_TIMEOUT_MS,
+            isExplicitSingleSource = true,
+            fallback = emptyList(),
+        ) { prov ->
+            prov.getPlaylistCategories()
+        }
     }
 
     suspend fun getCategoryPlaylists(sourceId: String, categoryId: String, page: Int = 1, limit: Int = 24): List<Playlist> =
         withContext(Dispatchers.IO) {
-            runCatching { providerFor(sourceId)?.getCategoryPlaylists(categoryId, page, limit).orEmpty() }.getOrDefault(emptyList())
+            val src = MusicSource.fromId(sourceId) ?: return@withContext emptyList()
+            callGuarded(
+                source = src,
+                opName = "getCategoryPlaylists",
+                timeoutMs = DETAIL_PROVIDER_TIMEOUT_MS,
+                isExplicitSingleSource = true,
+                fallback = emptyList(),
+            ) { prov ->
+                prov.getCategoryPlaylists(categoryId, page, limit)
+            }
         }
 
     suspend fun getUserPlaylists(sourceId: String): List<Playlist> = withContext(Dispatchers.IO) {
-        runCatching { providerFor(sourceId)?.getUserPlaylists().orEmpty() }.getOrDefault(emptyList())
+        val src = MusicSource.fromId(sourceId) ?: return@withContext emptyList()
+        callGuarded(
+            source = src,
+            opName = "getUserPlaylists",
+            timeoutMs = DETAIL_PROVIDER_TIMEOUT_MS,
+            isExplicitSingleSource = true,
+            fallback = emptyList(),
+        ) { prov ->
+            prov.getUserPlaylists()
+        }
     }
 
     suspend fun syncPlatformListenStat(source: MusicSource): PlatformListenStat = withContext(Dispatchers.IO) {
@@ -406,7 +633,6 @@ class MusicAggregator {
             Regex("(?i)hash=([a-f0-9]{32})").find(targetUrl)?.groupValues?.get(1)?.let { h ->
                 return@withContext providers[MusicSource.KUGOU]?.getSongById(h)?.let { ParsedLinkResult.SingleSong(it) }
             }
-            // Kugou mobile App share pages (e.g. t1.kugou.com -> m.kugou.com/share/zlist.html?chain=...)
             if (targetUrl.startsWith("http")) {
                 extractKugouPlaylistIdFromShareHtml(targetUrl)?.let { pid ->
                     providers[MusicSource.KUGOU]?.getPlaylistDetail(pid)?.let {
@@ -483,12 +709,10 @@ class MusicAggregator {
             return@withContext parsed.playlist to parsed.songs
         }
 
-        // Bare Kugou global_collection_id (e.g. collection_3_1049244401_2005_0)
         Regex("(collection_\\d+_\\d+_\\d+_\\d+)").find(text)?.groupValues?.get(1)?.let { gcid ->
             providers[MusicSource.KUGOU]?.getPlaylistDetail(gcid)?.let { return@withContext it }
         }
 
-        // Bare numeric playlist ID when user binds directly under a chosen platform
         if (preferredSource != null && text.all { it.isDigit() } && text.length >= 2) {
             runCatching { providers[preferredSource]?.getPlaylistDetail(text) }.getOrNull()?.let {
                 return@withContext it
@@ -559,4 +783,10 @@ class MusicAggregator {
         raw.lowercase(Locale.ROOT)
             .replace(Regex("\\([^)]*\\)|（[^）]*）|\\[[^]]*]"), "")
             .replace(Regex("[^\\p{L}\\p{Nd}]"), "")
+
+    companion object {
+        const val SEARCH_PROVIDER_TIMEOUT_MS = 6_500L
+        const val RESOLVE_PROVIDER_TIMEOUT_MS = 8_500L
+        const val DETAIL_PROVIDER_TIMEOUT_MS = 10_000L
+    }
 }

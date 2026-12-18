@@ -2,35 +2,28 @@ package com.gomusicdl.android
 
 import android.app.Application
 import com.gomusicdl.android.data.AppRepository
+import com.gomusicdl.android.data.DiagnosticLogger
 import com.gomusicdl.android.data.DownloadManager
+import com.gomusicdl.android.di.AppContainer
+import com.gomusicdl.android.di.DefaultAppContainer
 import com.gomusicdl.android.engine.MusicAggregator
 import com.gomusicdl.android.player.PlayerController
 
 class GoMusicApp : Application() {
 
-    lateinit var repository: AppRepository
+    lateinit var container: AppContainer
         private set
 
-    lateinit var aggregator: MusicAggregator
-        private set
-
-    lateinit var downloadManager: DownloadManager
-        private set
-
-    lateinit var playerController: PlayerController
-        private set
+    val repository: AppRepository get() = container.repository
+    val aggregator: MusicAggregator get() = container.aggregator
+    val downloadManager: DownloadManager get() = container.downloadManager
+    val playerController: PlayerController get() = container.playerController
 
     override fun onCreate() {
         super.onCreate()
         instance = this
-        repository = AppRepository(this)
-        aggregator = MusicAggregator().apply {
-            updateCookies(repository.cookies.value)
-        }
-        downloadManager = DownloadManager(this, aggregator, repository)
-        playerController = PlayerController(this, aggregator, repository) {
-            downloadManager.tasks.value
-        }
+        DiagnosticLogger.init(this)
+        container = DefaultAppContainer(this)
     }
 
     companion object {

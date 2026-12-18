@@ -285,6 +285,10 @@ class PlayerController(
         }
         persistPlaybackStateAsync()
         Log.w("PlayerController", "Media session disconnected; reconnecting without playback commands")
+        com.gomusicdl.android.data.DiagnosticLogger.warn(
+            "PlayerController",
+            "MediaSession disconnected (wasActive=$wasActive); scheduling reconnect",
+        )
         connectController(delayMs = 500L)
     }
 
@@ -432,12 +436,21 @@ class PlayerController(
                 if (controller !== mc) return
                 Log.w("PlayerController", "Playback error: ${error.errorCodeName} (${error.errorCode})")
                 val current = _state.value.currentSong ?: return
+                com.gomusicdl.android.data.DiagnosticLogger.warn(
+                    "PlayerController",
+                    "Playback error on [${current.source}] ${current.name}: ${error.errorCodeName}(${error.errorCode})",
+                    error.cause ?: error,
+                )
                 // The previous session item may still report events while the next song resolves.
                 if (_state.value.isResolving || !matchesCurrentSong(mc)) return
                 val position = mc.currentPosition.takeIf { it > 0L } ?: _state.value.positionMs
                 val duration = mc.duration.takeIf { it > 0L } ?: _state.value.durationMs
                 if (isNearEndPlaybackError(error.errorCode, position, duration, wantsPlayback(mc))) {
                     Log.i("PlayerController", "Near-end error ${error.errorCodeName} at ${position}/${duration}ms; advancing")
+                    com.gomusicdl.android.data.DiagnosticLogger.info(
+                        "PlayerController",
+                        "Near-end error ${error.errorCodeName} at ${position}/${duration}ms -> auto advancing",
+                    )
                     handleTrackEnded()
                     return
                 }
@@ -448,6 +461,10 @@ class PlayerController(
                         positionMs = position, statusNotice = "正在重新连接音源…", errorMessage = "",
                     ) }
                     Log.i("PlayerController", "Refreshing stream at ${position}ms")
+                    com.gomusicdl.android.data.DiagnosticLogger.info(
+                        "PlayerController",
+                        "Refreshing expired/broken stream for [${current.source}] ${current.name} at ${position}ms",
+                    )
                     resolveAndStart(
                         current, activeExplicitQuality, position,
                         refresh = true,

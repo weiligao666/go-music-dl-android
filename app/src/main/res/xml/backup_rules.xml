@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<full-backup-content>
+    <!-- Exclude hardware-bound encrypted credential vault and legacy plaintext cookie prefs from system backups -->
+    <exclude domain="sharedpref" path="go_music_dl_secure_vault.xml" />
+    <exclude domain="sharedpref" path="go_music_dl_cookies.xml" />
+</full-backup-content>

@@ -1,4 +1,4 @@
-# Go Music Android (v1.6.3)
+# Go Music Android (v1.7.0)
 
 基于 Windows 桌面端 `music-dl-desktop.exe`（`go-music-dl v1.0.15` + `music-lib`）核心协议与功能架构，使用 **Kotlin + Jetpack Compose + Material 3 + Media3 (ExoPlayer)** 原生构建的 Android 手机端多平台音乐搜索、试听与下载软件。
 
@@ -7,6 +7,15 @@
 - **Gradle Release 输出路径**：`app/build/outputs/apk/release/app-release.apk`
 - **升级**：延用 v1.1.0 起的 Release 签名，可覆盖安装；v1.0.0 Debug 的签名不同。
 - **图标未刷新**：小米／澎湃 OS 覆盖安装或切换图标后，桌面可能需 2～5 秒刷新；首次从 v1.5.0/v1.5.1 升级到双入口别名架构时，若原桌面图标消失，从应用抽屉/桌尾重新拖出即可。
+
+## v1.7.0 架构与系统集成升级
+- **单文件 SQLite 曲库与无损迁移**：我喜欢、最近播放、自建歌单、绑定歌单、听歌时长、歌词偏移/换词、下载历史与播放断点统一迁移到 `LibraryDatabase` SQLite；升级时自动读取旧 `filesDir/library/*.json` 并归档为 `*.migrated.bak`，旧数据不丢失。
+- **Android Keystore 凭据保险箱**：平台 Cookie、WebDAV 密码与汽水签名 Token 改由 `CredentialVault` 使用硬件 AndroidKeyStore AES-256-GCM 加密存储（`enc:v1:` 密文），并禁止进入系统云备份／换机迁移；首次启动会吸收旧版明文存储。
+- **12 平台熔断与健康调度**：新增 `SourceCircuitBreaker`（CLOSED → OPEN → HALF_OPEN，滑动失败窗口、指数冷却与 EMA 延迟），聚合搜索和自动换源会跳过暂时不可用的平台，并按响应速度优先排序；用户明确单选某平台时仍可实时探测恢复。
+- **Android Auto / MediaLibraryService**：播放服务升级为 `MediaLibraryService`，向车载、蓝牙和外部媒体浏览器暴露「我喜欢的音乐 / 最近播放 / 自建歌单」分层目录，支持分页、语音/文字本地搜索与跨队列续播，同时保留系统媒体卡片的收藏与「词」四态按钮。
+- **手机 / 折叠屏 / 平板自适应布局**：按 600dp 与 840dp 宽度断点自动切换底部导航栏、左侧 NavigationRail 与「列表 + 详情」双栏并排；进程被回收后可通过 `SavedStateHandle` 恢复当前 Tab、搜索词、发现分区与本地歌单详情。
+- **运行诊断黑匣子**：新增 384 KB 滚动日志、未捕获异常落盘、脱敏诊断报告预览，以及一键复制、分享文件与清空；设置页可直接查看日志占用与上次异常时间。
+- **模块化工程结构**：引入 `AppContainer` 依赖注入，拆分详情页 / 搜索 / 发现 / 下载 / 音乐库 / 设置独立界面文件，并将更新检查与诊断导出收敛到 `UpdateAndDiagnosticCoordinator`。
 
 ## 桌面歌词：首次设置与日常控制
 1. 打开 Go Music → **设置 → 桌面歌词权限 → 设置悬浮窗权限**。

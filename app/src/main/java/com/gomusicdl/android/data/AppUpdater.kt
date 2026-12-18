@@ -2,6 +2,9 @@ package com.gomusicdl.android.data
 
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageInfo
+import android.content.pm.PackageManager
+import android.content.pm.Signature
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
@@ -57,6 +60,18 @@ data class UpdateDownloadProgress(
             0f
         }
 }
+
+data class ApkArchiveInspection(
+    val packageName: String,
+    val versionCode: Long,
+    val versionName: String,
+    val signerSha256Digests: Set<String>,
+)
+
+data class ApkPreInstallValidation(
+    val isValid: Boolean,
+    val errorMessage: String = "",
+)
 
 object AppUpdater {
 
@@ -157,11 +172,18 @@ object AppUpdater {
                 ?: fetchViaLatestRedirect(normalizedCurrent)
                 ?: throw IOException("无法连接 GitHub 获取最新版本，请检查网络或稍后重试")
 
+            val hasUpdate = isNewerVersion(release.versionName, normalizedCurrent)
+            DiagnosticLogger.info(
+                "Updater",
+                "Checked latest release: current=v$normalizedCurrent latest=${release.displayTag} hasUpdate=$hasUpdate sha256Present=${release.apkSha256.isNotBlank()}",
+            )
             UpdateCheckResult(
                 currentVersion = normalizedCurrent,
                 release = release,
-                hasUpdate = isNewerVersion(release.versionName, normalizedCurrent),
+                hasUpdate = hasUpdate,
             )
+        }.onFailure { err ->
+            DiagnosticLogger.warn("Updater", "Check latest release failed", err)
         }
     }
 
@@ -322,6 +344,221 @@ object AppUpdater {
         return File(updateDir(context), "go-music-dl-android-v$safeTag.apk")
     }
 
+    /**
+     * Pure pre-install validation checking package identity, non-downgrade versionCode, and
+     * signing certificate SHA-256 match against the currently installed application.
+     */
+    internal fun validateApkAgainstInstalled(
+        archive: ApkArchiveInspection?,
+        installedPackageName: String,
+        installedVersionCode: Long,
+        installedSignerSha256Digests: Set<String>,
+        allowSameOrNewerOnly: Boolean = true,
+    ): ApkPreInstallValidation {
+        if (archive == null) {
+            return ApkPreInstallValidation(
+                isValid = false,
+                errorMessage = "安装包解析失败，文件可能已损坏或不完整，请重新下载",
+            )
+        }
+        if (archive.packageName != installedPackageName) {
+            return ApkPreInstallValidation(
+                isValid = false,
+                errorMessage = "安装包应用包名不匹配（${archive.packageName}），已拒绝安装",
+            )
+        }
+        val archiveSigners = normalizeDigestSet(archive.signerSha256Digests)
+        if (archiveSigners.isEmpty()) {
+            return ApkPreInstallValidation(
+                isValid = false,
+                errorMessage = "安装包缺少有效签名证书，已拒绝安装",
+            )
+        }
+        val installedSigners = normalizeDigestSet(installedSignerSha256Digests)
+        if (installedSigners.isNotEmpty() && archiveSigners.intersect(installedSigners).isEmpty()) {
+            return ApkPreInstallValidation(
+                isValid = false,
+                errorMessage = "安装包签名证书与当前版本不一致，无法覆盖安装，请前往发布页核实",
+            )
+        }
+        if (allowSameOrNewerOnly &&
+            archive.versionCode > 0L &&
+            installedVersionCode > 0L &&
+            archive.versionCode < installedVersionCode
+        ) {
+            return ApkPreInstallValidation(
+                isValid = false,
+                errorMessage = "安装包内部版本号（${archive.versionCode}）低于当前已安装版本（$installedVersionCode），已阻止降级覆盖",
+            )
+        }
+        return ApkPreInstallValidation(isValid = true)
+    }
+
+    private fun normalizeDigestSet(digests: Set<String>): Set<String> {
+        return digests
+            .map { it.trim().replace(":", "").lowercase(Locale.ROOT) }
+            .filter { it.isNotBlank() }
+            .toSet()
+    }
+
+    internal fun sha256Hex(bytes: ByteArray): String {
+        val md = MessageDigest.getInstance("SHA-256")
+        return md.digest(bytes).joinToString("") { "%02x".format(it) }
+    }
+
+    /**
+     * Inspects [apkFile] with Android [PackageManager] and validates its packageName, versionCode,
+     * and signing certificate SHA-256 against the currently running app before invoking the system installer.
+     */
+    fun verifyApkBeforeInstall(context: Context, apkFile: File): Result<ApkArchiveInspection> {
+        return runCatching {
+            if (!apkFile.exists() || !apkFile.isFile || apkFile.length() < 1024L) {
+                throw IOException("安装包文件不存在或大小异常，请重新下载")
+            }
+            val archive = inspectApkArchive(context, apkFile)
+            val installed = inspectInstalledPackage(context)
+            val validation = validateApkAgainstInstalled(
+                archive = archive,
+                installedPackageName = installed?.packageName ?: context.packageName,
+                installedVersionCode = installed?.versionCode ?: 0L,
+                installedSignerSha256Digests = installed?.signerSha256Digests.orEmpty(),
+            )
+            if (!validation.isValid) {
+                DiagnosticLogger.error(
+                    "Updater",
+                    "APK pre-install verification rejected: reason=${validation.errorMessage} " +
+                        "archivePkg=${archive?.packageName} archiveVc=${archive?.versionCode} " +
+                        "archiveSigners=${archive?.signerSha256Digests}",
+                )
+                throw SecurityException(validation.errorMessage)
+            }
+            requireNotNull(archive)
+            DiagnosticLogger.info(
+                "Updater",
+                "APK signature & metadata verified: pkg=${archive.packageName} " +
+                    "v=${archive.versionName}(${archive.versionCode}) signer=${archive.signerSha256Digests.firstOrNull()?.take(16)}...",
+            )
+            archive
+        }
+    }
+
+    private fun inspectInstalledPackage(context: Context): ApkArchiveInspection? {
+        val pm = context.packageManager
+        val pkgName = context.packageName
+        val info = runCatching {
+            when {
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU -> {
+                    pm.getPackageInfo(
+                        pkgName,
+                        PackageManager.PackageInfoFlags.of(PackageManager.GET_SIGNING_CERTIFICATES.toLong()),
+                    )
+                }
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.P -> {
+                    @Suppress("DEPRECATION")
+                    pm.getPackageInfo(pkgName, PackageManager.GET_SIGNING_CERTIFICATES)
+                }
+                else -> {
+                    @Suppress("DEPRECATION")
+                    pm.getPackageInfo(pkgName, PackageManager.GET_SIGNATURES)
+                }
+            }
+        }.getOrNull() ?: return null
+
+        var signers = extractSignerDigests(info)
+        if (signers.isEmpty() && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val legacy = runCatching {
+                @Suppress("DEPRECATION")
+                pm.getPackageInfo(pkgName, PackageManager.GET_SIGNATURES)
+            }.getOrNull()
+            if (legacy != null) {
+                signers = extractSignerDigests(legacy)
+            }
+        }
+        return ApkArchiveInspection(
+            packageName = info.packageName.orEmpty(),
+            versionCode = extractVersionCode(info),
+            versionName = info.versionName.orEmpty(),
+            signerSha256Digests = signers,
+        )
+    }
+
+    private fun inspectApkArchive(context: Context, apkFile: File): ApkArchiveInspection? {
+        val pm = context.packageManager
+        val path = apkFile.absolutePath
+        val primaryInfo = runCatching {
+            when {
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU -> {
+                    pm.getPackageArchiveInfo(
+                        path,
+                        PackageManager.PackageInfoFlags.of(PackageManager.GET_SIGNING_CERTIFICATES.toLong()),
+                    )
+                }
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.P -> {
+                    @Suppress("DEPRECATION")
+                    pm.getPackageArchiveInfo(path, PackageManager.GET_SIGNING_CERTIFICATES)
+                }
+                else -> {
+                    @Suppress("DEPRECATION")
+                    pm.getPackageArchiveInfo(path, PackageManager.GET_SIGNATURES)
+                }
+            }
+        }.getOrNull()
+
+        var signers = primaryInfo?.let { extractSignerDigests(it) }.orEmpty()
+        var effectiveInfo = primaryInfo
+
+        // Fallback for Android 9–11 ROMs where getPackageArchiveInfo only populates legacy GET_SIGNATURES
+        if (signers.isEmpty()) {
+            val legacyInfo = runCatching {
+                @Suppress("DEPRECATION")
+                pm.getPackageArchiveInfo(path, PackageManager.GET_SIGNATURES)
+            }.getOrNull()
+            if (legacyInfo != null) {
+                if (effectiveInfo == null) effectiveInfo = legacyInfo
+                signers = extractSignerDigests(legacyInfo)
+            }
+        }
+
+        val info = effectiveInfo ?: return null
+        return ApkArchiveInspection(
+            packageName = info.packageName.orEmpty(),
+            versionCode = extractVersionCode(info),
+            versionName = info.versionName.orEmpty(),
+            signerSha256Digests = signers,
+        )
+    }
+
+    private fun extractVersionCode(info: PackageInfo): Long {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            info.longVersionCode
+        } else {
+            @Suppress("DEPRECATION")
+            info.versionCode.toLong()
+        }
+    }
+
+    private fun extractSignerDigests(info: PackageInfo): Set<String> {
+        val signatures = mutableListOf<Signature>()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val signingInfo = info.signingInfo
+            if (signingInfo != null) {
+                signingInfo.apkContentsSigners?.let { signatures.addAll(it) }
+                if (!signingInfo.hasMultipleSigners()) {
+                    signingInfo.signingCertificateHistory?.let { signatures.addAll(it) }
+                }
+            }
+        }
+        if (signatures.isEmpty()) {
+            @Suppress("DEPRECATION")
+            info.signatures?.let { signatures.addAll(it) }
+        }
+        return signatures
+            .mapNotNull { sig ->
+                runCatching { sha256Hex(sig.toByteArray()) }.getOrNull()
+            }
+            .toSet()
+    }
+
     suspend fun downloadApk(
         context: Context,
         release: ReleaseUpdateInfo,
@@ -334,9 +571,10 @@ object AppUpdater {
             val dir = updateDir(context)
             val targetFile = targetApkFile(context, release)
 
-            // Reuse verified cached APK if already downloaded
-            if (isValidCachedApk(targetFile, release)) {
+            // Reuse verified cached APK (checks ZIP magic, SHA-256, and APK signing certificate)
+            if (isValidCachedApk(context, targetFile, release)) {
                 val len = targetFile.length()
+                DiagnosticLogger.info("Updater", "Reusing verified cached update APK: ${targetFile.name} ($len bytes)")
                 onProgress(UpdateDownloadProgress(bytesRead = len, totalBytes = len))
                 return@runCatching targetFile
             }
@@ -348,8 +586,9 @@ object AppUpdater {
                 }
             }
 
-            val partFile = File(dir, "${targetFile.name}.part")
-            if (partFile.exists()) partFile.delete()
+            // Keep .apk suffix on staging file so OEM PackageManager archive parsers inspect it cleanly
+            val stagingFile = File(dir, "staging_${targetFile.name}")
+            if (stagingFile.exists()) stagingFile.delete()
 
             val req = Request.Builder()
                 .url(url)
@@ -372,7 +611,7 @@ object AppUpdater {
                     var checkedMagic = false
 
                     body.byteStream().use { input ->
-                        FileOutputStream(partFile).use { output ->
+                        FileOutputStream(stagingFile).use { output ->
                             while (true) {
                                 currentCoroutineContext().ensureActive()
                                 val n = input.read(buf)
@@ -400,30 +639,39 @@ object AppUpdater {
                         throw IOException("安装包下载不完整（0 字节）")
                     }
 
-                    if (release.apkSha256.isNotBlank()) {
-                        val actualSha = digest.digest().joinToString("") { "%02x".format(it) }
-                        if (!actualSha.equals(release.apkSha256, ignoreCase = true)) {
-                            throw IOException("安装包 SHA-256 校验失败，请重试或前往发布页下载")
-                        }
+                    val actualSha = digest.digest().joinToString("") { "%02x".format(it) }
+                    if (release.apkSha256.isNotBlank() && !actualSha.equals(release.apkSha256, ignoreCase = true)) {
+                        DiagnosticLogger.error(
+                            "Updater",
+                            "APK SHA-256 mismatch: expected=${release.apkSha256} actual=$actualSha",
+                        )
+                        throw IOException("安装包 SHA-256 校验失败，请重试或前往发布页下载")
                     }
+
+                    // Pre-install package & signing certificate verification before promoting to cache
+                    verifyApkBeforeInstall(context, stagingFile).getOrThrow()
 
                     onProgress(UpdateDownloadProgress(bytesRead, maxOf(bytesRead, totalBytes)))
                 }
 
                 if (targetFile.exists()) targetFile.delete()
-                if (!partFile.renameTo(targetFile)) {
-                    partFile.copyTo(targetFile, overwrite = true)
-                    partFile.delete()
+                if (!stagingFile.renameTo(targetFile)) {
+                    stagingFile.copyTo(targetFile, overwrite = true)
+                    stagingFile.delete()
                 }
+                DiagnosticLogger.info("Updater", "Update APK downloaded & verified: ${targetFile.name}")
                 targetFile
             } catch (e: Throwable) {
-                runCatching { partFile.delete() }
+                runCatching { stagingFile.delete() }
+                if (e !is kotlinx.coroutines.CancellationException) {
+                    DiagnosticLogger.warn("Updater", "Download update APK failed", e)
+                }
                 throw e
             }
         }
     }
 
-    private fun isValidCachedApk(file: File, release: ReleaseUpdateInfo): Boolean {
+    internal fun isValidCachedApk(context: Context, file: File, release: ReleaseUpdateInfo): Boolean {
         if (!file.exists() || !file.isFile || file.length() < 1024L) return false
         val head = ByteArray(4)
         val readHead = runCatching {
@@ -431,11 +679,14 @@ object AppUpdater {
         }.getOrDefault(0)
         if (readHead < 4 || !isZipMagic(head)) return false
 
-        if (release.apkSha256.isNotBlank()) {
-            val actualSha = computeFileSha256(file)
-            return actualSha.equals(release.apkSha256, ignoreCase = true)
+        val hashOrSizeMatches = if (release.apkSha256.isNotBlank()) {
+            computeFileSha256(file).equals(release.apkSha256, ignoreCase = true)
+        } else {
+            release.apkSizeBytes > 0L && file.length() == release.apkSizeBytes
         }
-        return release.apkSizeBytes > 0L && file.length() == release.apkSizeBytes
+        if (!hashOrSizeMatches) return false
+
+        return verifyApkBeforeInstall(context, file).isSuccess
     }
 
     private fun computeFileSha256(file: File): String {

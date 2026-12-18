@@ -3,4 +3,7 @@
     <cache-path
         name="apk_updates"
         path="apk_updates/" />
+    <cache-path
+        name="diagnostic_exports"
+        path="diagnostic_exports/" />
 </paths>

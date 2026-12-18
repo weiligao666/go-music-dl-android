@@ -39,8 +39,8 @@ import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material.icons.filled.PlaylistAdd
-import androidx.compose.material.icons.filled.QueueMusic
+import androidx.compose.material.icons.automirrored.filled.PlaylistAdd
+import androidx.compose.material.icons.automirrored.filled.QueueMusic
 import androidx.compose.material.icons.filled.Repeat
 import androidx.compose.material.icons.filled.RepeatOne
 import androidx.compose.material.icons.filled.Shuffle
@@ -707,7 +707,7 @@ fun NowPlayingFullScreen(
                         )
                     }
                     IconButton(onClick = { vm.openAddToCollection(song) }) {
-                        Icon(Icons.Default.PlaylistAdd, contentDescription = "收藏")
+                        Icon(Icons.AutoMirrored.Filled.PlaylistAdd, contentDescription = "收藏")
                     }
                 }
 
@@ -766,7 +766,7 @@ fun NowPlayingFullScreen(
                         Icon(Icons.Default.SkipNext, contentDescription = "下一首", modifier = Modifier.size(34.dp))
                     }
                     IconButton(onClick = { vm.setShowQueueSheet(true) }) {
-                        Icon(Icons.Default.QueueMusic, contentDescription = "播放队列")
+                        Icon(Icons.AutoMirrored.Filled.QueueMusic, contentDescription = "播放队列")
                     }
                 }
                 Spacer(Modifier.height(10.dp))

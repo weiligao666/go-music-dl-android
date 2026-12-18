@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<data-extraction-rules>
+    <cloud-backup>
+        <exclude domain="sharedpref" path="go_music_dl_secure_vault.xml" />
+        <exclude domain="sharedpref" path="go_music_dl_cookies.xml" />
+    </cloud-backup>
+    <device-transfer>
+        <!-- AndroidKeyStore keys are non-exportable across devices; exclude ciphertext vault to avoid stale undecryptable tokens -->
+        <exclude domain="sharedpref" path="go_music_dl_secure_vault.xml" />
+        <exclude domain="sharedpref" path="go_music_dl_cookies.xml" />
+    </device-transfer>
+</data-extraction-rules>

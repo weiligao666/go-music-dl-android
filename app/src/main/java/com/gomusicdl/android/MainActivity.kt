@@ -1,6 +1,9 @@
 package com.gomusicdl.android
 
 import android.Manifest
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
@@ -13,7 +16,11 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Download
@@ -26,10 +33,13 @@ import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.Icon
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationRail
+import androidx.compose.material3.NavigationRailItem
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
+import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -42,15 +52,21 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.dp
 import com.gomusicdl.android.data.AppAppearanceManager
 import com.gomusicdl.android.engine.HttpClientFactory
 import com.gomusicdl.android.model.MusicSource
 import com.gomusicdl.android.player.DesktopLyricsPermissionActivity
 import com.gomusicdl.android.ui.AppViewModel
 import com.gomusicdl.android.ui.WebLoginActivity
+import com.gomusicdl.android.ui.adaptive.rememberAdaptiveWindowLayout
+import com.gomusicdl.android.ui.navigation.AppBackStackResolver
+import com.gomusicdl.android.ui.navigation.BackNavigationAction
+import com.gomusicdl.android.ui.navigation.MainTabRoute
 import com.gomusicdl.android.ui.components.AddToCollectionDialog
 import com.gomusicdl.android.ui.components.AppUpdateDialog
 import com.gomusicdl.android.ui.components.BackupRestorePreviewDialog
+import com.gomusicdl.android.ui.components.DiagnosticLogViewerDialog
 import com.gomusicdl.android.ui.components.EqualizerBottomSheet
 import com.gomusicdl.android.ui.components.LaunchSplash
 import com.gomusicdl.android.ui.components.MiniPlayerBar
@@ -72,7 +88,7 @@ import com.gomusicdl.android.ui.theme.GoMusicTheme
 
 class MainActivity : ComponentActivity() {
 
-    private val vm: AppViewModel by viewModels()
+    private val vm: AppViewModel by viewModels { AppViewModel.Factory }
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -243,12 +259,32 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-private enum class MainTab(val label: String, val icon: ImageVector) {
-    SEARCH("搜索", Icons.Default.Search),
-    DISCOVER("发现", Icons.Default.Explore),
-    DOWNLOADS("下载", Icons.Default.Download),
-    LIBRARY("音乐库", Icons.Default.LibraryMusic),
-    SETTINGS("设置", Icons.Default.Settings),
+private fun tabIconFor(route: MainTabRoute): ImageVector = when (route) {
+    MainTabRoute.SEARCH -> Icons.Default.Search
+    MainTabRoute.DISCOVER -> Icons.Default.Explore
+    MainTabRoute.DOWNLOADS -> Icons.Default.Download
+    MainTabRoute.LIBRARY -> Icons.Default.LibraryMusic
+    MainTabRoute.SETTINGS -> Icons.Default.Settings
+}
+
+@Composable
+private fun TabBadgedIcon(
+    route: MainTabRoute,
+    activeDownloadCount: Int,
+    hasUpdate: Boolean,
+) {
+    val icon = tabIconFor(route)
+    if (route == MainTabRoute.DOWNLOADS && activeDownloadCount > 0) {
+        BadgedBox(badge = { Badge { Text(activeDownloadCount.toString()) } }) {
+            Icon(icon, contentDescription = route.label)
+        }
+    } else if (route == MainTabRoute.SETTINGS && hasUpdate) {
+        BadgedBox(badge = { Badge() }) {
+            Icon(icon, contentDescription = route.label)
+        }
+    } else {
+        Icon(icon, contentDescription = route.label)
+    }
 }
 
 @Composable
@@ -264,6 +300,7 @@ private fun GoMusicRoot(
 ) {
     val ui by vm.ui.collectAsState()
     val context = LocalContext.current
+    val adaptive = rememberAdaptiveWindowLayout()
     val settings by vm.repository.settings.collectAsState()
     val cookies by vm.repository.cookies.collectAsState()
     val searchHistory by vm.repository.searchHistory.collectAsState()
@@ -275,7 +312,6 @@ private fun GoMusicRoot(
     val downloadTasks by vm.downloadManager.tasks.collectAsState()
     val playback by vm.playerController.state.collectAsState()
 
-    var currentTabIdx by rememberSaveable { mutableIntStateOf(0) }
     val snackbarHostState = remember { SnackbarHostState() }
 
     LaunchedEffect(ui.toastMessage) {
@@ -291,147 +327,235 @@ private fun GoMusicRoot(
         }
     }
 
-    BackHandler(enabled = ui.showEqualizerSheet || ui.showNowPlaying || ui.detailPage != null) {
-        when {
-            ui.showEqualizerSheet -> vm.setShowEqualizerSheet(false)
-            ui.showNowPlaying -> vm.setShowNowPlaying(false)
-            ui.detailPage?.batchMode == true -> vm.toggleDetailBatchMode(false)
-            ui.detailPage?.isReordering == true -> vm.setDetailReordering(false)
-            ui.detailPage?.searchVisible == true -> vm.setDetailSearchVisible(false)
-            ui.detailPage != null -> vm.closeDetailPage()
-        }
+    val backAction = AppBackStackResolver.resolveBackAction(
+        diagnosticViewerVisible = ui.diagnosticViewerVisible,
+        showEqualizerSheet = ui.showEqualizerSheet,
+        showQueueSheet = ui.showQueueSheet,
+        showNowPlaying = ui.showNowPlaying,
+        hasDetailPage = ui.detailPage != null,
+        detailBatchMode = ui.detailPage?.batchMode == true,
+        detailIsReordering = ui.detailPage?.isReordering == true,
+        detailSearchVisible = ui.detailPage?.searchVisible == true,
+        activeTab = ui.activeTab,
+    )
+    BackHandler(enabled = backAction != BackNavigationAction.NONE) {
+        vm.handleBackNavigation()
     }
 
     val activeDownloadCount = downloadTasks.count { it.status.isActive }
 
+    val renderActiveTabScreen: @Composable () -> Unit = {
+        when (ui.activeTab) {
+            MainTabRoute.SEARCH -> SearchScreen(
+                ui = ui,
+                settings = settings,
+                playback = playback,
+                searchHistory = searchHistory,
+                favorites = favorites,
+                vm = vm,
+            )
+            MainTabRoute.DISCOVER -> DiscoverScreen(
+                ui = ui,
+                cookies = cookies,
+                onWebLogin = onWebLogin,
+                vm = vm,
+                brandName = settings.effectiveAppName,
+            )
+            MainTabRoute.DOWNLOADS -> DownloadsScreen(tasks = downloadTasks, vm = vm)
+            MainTabRoute.LIBRARY -> LibraryScreen(
+                ui = ui,
+                playback = playback,
+                favorites = favorites,
+                recentPlayed = recentPlayed,
+                collections = collections,
+                listeningStats = listeningStats,
+                cookies = cookies,
+                onWebLogin = onWebLogin,
+                onImportM3u8 = onImportM3u8,
+                vm = vm,
+            )
+            MainTabRoute.SETTINGS -> SettingsScreen(
+                settings = settings,
+                cookies = cookies,
+                audioCacheBytes = ui.audioCacheBytes,
+                lastWebDavBackupMs = lastWebDavBackupMs,
+                isBackupBusy = ui.isBackupBusy,
+                overlayAllowed = ui.overlayAllowed,
+                notificationsAllowed = ui.notificationsAllowed,
+                ignoringBatteryOptimizations = ui.ignoringBatteryOptimizations,
+                activeLauncherIcon = ui.activeLauncherIcon,
+                updateState = ui.updateState,
+                diagnosticSummary = ui.diagnosticSummary,
+                onOpenLyricsPermission = { enableOnGrant ->
+                    context.startActivity(DesktopLyricsPermissionActivity.intent(context, enableOnGrant))
+                },
+                onOpenBatterySettings = {
+                    val appDetails = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                        data = Uri.fromParts("package", context.packageName, null)
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    val batteryList = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    runCatching { context.startActivity(batteryList) }
+                        .onFailure { runCatching { context.startActivity(appDetails) } }
+                },
+                onSetDesktopLyrics = { enabled ->
+                    if (enabled && !Settings.canDrawOverlays(context)) {
+                        context.startActivity(DesktopLyricsPermissionActivity.intent(context, enableOnGrant = true))
+                    } else {
+                        vm.setDesktopLyricsEnabled(enabled)
+                    }
+                },
+                onPickCustomSplash = onPickCustomSplash,
+                onPreviewSplash = onPreviewSplash,
+                onWebLogin = onWebLogin,
+                onExportBackupJson = onExportBackupJson,
+                onImportBackupJson = onImportBackupJson,
+                onImportM3u8 = onImportM3u8,
+                vm = vm,
+            )
+        }
+    }
+
     Box(modifier = Modifier.fillMaxSize()) {
-        Scaffold(
-            snackbarHost = { SnackbarHost(snackbarHostState) },
-            bottomBar = {
-                Column {
-                    MiniPlayerBar(
-                        state = playback,
-                        onOpenFullPlayer = { vm.setShowNowPlaying(true) },
-                        onTogglePlay = vm.playerController::togglePlayPause,
-                        onNext = vm.playerController::playNext,
-                        onOpenQueue = { vm.setShowQueueSheet(true) },
-                    )
-                    NavigationBar {
-                        MainTab.entries.forEachIndexed { idx, tab ->
-                            NavigationBarItem(
-                                selected = currentTabIdx == idx,
+        if (adaptive.useNavigationRail) {
+            // Foldable / Landscape / Tablet Adaptive Layout (NavigationRail + Optional Side-by-Side Master-Detail)
+            Scaffold(
+                snackbarHost = { SnackbarHost(snackbarHostState) },
+            ) { innerPadding ->
+                Row(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(innerPadding),
+                ) {
+                    NavigationRail {
+                        Spacer(Modifier.weight(0.3f))
+                        MainTabRoute.entries.forEach { route ->
+                            NavigationRailItem(
+                                selected = ui.activeTab == route,
                                 onClick = {
-                                    if (ui.detailPage != null) {
-                                        vm.closeDetailPage()
-                                    }
-                                    currentTabIdx = idx
-                                    if (tab == MainTab.SETTINGS) vm.refreshCacheSize()
+                                    // Keep split detail pane open when switching between browse tabs on expanded displays
+                                    vm.selectTab(route, closeDetail = !adaptive.useMasterDetailSplitPane)
                                 },
                                 icon = {
-                                    if (tab == MainTab.DOWNLOADS && activeDownloadCount > 0) {
-                                        BadgedBox(badge = { Badge { Text(activeDownloadCount.toString()) } }) {
-                                            Icon(tab.icon, contentDescription = tab.label)
-                                        }
-                                    } else if (tab == MainTab.SETTINGS && ui.updateState.hasUpdate) {
-                                        BadgedBox(badge = { Badge() }) {
-                                            Icon(tab.icon, contentDescription = tab.label)
-                                        }
-                                    } else {
-                                        Icon(tab.icon, contentDescription = tab.label)
-                                    }
+                                    TabBadgedIcon(
+                                        route = route,
+                                        activeDownloadCount = activeDownloadCount,
+                                        hasUpdate = ui.updateState.hasUpdate,
+                                    )
                                 },
-                                label = { Text(tab.label) },
+                                label = { Text(route.label) },
                             )
                         }
+                        Spacer(Modifier.weight(0.7f))
+                    }
+                    VerticalDivider(thickness = 0.5.dp)
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxHeight(),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxWidth(),
+                        ) {
+                            val activeDetail = ui.detailPage
+                            if (adaptive.useMasterDetailSplitPane && activeDetail != null) {
+                                Row(modifier = Modifier.fillMaxSize()) {
+                                    Box(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .fillMaxHeight(),
+                                    ) {
+                                        renderActiveTabScreen()
+                                    }
+                                    VerticalDivider(thickness = 0.5.dp)
+                                    Box(
+                                        modifier = Modifier
+                                            .weight(1.08f)
+                                            .fillMaxHeight(),
+                                    ) {
+                                        DetailPageOverlay(
+                                            detail = activeDetail,
+                                            playback = playback,
+                                            favorites = favorites,
+                                            onExportM3u8 = { onExportM3u8(activeDetail.title) },
+                                            vm = vm,
+                                        )
+                                    }
+                                }
+                            } else {
+                                renderActiveTabScreen()
+                                activeDetail?.let { detail ->
+                                    DetailPageOverlay(
+                                        detail = detail,
+                                        playback = playback,
+                                        favorites = favorites,
+                                        onExportM3u8 = { onExportM3u8(detail.title) },
+                                        vm = vm,
+                                    )
+                                }
+                            }
+                        }
+                        MiniPlayerBar(
+                            state = playback,
+                            onOpenFullPlayer = { vm.setShowNowPlaying(true) },
+                            onTogglePlay = vm.playerController::togglePlayPause,
+                            onNext = vm.playerController::playNext,
+                            onOpenQueue = { vm.setShowQueueSheet(true) },
+                        )
                     }
                 }
-            },
-        ) { innerPadding ->
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(innerPadding),
-            ) {
-                when (MainTab.entries[currentTabIdx]) {
-                    MainTab.SEARCH -> SearchScreen(
-                        ui = ui,
-                        settings = settings,
-                        playback = playback,
-                        searchHistory = searchHistory,
-                        favorites = favorites,
-                        vm = vm,
-                    )
-                    MainTab.DISCOVER -> DiscoverScreen(
-                        ui = ui,
-                        cookies = cookies,
-                        onWebLogin = onWebLogin,
-                        vm = vm,
-                        brandName = settings.effectiveAppName,
-                    )
-                    MainTab.DOWNLOADS -> DownloadsScreen(tasks = downloadTasks, vm = vm)
-                    MainTab.LIBRARY -> LibraryScreen(
-                        ui = ui,
-                        playback = playback,
-                        favorites = favorites,
-                        recentPlayed = recentPlayed,
-                        collections = collections,
-                        listeningStats = listeningStats,
-                        cookies = cookies,
-                        onWebLogin = onWebLogin,
-                        onImportM3u8 = onImportM3u8,
-                        vm = vm,
-                    )
-                    MainTab.SETTINGS -> SettingsScreen(
-                        settings = settings,
-                        cookies = cookies,
-                        audioCacheBytes = ui.audioCacheBytes,
-                        lastWebDavBackupMs = lastWebDavBackupMs,
-                        isBackupBusy = ui.isBackupBusy,
-                        overlayAllowed = ui.overlayAllowed,
-                        notificationsAllowed = ui.notificationsAllowed,
-                        ignoringBatteryOptimizations = ui.ignoringBatteryOptimizations,
-                        activeLauncherIcon = ui.activeLauncherIcon,
-                        updateState = ui.updateState,
-                        onOpenLyricsPermission = { enableOnGrant ->
-                            context.startActivity(DesktopLyricsPermissionActivity.intent(context, enableOnGrant))
-                        },
-                        onOpenBatterySettings = {
-                            val appDetails = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
-                                data = Uri.fromParts("package", context.packageName, null)
-                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+        } else {
+            // Compact Phone Portrait Layout (Bottom NavigationBar + Stacked Overlay)
+            Scaffold(
+                snackbarHost = { SnackbarHost(snackbarHostState) },
+                bottomBar = {
+                    Column {
+                        MiniPlayerBar(
+                            state = playback,
+                            onOpenFullPlayer = { vm.setShowNowPlaying(true) },
+                            onTogglePlay = vm.playerController::togglePlayPause,
+                            onNext = vm.playerController::playNext,
+                            onOpenQueue = { vm.setShowQueueSheet(true) },
+                        )
+                        NavigationBar {
+                            MainTabRoute.entries.forEach { route ->
+                                NavigationBarItem(
+                                    selected = ui.activeTab == route,
+                                    onClick = { vm.selectTab(route, closeDetail = true) },
+                                    icon = {
+                                        TabBadgedIcon(
+                                            route = route,
+                                            activeDownloadCount = activeDownloadCount,
+                                            hasUpdate = ui.updateState.hasUpdate,
+                                        )
+                                    },
+                                    label = { Text(route.label) },
+                                )
                             }
-                            val batteryList = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS).apply {
-                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                            }
-                            runCatching { context.startActivity(batteryList) }
-                                .onFailure { runCatching { context.startActivity(appDetails) } }
-                        },
-                        onSetDesktopLyrics = { enabled ->
-                            if (enabled && !Settings.canDrawOverlays(context)) {
-                                context.startActivity(DesktopLyricsPermissionActivity.intent(context, enableOnGrant = true))
-                            } else {
-                                vm.setDesktopLyricsEnabled(enabled)
-                            }
-                        },
-                        onPickCustomSplash = onPickCustomSplash,
-                        onPreviewSplash = onPreviewSplash,
-                        onWebLogin = onWebLogin,
-                        onExportBackupJson = onExportBackupJson,
-                        onImportBackupJson = onImportBackupJson,
-                        onImportM3u8 = onImportM3u8,
-                        vm = vm,
-                    )
-                }
-
-                // Playlist/Album/Toplist detail overlay inside main content (keeps mini player + nav accessible)
-                ui.detailPage?.let { detail ->
-                    DetailPageOverlay(
-                        detail = detail,
-                        playback = playback,
-                        favorites = favorites,
-                        onExportM3u8 = { onExportM3u8(detail.title) },
-                        vm = vm,
-                    )
+                        }
+                    }
+                },
+            ) { innerPadding ->
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(innerPadding),
+                ) {
+                    renderActiveTabScreen()
+                    ui.detailPage?.let { detail ->
+                        DetailPageOverlay(
+                            detail = detail,
+                            playback = playback,
+                            favorites = favorites,
+                            onExportM3u8 = { onExportM3u8(detail.title) },
+                            vm = vm,
+                        )
+                    }
                 }
             }
         }
@@ -522,6 +646,22 @@ private fun GoMusicRoot(
                 onInstallDownloaded = vm::installDownloadedUpdate,
                 onOpenReleasePage = vm::openReleasePage,
                 onIgnoreVersion = vm::ignoreLatestUpdateVersion,
+            )
+        }
+
+        if (ui.diagnosticViewerVisible) {
+            DiagnosticLogViewerDialog(
+                reportText = ui.diagnosticPreviewText,
+                onDismiss = vm::dismissDiagnosticViewer,
+                onCopyAll = {
+                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                    if (cm != null && ui.diagnosticPreviewText.isNotBlank()) {
+                        cm.setPrimaryClip(ClipData.newPlainText("GoMusicDiagnosticLog", ui.diagnosticPreviewText))
+                        vm.showToast("已复制脱敏诊断日志到剪贴板")
+                    }
+                },
+                onShareFile = vm::shareDiagnosticReport,
+                onClearLogs = vm::clearDiagnosticLogs,
             )
         }
 
