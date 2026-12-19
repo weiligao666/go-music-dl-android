@@ -810,10 +810,8 @@ class PlayerController(
             var playUri = stream.url
             val isEncrypted = stream.encryptedMode.isNotEmpty() && stream.decryptKey.isNotEmpty()
             if (isEncrypted) {
-                val cachedPath = decryptStreamToCache(actualSong, stream)
-                if (cachedPath != null) {
-                    playUri = Uri.fromFile(cachedPath).toString()
-                }
+                val cachedPath = decryptStreamToCache(actualSong, stream) ?: return@launch
+                playUri = Uri.fromFile(cachedPath).toString()
             }
             ensureActive()
             if (playUri.startsWith("http")) {
@@ -1128,9 +1126,11 @@ class PlayerController(
             val isEncrypted = stream.encryptedMode.isNotEmpty() && stream.decryptKey.isNotEmpty()
             if (isEncrypted) {
                 val cachedPath = decryptStreamToCache(actualSong, stream)
-                if (cachedPath != null) {
-                    playUri = Uri.fromFile(cachedPath).toString()
+                if (cachedPath == null) {
+                    reportResolutionFailure("音频解密失败，无法播放加密音源（可登录 VIP 账号或手动换源）")
+                    return@launch
                 }
+                playUri = Uri.fromFile(cachedPath).toString()
             }
 
             ensureActive()
@@ -1248,8 +1248,10 @@ class PlayerController(
             when (stream.encryptedMode) {
                 "migu_z3d" -> CryptoUtils.decryptMiguZ3DFile(rawTemp, outTemp, stream.decryptKey)
                 "soda_cenc" -> {
-                    val plain = CryptoUtils.decryptSodaMp4(rawTemp.readBytes(), stream.decryptKey)
-                    FileOutputStream(outTemp).use { it.write(plain) }
+                    if (!CryptoUtils.decryptSodaMp4File(rawTemp, outTemp, stream.decryptKey)) {
+                        runCatching { outTemp.delete() }
+                        return@withContext null
+                    }
                 }
                 else -> rawTemp.copyTo(outTemp, overwrite = true)
             }

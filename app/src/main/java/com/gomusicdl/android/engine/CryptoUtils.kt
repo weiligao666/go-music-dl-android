@@ -4,6 +4,7 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.RandomAccessFile
 import java.math.BigInteger
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -757,6 +758,244 @@ object CryptoUtils {
             }
         }
         return out
+    }
+
+    private data class FileMp4Box(val type: String, val offset: Long, val headerSize: Int, val size: Long) {
+        val dataStart: Long get() = offset + headerSize
+        val end: Long get() = offset + size
+    }
+
+    private fun readFileBoxHeader(raf: RandomAccessFile, pos: Long, limit: Long): FileMp4Box? {
+        if (pos < 0 || pos + 8 > limit) return null
+        raf.seek(pos)
+        val hdr = ByteArray(8)
+        raf.readFully(hdr)
+        var size = readU32BE(hdr, 0)
+        var headerSize = 8
+        if (size == 1L) {
+            if (pos + 16 > limit) return null
+            val ext = ByteArray(8)
+            raf.readFully(ext)
+            size = ByteBuffer.wrap(ext).order(ByteOrder.BIG_ENDIAN).long
+            headerSize = 16
+        } else if (size == 0L) {
+            size = limit - pos
+        }
+        if (size < headerSize || pos + size > limit) return null
+        return FileMp4Box(String(hdr, 4, 4, Charsets.ISO_8859_1), pos, headerSize, size)
+    }
+
+    private fun iterFileBoxes(raf: RandomAccessFile, start: Long, end: Long): List<FileMp4Box> {
+        val boxes = ArrayList<FileMp4Box>()
+        var ptr = start
+        var guard = 0
+        while (ptr + 8 <= end && guard++ < 100_000) {
+            val box = readFileBoxHeader(raf, ptr, end) ?: break
+            boxes.add(box)
+            if (box.size <= 0) break
+            ptr = box.end
+        }
+        return boxes
+    }
+
+    private fun findFileBoxRecursive(
+        raf: RandomAccessFile,
+        start: Long,
+        end: Long,
+        targetType: String,
+        depth: Int = 0,
+    ): FileMp4Box? {
+        if (depth > 8) return null
+        for (box in iterFileBoxes(raf, start, end)) {
+            if (box.type == targetType) return box
+            val childStart = when (box.type) {
+                "moov", "trak", "mdia", "minf", "stbl", "sinf", "schi" -> box.dataStart
+                "stsd" -> box.dataStart + 8
+                "enca", "mp4a", "alac", "fLaC" -> box.dataStart + 28
+                else -> -1L
+            }
+            if (childStart in box.dataStart until box.end) {
+                val found = findFileBoxRecursive(raf, childStart, box.end, targetType, depth + 1)
+                if (found != null) return found
+            }
+        }
+        return null
+    }
+
+    private fun decryptFileRange(
+        raf: RandomAccessFile,
+        cipher: Cipher,
+        start: Long,
+        length: Long,
+        inBuf: ByteArray,
+    ): Boolean {
+        var off = start
+        val end = start + length
+        while (off < end) {
+            val n = minOf(inBuf.size.toLong(), end - off).toInt()
+            raf.seek(off)
+            raf.readFully(inBuf, 0, n)
+            val dec = cipher.update(inBuf, 0, n) ?: ByteArray(0)
+            if (dec.isNotEmpty()) {
+                raf.seek(off)
+                raf.write(dec)
+            }
+            off += n
+        }
+        return true
+    }
+
+    /**
+     * File-based streaming variant of [decryptSodaMp4].
+     *
+     * Copies [input] to [output], then decrypts CENC AES-CTR samples and patches the
+     * sample entry `enca` -> `frma` in place through [RandomAccessFile], bounding memory to
+     * ~64 KiB regardless of track size. Returns false when the container is encrypted but
+     * lacks required CENC metadata (moov/mdat/stbl/stsz/senc), so callers can intercept the
+     * failure instead of persisting an unplayable ciphertext file.
+     */
+    fun decryptSodaMp4File(input: File, output: File, playAuth: String): Boolean {
+        if (!input.exists() || input.length() < 16L) return false
+        val ok = try {
+            val key = sodaExtractAesKey(playAuth)
+            if (output.exists()) output.delete()
+            input.copyTo(output, overwrite = true)
+            RandomAccessFile(output, "rw").use { raf ->
+                val fileLen = raf.length()
+                val topBoxes = iterFileBoxes(raf, 0, fileLen)
+                val moov = topBoxes.firstOrNull { it.type == "moov" } ?: return@use false
+                val mdat = topBoxes.firstOrNull { it.type == "mdat" } ?: return@use false
+                val stbl = findFileBoxRecursive(raf, moov.dataStart, moov.end, "stbl") ?: return@use false
+                val stsd = findFileBoxRecursive(raf, stbl.dataStart, stbl.end, "stsd") ?: return@use false
+                val stsz = findFileBoxRecursive(raf, stbl.dataStart, stbl.end, "stsz") ?: return@use false
+
+                if (stsd.end - stsd.dataStart > 8L * 1024 * 1024) return@use false
+                val stsdBytes = ByteArray((stsd.end - stsd.dataStart).toInt())
+                raf.seek(stsd.dataStart)
+                raf.readFully(stsdBytes)
+                var encaPos = -1
+                var origFmt: ByteArray? = null
+                for (p in 0..stsdBytes.size - 4) {
+                    if (encaPos < 0 && stsdBytes[p] == 'e'.code.toByte() && stsdBytes[p + 1] == 'n'.code.toByte() &&
+                        stsdBytes[p + 2] == 'c'.code.toByte() && stsdBytes[p + 3] == 'a'.code.toByte()
+                    ) {
+                        encaPos = p
+                    }
+                    if (p + 8 <= stsdBytes.size && stsdBytes[p] == 'f'.code.toByte() && stsdBytes[p + 1] == 'r'.code.toByte() &&
+                        stsdBytes[p + 2] == 'm'.code.toByte() && stsdBytes[p + 3] == 'a'.code.toByte()
+                    ) {
+                        origFmt = stsdBytes.copyOfRange(p + 4, p + 8)
+                    }
+                }
+                val senc = findFileBoxRecursive(raf, moov.dataStart, moov.end, "senc")
+                if (encaPos < 0) return@use senc == null
+                if (senc == null) return@use false
+
+                if (stsz.dataStart + 12 > stsz.end) return@use false
+                raf.seek(stsz.dataStart)
+                val stszHead = ByteArray(12)
+                raf.readFully(stszHead)
+                val sampleSizeFixed = readU32BE(stszHead, 4).toInt()
+                val sampleCount = readU32BE(stszHead, 8).toInt()
+                if (sampleCount < 0 || sampleCount > 1_000_000) return@use false
+                val sampleSizes = IntArray(sampleCount)
+                if (sampleSizeFixed != 0) {
+                    if (sampleSizeFixed < 0) return@use false
+                    java.util.Arrays.fill(sampleSizes, sampleSizeFixed)
+                } else {
+                    val sizeBytes = ByteArray(sampleCount * 4)
+                    if (stsz.dataStart + 12 + sizeBytes.size > stsz.end) return@use false
+                    raf.seek(stsz.dataStart + 12)
+                    raf.readFully(sizeBytes)
+                    for (i in 0 until sampleCount) {
+                        val sz = readU32BE(sizeBytes, i * 4).toInt()
+                        if (sz < 0) return@use false
+                        sampleSizes[i] = sz
+                    }
+                }
+
+                val tenc = findFileBoxRecursive(raf, stbl.dataStart, stbl.end, "tenc")
+                var ivSize = 8
+                if (tenc != null && tenc.dataStart + 7 < tenc.end) {
+                    raf.seek(tenc.dataStart + 7)
+                    val v = raf.read()
+                    if (v == 8 || v == 16) ivSize = v
+                }
+
+                if (senc.end - senc.dataStart > 32L * 1024 * 1024) return@use false
+                val sencBytes = ByteArray((senc.end - senc.dataStart).toInt())
+                raf.seek(senc.dataStart)
+                raf.readFully(sencBytes)
+                if (sencBytes.size < 8) return@use false
+                val sencFlags = readU32BE(sencBytes, 0).toInt() and 0x00FFFFFF
+                val hasSubsamples = (sencFlags and 0x02) != 0
+                val sencCount = readU32BE(sencBytes, 4).toInt()
+                if (sencCount <= 0 || sencCount > 1_000_000) return@use false
+                var sPtr = 8
+                val sencIvs = ArrayList<ByteArray>(minOf(sencCount, sampleCount))
+                val sencSubs = ArrayList<List<Pair<Int, Int>>>(minOf(sencCount, sampleCount))
+                for (i in 0 until sencCount) {
+                    if (sPtr + ivSize > sencBytes.size) break
+                    val iv = sencBytes.copyOfRange(sPtr, sPtr + ivSize)
+                    sPtr += ivSize
+                    sencIvs.add(iv)
+                    if (hasSubsamples && sPtr + 2 <= sencBytes.size) {
+                        val subCount = readU16BE(sencBytes, sPtr)
+                        sPtr += 2
+                        val subs = ArrayList<Pair<Int, Int>>(subCount)
+                        for (j in 0 until subCount) {
+                            if (sPtr + 6 > sencBytes.size) break
+                            val clear = readU16BE(sencBytes, sPtr)
+                            val enc = readU32BE(sencBytes, sPtr + 2).toInt()
+                            sPtr += 6
+                            subs.add(clear to enc)
+                        }
+                        sencSubs.add(subs)
+                    } else {
+                        sencSubs.add(emptyList())
+                    }
+                }
+                if (sencIvs.isEmpty()) return@use false
+
+                val inBuf = ByteArray(64 * 1024)
+                var readPtr = mdat.dataStart
+                for (i in sampleSizes.indices) {
+                    val len = sampleSizes[i]
+                    if (readPtr + len > mdat.end) return@use false
+                    if (i < sencIvs.size && len > 0) {
+                        val fullIv = ByteArray(16)
+                        System.arraycopy(sencIvs[i], 0, fullIv, 0, minOf(16, sencIvs[i].size))
+                        val cipher = Cipher.getInstance("AES/CTR/NoPadding")
+                        cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(key, "AES"), IvParameterSpec(fullIv))
+                        val subs = sencSubs[i]
+                        if (subs.isEmpty()) {
+                            decryptFileRange(raf, cipher, readPtr, len.toLong(), inBuf)
+                        } else {
+                            var pos = readPtr
+                            val sampleEnd = readPtr + len
+                            for ((clear, enc) in subs) {
+                                pos = minOf(pos + clear, sampleEnd)
+                                val encLen = minOf(enc.toLong(), sampleEnd - pos).toInt()
+                                if (encLen > 0) {
+                                    decryptFileRange(raf, cipher, pos, encLen.toLong(), inBuf)
+                                    pos += encLen
+                                }
+                            }
+                        }
+                    }
+                    readPtr += len
+                }
+
+                val orig = origFmt ?: "mp4a".toByteArray(Charsets.US_ASCII)
+                raf.seek(stsd.dataStart + encaPos)
+                raf.write(orig)
+                true
+            }
+        } catch (_: Exception) {
+            false
+        }
+        if (!ok) runCatching { if (output.exists()) output.delete() }
+        return ok
     }
 
     // --- 7. Qianqian, Jamendo, JOOX Signing ---

@@ -1,4 +1,4 @@
-# Go Music Android (v1.7.4)
+# Go Music Android (v1.7.5)
 
 基于 Windows 桌面端 `music-dl-desktop.exe`（`go-music-dl v1.0.15` + `music-lib`）核心协议与功能架构，使用 **Kotlin + Jetpack Compose + Material 3 + Media3 (ExoPlayer)** 原生构建的 Android 手机端多平台音乐搜索、试听与下载软件。
 
@@ -7,6 +7,18 @@
 - **Gradle Release 输出路径**：`app/build/outputs/apk/release/app-release.apk`
 - **升级**：延用 v1.1.0 起的 Release 签名，可覆盖安装；v1.0.0 Debug 的签名不同。
 - **图标未刷新**：小米／澎湃 OS 覆盖安装或切换图标后，桌面可能需 2～5 秒刷新；首次从 v1.5.0/v1.5.1 升级到双入口别名架构时，若原桌面图标消失，从应用抽屉/桌尾重新拖出即可。
+
+## v1.7.5 12 平台聚合搜索、专辑与播放链路全面修复
+- **Bilibili 播放恢复**：去掉写死的静态 Cookie，改为实时请求 `x/frontend/finger/spi` 获取动态 `buvid3/buvid4` 指纹；未登录 SESSDATA 时不携带 Cookie 调用 `playurl`（`fnval=80`），DASH 音频流恢复可用，登录后则自动携带登录 Cookie 获取更高码率。
+- **QQ 音乐搜索与播放修复**：专辑搜索改用 `smartbox_new` 接口返回真实专辑列表；播放直链改用 `vkey.GetVkeyServer / CgiGetVkey` 并补齐顶层 `loginUin`、`comm` 的 `uin/format/ct/cv` 字段，免费曲稳定取得 `M500/...mp3` 直链（VIP 曲匿名仍受上游限制），换源与下载均可正常解析。
+- **汽水音乐完整补齐**：搜索补齐专辑/歌单实体；专辑详情切换到 PC 端 `/luna/pc/albums/{id}` 端点；单曲解析改用分享页 SSR `audioWithLyricsOption` 并支持短时重试；时长按秒/毫秒自适应解析；试听片段按 `group_playable_level`、`previewStart/previewEnd` 精确识别，不再把完整可播曲误标为 VIP/试听；同时修复仅下载受限曲目被误判为 VIP 的问题。
+- **JOOX 单曲、歌词与音质修复**：`getSongById`、`getLyrics` 与 `resolveStream` 统一走签名的 `openjoox2/v1/track` 接口，支持 `lrc_content` Base64 歌词解码与按音质档位选择 `play_url_list`（320k/192k/128k/64k），废弃的 `web_get_songinfo` 仅作兜底。
+- **Apple Music 专辑详情修复**：搜索结果与专辑详情自动跨 `cn/hk/us` 区检索，跳过无曲目的空壳专辑，仅返回包含可播曲目的专辑；试听标记继续明确标注 `preview`。
+- **千千音乐、Jamendo 与咪咕修复**：千千补齐专辑搜索/专辑详情/单曲信息与免费曲 `tracklink` 解析；Jamendo 改用新版 API（动态刷新 `X-Jam-Version`、`X-Jam-Call` 签名、`stream/download` 字段、专辑/精选歌单/歌词支持，并允许在设置中配置 v3 `client_id` / Cookie）；咪咕对缺失时长的流按码率与文件大小精确估算。
+- **12 平台能力矩阵对齐**：修正 Bilibili、汽水、5sing、千千、Jamendo、JOOX、Apple 的支持能力标记，不再展示未实现的歌单/专辑/分类/榜单入口；全部 12 平台统一支持 Cookie 更新。
+- **跨源换源与分享链接扩展**：跨源换源池扩展至 11 个平台（排除试听类 Apple 与本地），新增基于时长的容差匹配 `durationCompatible` 与 `selectFallbackCandidate`，避免换源错配长视频/不同版本；链接解析新增 5sing、千千（91q）、JOOX、Jamendo、Apple Music、汽水专辑/单曲。
+- **汽水加密流（CENC）流式解密**：新增基于 `RandomAccessFile` 的 `decryptSodaMp4File`，直接对磁盘文件原地流式处理 fMP4 `moov/senc/stsd` 盒子并写回解密后的 `mdat`，大文件不再整文件读入内存；解密失败时删除临时文件并直接终止播放/下载，不再静默播放加密字节。
+- **真网回归**：网易云、QQ、酷狗、酷我、咪咕、5sing、千千、JOOX、汽水、Bilibili、Apple、Jamendo 免费曲均完成搜索、详情/专辑、播放直链与歌词实测（匿名状态下 VIP 曲目无直链或仅试听片段属上游版权策略）。
 
 ## v1.7.4 沉浸环绕声视觉风格统一
 - **全面统一紫色主题**：将音质弹窗与均衡器中的沉浸环绕声卡片、5.1 声场面板（轨道球形可视化、A/B 对比按钮、声场模式 Chip、强度滑块与 6 声道能量条）以及播放页音效高亮色调全面切换为与应用一致的紫色 Material 3 配色（自动适配浅色/深色模式），移除原有的黄黑配色。

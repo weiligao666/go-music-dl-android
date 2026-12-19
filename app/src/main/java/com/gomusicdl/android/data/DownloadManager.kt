@@ -633,8 +633,18 @@ class DownloadManager(
                         tempPart.delete()
                     }
                     "soda_cenc" -> {
-                        val plain = CryptoUtils.decryptSodaMp4(tempPart.readBytes(), stream.decryptKey)
-                        FileOutputStream(tempDec).use { it.write(plain) }
+                        val ok = CryptoUtils.decryptSodaMp4File(tempPart, tempDec, stream.decryptKey)
+                        if (!ok) {
+                            runCatching { tempDec.delete() }
+                            updateTask(taskId, persist = true) {
+                                it.copy(
+                                    status = DownloadStatus.FAILED,
+                                    bytesDownloaded = tempPart.length(),
+                                    message = "汽水音频解密失败（缺少 CENC 元数据或密钥不匹配），已拦截未保存加密文件",
+                                )
+                            }
+                            return
+                        }
                         audioFile = tempDec
                         tempPart.delete()
                     }

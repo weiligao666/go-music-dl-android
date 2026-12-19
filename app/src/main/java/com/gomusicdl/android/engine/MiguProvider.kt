@@ -357,9 +357,13 @@ class MiguProvider(initialCookie: String = "") : MusicProvider {
         var bestSize = 0L
         var bestBr = 128
         var bestExt = "mp3"
+        var pqSize = 0L
+        var hqSize = 0L
         formats?.forEachObject { f ->
             val ft = f.str("formatType").uppercase()
             val sz = f.str("androidSize").toLongOrNull() ?: f.str("size").toLongOrNull() ?: 0L
+            if (ft == "PQ" && sz > 0L) pqSize = sz
+            if (ft == "HQ" && sz > 0L) hqSize = sz
             val rank = when (ft) {
                 "ZQ32" -> 5
                 "ZQ24", "ZQ" -> 4
@@ -391,6 +395,13 @@ class MiguProvider(initialCookie: String = "") : MusicProvider {
                 }
             }
         }
+        val explicitDuration = item.optInt("duration").takeIf { it > 0 }
+            ?: item.str("length").let(::parseColonDuration).takeIf { it > 0 }
+        val estimatedDuration = when {
+            hqSize > 0L -> ((hqSize * 8L) / 320_000L).toInt()
+            pqSize > 0L -> ((pqSize * 8L) / 128_000L).toInt()
+            else -> 0
+        }
         val copyrightId = item.str("copyrightId")
         val songId = item.firstStr("songId", "id")
         return Song(
@@ -399,7 +410,7 @@ class MiguProvider(initialCookie: String = "") : MusicProvider {
             artist = artist,
             album = albumName,
             albumId = albumId,
-            duration = item.optInt("duration").takeIf { it > 0 } ?: item.str("length").let(::parseColonDuration),
+            duration = explicitDuration ?: estimatedDuration,
             size = bestSize,
             bitrate = bestBr,
             source = source.id,

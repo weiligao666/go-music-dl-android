@@ -363,22 +363,13 @@ class MusicAggregator(
         target: Song,
         quality: AudioQuality,
     ): Pair<Song, ResolvedStream>? {
-        val baseFallbackOrder = listOf(
-            MusicSource.KUWO,
-            MusicSource.MIGU,
-            MusicSource.NETEASE,
-            MusicSource.KUGOU,
-            MusicSource.QQ,
-            MusicSource.BILIBILI,
-        ).filter { it.id != target.source }
+        val baseFallbackOrder = CROSS_SOURCE_FALLBACK_POOL.filter { it.id != target.source }
         val rankedOrder = circuitBreaker.rankSources(baseFallbackOrder)
         val query = "${target.name} ${target.artist}".trim()
         if (query.isBlank()) return null
 
-        val targetNameNorm = normalizeTitle(target.name)
-        val targetArtistNorm = normalizeTitle(target.artist)
         for (wave in rankedOrder.chunked(3)) {
-            val waveWinner = raceCrossSourceWave(wave, query, targetNameNorm, targetArtistNorm, quality)
+            val waveWinner = raceCrossSourceWave(wave, target, query, quality)
             if (waveWinner != null) return waveWinner
         }
         return null
@@ -386,15 +377,14 @@ class MusicAggregator(
 
     private suspend fun raceCrossSourceWave(
         sources: List<MusicSource>,
+        target: Song,
         query: String,
-        targetNameNorm: String,
-        targetArtistNorm: String,
         quality: AudioQuality,
     ): Pair<Song, ResolvedStream>? = coroutineScope {
         val results = Channel<Pair<Song, ResolvedStream>?>(Channel.UNLIMITED)
         val jobs = sources.map { src ->
             launch {
-                val match = resolveFallbackCandidate(src, query, targetNameNorm, targetArtistNorm, quality)
+                val match = resolveFallbackCandidate(src, target, query, quality)
                 results.trySend(match)
             }
         }
@@ -418,9 +408,8 @@ class MusicAggregator(
 
     private suspend fun resolveFallbackCandidate(
         src: MusicSource,
+        target: Song,
         query: String,
-        targetNameNorm: String,
-        targetArtistNorm: String,
         quality: AudioQuality,
     ): Pair<Song, ResolvedStream>? {
         val candidates = callGuarded(
@@ -433,15 +422,7 @@ class MusicAggregator(
             prov.searchSongs(query, limit = 6)
         }
         if (candidates.isEmpty()) return null
-        val best = candidates.firstOrNull { cand ->
-            val cn = normalizeTitle(cand.name)
-            val ca = normalizeTitle(cand.artist)
-            (cn.contains(targetNameNorm) || targetNameNorm.contains(cn)) &&
-                (targetArtistNorm.isEmpty() || ca.contains(targetArtistNorm) || targetArtistNorm.contains(ca))
-        } ?: candidates.firstOrNull { cand ->
-            val cn = normalizeTitle(cand.name)
-            cn.contains(targetNameNorm) || targetNameNorm.contains(cn)
-        } ?: return null
+        val best = selectFallbackCandidate(target, candidates) ?: return null
 
         val stream = callGuarded(
             source = src,
@@ -459,10 +440,7 @@ class MusicAggregator(
         val query = "${target.name} ${target.artist}".trim()
         if (query.isBlank()) return@withContext emptyList()
         val sources = circuitBreaker.rankSources(
-            listOf(
-                MusicSource.NETEASE, MusicSource.QQ, MusicSource.KUGOU,
-                MusicSource.KUWO, MusicSource.MIGU, MusicSource.BILIBILI,
-            ).filter { it.id != target.source }
+            CROSS_SOURCE_FALLBACK_POOL.filter { it.id != target.source }
         )
         coroutineScope {
             sources.map { src ->
@@ -828,11 +806,91 @@ class MusicAggregator(
             }
         }
 
-        if (targetUrl.contains("qishui.com") || targetUrl.contains("qishui.douyin.com") || targetUrl.contains("luna.douyin.com")) {
+        if (targetUrl.contains("5sing.kugou.com")) {
+            Regex("5sing\\.kugou\\.com/(?:m/detail/)?(yc|fc|bz)[/-](\\d+)", RegexOption.IGNORE_CASE)
+                .find(targetUrl)?.let { m ->
+                    val type = m.groupValues[1].lowercase(Locale.ROOT)
+                    val sid = m.groupValues[2]
+                    return@withContext providers[MusicSource.FIVESING]?.getSongById("$sid|$type")
+                        ?.let { ParsedLinkResult.SingleSong(it) }
+                }
+        }
+
+        if (targetUrl.contains("91q.com")) {
+            val tid = Regex("music\\.91q\\.com/(?:#/)?song/([A-Za-z0-9]+)", RegexOption.IGNORE_CASE)
+                .find(targetUrl)?.groupValues?.get(1)
+                ?: Regex("[?&](?:TSID|tsid|assetId)=([A-Za-z0-9]+)").find(targetUrl)?.groupValues?.get(1)
+            if (tid != null) {
+                return@withContext providers[MusicSource.QIANQIAN]?.getSongById(tid)?.let { ParsedLinkResult.SingleSong(it) }
+            }
+            Regex("music\\.91q\\.com/(?:#/)?album/([A-Za-z0-9]+)", RegexOption.IGNORE_CASE)
+                .find(targetUrl)?.groupValues?.get(1)?.let { aid ->
+                    return@withContext providers[MusicSource.QIANQIAN]?.getAlbumDetail(aid)?.let {
+                        ParsedLinkResult.TrackCollection(it.first, it.second)
+                    }
+                }
+            Regex("music\\.91q\\.com/(?:#/)?(?:songlist|tracklist)/([A-Za-z0-9]+)", RegexOption.IGNORE_CASE)
+                .find(targetUrl)?.groupValues?.get(1)?.let { pid ->
+                    return@withContext providers[MusicSource.QIANQIAN]?.getPlaylistDetail(pid)?.let {
+                        ParsedLinkResult.TrackCollection(it.first, it.second)
+                    }
+                }
+        }
+
+        if (targetUrl.contains("joox.com")) {
+            val sid = Regex("joox\\.com/(?:[a-z_]+/)?(?:single|song|mv)/([A-Za-z0-9_=-]+)", RegexOption.IGNORE_CASE)
+                .find(targetUrl)?.groupValues?.get(1)
+                ?: Regex("[?&](?:musicid|songid|id)=(\\d+)", RegexOption.IGNORE_CASE)
+                    .find(targetUrl)?.groupValues?.get(1)
+            if (sid != null) {
+                return@withContext providers[MusicSource.JOOX]?.getSongById(sid)?.let { ParsedLinkResult.SingleSong(it) }
+            }
+        }
+
+        if (targetUrl.contains("jamendo.com")) {
+            Regex("jamendo\\.com/(?:[a-z]{2}/)?playlist/(\\d+)", RegexOption.IGNORE_CASE)
+                .find(targetUrl)?.groupValues?.get(1)?.let { pid ->
+                    return@withContext providers[MusicSource.JAMENDO]?.getPlaylistDetail(pid)?.let {
+                        ParsedLinkResult.TrackCollection(it.first, it.second)
+                    }
+                }
+            Regex("jamendo\\.com/(?:[a-z]{2}/)?track/(\\d+)", RegexOption.IGNORE_CASE)
+                .find(targetUrl)?.groupValues?.get(1)?.let { tid ->
+                    return@withContext providers[MusicSource.JAMENDO]?.getSongById(tid)?.let { ParsedLinkResult.SingleSong(it) }
+                }
+        }
+
+        if (targetUrl.contains("music.apple.com")) {
+            val iParam = Regex("[?&]i=(\\d+)").find(targetUrl)?.groupValues?.get(1)
+            val songPath = Regex("music\\.apple\\.com/(?:[a-z]{2}/)?song/(?:[^/?#]+/)?(\\d+)", RegexOption.IGNORE_CASE)
+                .find(targetUrl)?.groupValues?.get(1)
+            val sid = iParam ?: songPath
+            if (sid != null) {
+                return@withContext providers[MusicSource.APPLE]?.getSongById(sid)?.let { ParsedLinkResult.SingleSong(it) }
+            }
+            Regex("music\\.apple\\.com/(?:[a-z]{2}/)?album/(?:[^/?#]+/)?(\\d+)", RegexOption.IGNORE_CASE)
+                .find(targetUrl)?.groupValues?.get(1)?.let { aid ->
+                    return@withContext providers[MusicSource.APPLE]?.getAlbumDetail(aid)?.let {
+                        ParsedLinkResult.TrackCollection(it.first, it.second)
+                    }
+                }
+        }
+
+        if (targetUrl.contains("qishui.com") || targetUrl.contains("qishui.douyin.com") ||
+            targetUrl.contains("luna.douyin.com") || targetUrl.contains("music.douyin.com")
+        ) {
             Regex("playlist_id=(\\d+)|playlist/(\\d+)").find(targetUrl)?.let { m ->
                 val pid = m.groupValues.drop(1).firstOrNull { it.isNotEmpty() }
                 if (pid != null) {
                     return@withContext providers[MusicSource.SODA]?.getPlaylistDetail(pid)?.let {
+                        ParsedLinkResult.TrackCollection(it.first, it.second)
+                    }
+                }
+            }
+            Regex("album_id=(\\d+)|album/(\\d+)").find(targetUrl)?.let { m ->
+                val aid = m.groupValues.drop(1).firstOrNull { it.isNotEmpty() }
+                if (aid != null) {
+                    return@withContext providers[MusicSource.SODA]?.getAlbumDetail(aid)?.let {
                         ParsedLinkResult.TrackCollection(it.first, it.second)
                     }
                 }
@@ -930,10 +988,7 @@ class MusicAggregator(
         return current
     }
 
-    private fun normalizeTitle(raw: String): String =
-        raw.lowercase(Locale.ROOT)
-            .replace(Regex("\\([^)]*\\)|（[^）]*）|\\[[^]]*]"), "")
-            .replace(Regex("[^\\p{L}\\p{Nd}]"), "")
+    private fun normalizeTitle(raw: String): String = normalizeMatchTitle(raw)
 
     companion object {
         const val SEARCH_PROVIDER_TIMEOUT_MS = 4_800L
@@ -943,6 +998,61 @@ class MusicAggregator(
         const val SEARCH_CACHE_TTL_MS = 45_000L
         const val STREAM_CACHE_TTL_MS = 120_000L
         private const val PROGRESSIVE_EMIT_INTERVAL_MS = 120L
+
+        /**
+         * 跨源换源候选池：覆盖除预览源（Apple 公开接口仅 30s）以外的全部 11 个在线平台。
+         * 熔断器会选择健康源优先探测。
+         */
+        internal val CROSS_SOURCE_FALLBACK_POOL: List<MusicSource> = listOf(
+            MusicSource.KUWO,
+            MusicSource.MIGU,
+            MusicSource.NETEASE,
+            MusicSource.KUGOU,
+            MusicSource.QQ,
+            MusicSource.BILIBILI,
+            MusicSource.QIANQIAN,
+            MusicSource.FIVESING,
+            MusicSource.JAMENDO,
+            MusicSource.JOOX,
+            MusicSource.SODA,
+        )
+
+        internal fun normalizeMatchTitle(raw: String): String =
+            raw.lowercase(Locale.ROOT)
+                .replace(Regex("\\([^)]*\\)|（[^）]*）|\\[[^]]*]"), "")
+                .replace(Regex("[^\\p{L}\\p{Nd}]"), "")
+
+        /**
+         * 时长容差校验：任一未知（<=0）按兼容处理；双方都已知时允许 max(15s, 12%) 偏差。
+         * 用于拦截同名但实际为 10 分钟 B 站长视频/5 分钟伴奏/电台串烧的错配候选。
+         */
+        internal fun durationCompatible(targetSeconds: Int, candidateSeconds: Int): Boolean {
+            if (targetSeconds <= 0 || candidateSeconds <= 0) return true
+            val tolerance = maxOf(15, (targetSeconds * 0.12).toInt())
+            return kotlin.math.abs(targetSeconds - candidateSeconds) <= tolerance
+        }
+
+        /**
+         * 从候选搜索结果中选取最匹配目标曲目的条目：
+         * 1) 规范化标题互相包含；2) 时长兼容（硬性淘汰已知且严重不符的候选）；3) 艺人互相包含优先。
+         */
+        internal fun selectFallbackCandidate(target: Song, candidates: List<Song>): Song? {
+            val tName = normalizeMatchTitle(target.name)
+            if (tName.isBlank()) return null
+            val tArtist = normalizeMatchTitle(target.artist)
+            val nameMatches = candidates.filter { c ->
+                val cn = normalizeMatchTitle(c.name)
+                cn.isNotBlank() && (cn.contains(tName) || tName.contains(cn))
+            }
+            if (nameMatches.isEmpty()) return null
+            val eligible = nameMatches.filter { durationCompatible(target.duration, it.duration) }
+            if (eligible.isEmpty()) return null
+            if (tArtist.isBlank()) return eligible.firstOrNull()
+            return eligible.firstOrNull { c ->
+                val ca = normalizeMatchTitle(c.artist)
+                ca.contains(tArtist) || tArtist.contains(ca)
+            } ?: eligible.firstOrNull()
+        }
 
         internal fun <T> interleaveResults(lists: List<List<T>>): List<T> {
             val maxLen = lists.maxOfOrNull { it.size } ?: 0
