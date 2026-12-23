@@ -479,7 +479,7 @@ fun SettingsScreen(
                 }
 
                 SettingsSection.ACCOUNTS -> SettingsCard(section) {
-                    val sources = MusicSource.onlineSources
+                    val sources = MusicSource.onlineSources.filter { it != MusicSource.PODCAST }
                     val count = sources.count { !cookies[it.id].isNullOrBlank() }
                     Text("已登录 $count / ${sources.size} 个平台", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
                     Text(

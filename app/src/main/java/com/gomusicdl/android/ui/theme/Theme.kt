@@ -158,6 +158,7 @@ fun sourceBadgeColor(sourceId: String): Color {
             "jamendo" -> if (darkTheme) 0xFFFFBF9E else 0xFF8D381D
             "joox" -> if (darkTheme) 0xFFB3E39B else 0xFF3D601A
             "apple" -> if (darkTheme) 0xFFFFAAB2 else 0xFF9D2537
+            "podcast" -> if (darkTheme) 0xFF7CE8C8 else 0xFF0A6B5C
             "local" -> if (darkTheme) 0xFFC6CDDD else 0xFF4B5568
             else -> return MaterialTheme.colorScheme.primary
         },

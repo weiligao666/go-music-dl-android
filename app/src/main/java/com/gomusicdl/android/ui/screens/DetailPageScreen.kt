@@ -41,6 +41,7 @@ import androidx.compose.material.icons.filled.MyLocation
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.automirrored.filled.PlaylistAdd
 import androidx.compose.material.icons.automirrored.filled.QueueMusic
+import androidx.compose.material.icons.filled.RssFeed
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.VerticalAlignTop
 import androidx.compose.material3.AlertDialog
@@ -63,6 +64,7 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -87,6 +89,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
 import com.gomusicdl.android.model.DetailListKind
+import com.gomusicdl.android.model.MusicSource
 import com.gomusicdl.android.model.PlaylistSortOrder
 import com.gomusicdl.android.model.PlaylistSorter
 import com.gomusicdl.android.model.Song
@@ -109,6 +112,11 @@ fun DetailPageOverlay(
     vm: AppViewModel,
 ) {
     val favKeys = remember(favorites) { favorites.map { it.uniqueKey }.toSet() }
+    val boundPlaylists by vm.repository.boundPlaylists.collectAsState()
+    val isPodcastShow = detail.source == MusicSource.PODCAST.id && detail.onlineId.isNotBlank()
+    val isSubscribedPodcast = remember(boundPlaylists, detail.onlineId, isPodcastShow) {
+        isPodcastShow && boundPlaylists.any { it.source == MusicSource.PODCAST.id && it.id == detail.onlineId }
+    }
     val filteredSongs = remember(detail.songs, detail.searchQuery, detail.isReordering) {
         if (detail.isReordering || detail.searchQuery.isBlank()) detail.songs
         else PlaylistSorter.filterSongs(detail.songs, detail.searchQuery)
@@ -437,6 +445,9 @@ fun DetailPageOverlay(
                     item(key = "__detail_hero__") {
                         DetailHero(
                             detail = detail,
+                            isPodcastShow = isPodcastShow,
+                            isSubscribedPodcast = isSubscribedPodcast,
+                            onToggleSubscribe = { vm.togglePodcastSubscription(detail) },
                             onPlay = { vm.playerController.playSong(detail.songs.first(), detail.songs) },
                             onDownload = {
                                 val online = detail.songs.filterNot { it.isLocal }
@@ -584,7 +595,14 @@ fun DetailPageOverlay(
 }
 
 @Composable
-private fun DetailHero(detail: DetailPageState, onPlay: () -> Unit, onDownload: () -> Unit) {
+private fun DetailHero(
+    detail: DetailPageState,
+    isPodcastShow: Boolean = false,
+    isSubscribedPodcast: Boolean = false,
+    onToggleSubscribe: () -> Unit = {},
+    onPlay: () -> Unit,
+    onDownload: () -> Unit,
+) {
     Column(
         modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 10.dp)
             .clip(MaterialTheme.shapes.extraLarge)
@@ -606,37 +624,59 @@ private fun DetailHero(detail: DetailPageState, onPlay: () -> Unit, onDownload: 
                 }
             }
         }
-        if (detail.songs.isNotEmpty()) {
+        if (detail.songs.isNotEmpty() || isPodcastShow) {
             BoxWithConstraints(Modifier.fillMaxWidth()) {
                 val compact = maxWidth < 252.dp * LocalDensity.current.fontScale
-                Row(
-                    Modifier.fillMaxWidth().height(IntrinsicSize.Min),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    val button = Modifier.heightIn(min = 52.dp).fillMaxHeight()
-                    Button(
-                        onClick = onPlay,
-                        modifier = button.weight(if (compact) 1f else 1.5f),
-                        contentPadding = PaddingValues(4.dp),
-                        colors = ButtonDefaults.buttonColors(containerColor = Pace.Volt, contentColor = Pace.Ink),
-                    ) {
-                        if (!compact) {
-                            Icon(Icons.Default.PlayArrow, null, Modifier.size(24.dp))
-                            Spacer(Modifier.width(4.dp))
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    if (detail.songs.isNotEmpty()) {
+                        Row(
+                            Modifier.fillMaxWidth().height(IntrinsicSize.Min),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            val button = Modifier.heightIn(min = 52.dp).fillMaxHeight()
+                            Button(
+                                onClick = onPlay,
+                                modifier = button.weight(if (compact) 1f else 1.5f),
+                                contentPadding = PaddingValues(4.dp),
+                                colors = ButtonDefaults.buttonColors(containerColor = Pace.Volt, contentColor = Pace.Ink),
+                            ) {
+                                if (!compact) {
+                                    Icon(Icons.Default.PlayArrow, null, Modifier.size(24.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                }
+                                Text(if (compact) "播放全部" else "播放全部 ${detail.songs.size}")
+                            }
+                            Button(
+                                onClick = onDownload,
+                                modifier = button.weight(1f),
+                                contentPadding = PaddingValues(4.dp),
+                                colors = ButtonDefaults.buttonColors(containerColor = Pace.Frost, contentColor = Pace.Ink),
+                            ) {
+                                if (!compact) {
+                                    Icon(Icons.Default.Download, null, Modifier.size(20.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                }
+                                Text("全部下载")
+                            }
                         }
-                        Text(if (compact) "播放全部" else "播放全部 ${detail.songs.size}")
                     }
-                    Button(
-                        onClick = onDownload,
-                        modifier = button.weight(1f),
-                        contentPadding = PaddingValues(4.dp),
-                        colors = ButtonDefaults.buttonColors(containerColor = Pace.Frost, contentColor = Pace.Ink),
-                    ) {
-                        if (!compact) {
-                            Icon(Icons.Default.Download, null, Modifier.size(20.dp))
-                            Spacer(Modifier.width(4.dp))
+                    if (isPodcastShow) {
+                        Button(
+                            onClick = onToggleSubscribe,
+                            modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = if (isSubscribedPodcast) Pace.Track else Pace.Ice.copy(alpha = 0.2f),
+                                contentColor = if (isSubscribedPodcast) Pace.Volt else Color.White,
+                            ),
+                        ) {
+                            Icon(
+                                imageVector = if (isSubscribedPodcast) Icons.Default.Check else Icons.Default.RssFeed,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text(if (isSubscribedPodcast) "已订阅到「我的订阅」（点击取消）" else "一键订阅该 RSS 播客")
                         }
-                        Text("全部下载")
                     }
                 }
             }

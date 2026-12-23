@@ -220,7 +220,7 @@ class SourceCircuitBreaker(
     }
 
     fun snapshotAll(): List<SourceHealthSnapshot> {
-        return MusicSource.onlineSources.map { snapshot(it) }
+        return MusicSource.searchableSources.map { snapshot(it) }
     }
 
     fun reset(source: MusicSource) {

@@ -49,6 +49,7 @@ class MusicAggregator(
         MusicSource.JAMENDO to JamendoProvider(),
         MusicSource.JOOX to JooxProvider(),
         MusicSource.APPLE to AppleProvider(),
+        MusicSource.PODCAST to PodcastProvider(),
     )
 
     private val searchSongsCache = TimedLruCache<String, List<Song>>(
@@ -465,7 +466,7 @@ class MusicAggregator(
             callGuarded(
                 source = primarySrc,
                 opName = "getLyrics",
-                timeoutMs = SEARCH_PROVIDER_TIMEOUT_MS,
+                timeoutMs = if (primarySrc == MusicSource.PODCAST) DETAIL_PROVIDER_TIMEOUT_MS else SEARCH_PROVIDER_TIMEOUT_MS,
                 isExplicitSingleSource = true,
                 fallback = null,
             ) { prov ->
@@ -475,6 +476,7 @@ class MusicAggregator(
             null
         }
         if (primary != null && !primary.isEmpty) return@withContext primary
+        if (primarySrc == MusicSource.PODCAST) return@withContext ParsedLyrics()
 
         val query = "${song.name} ${song.artist}".trim()
         if (query.isBlank()) return@withContext ParsedLyrics()
@@ -903,6 +905,12 @@ class MusicAggregator(
             }
         }
 
+        if (PodcastProvider.looksLikePodcastUrl(targetUrl)) {
+            providers[MusicSource.PODCAST]?.getPlaylistDetail(targetUrl)?.let {
+                return@withContext ParsedLinkResult.TrackCollection(it.first, it.second)
+            }
+        }
+
         null
     }
 
@@ -912,6 +920,13 @@ class MusicAggregator(
     ): Pair<Playlist, List<Song>>? = withContext(Dispatchers.IO) {
         val text = rawInput.trim()
         if (text.isEmpty()) return@withContext null
+
+        if (preferredSource == MusicSource.PODCAST) {
+            val urlMatch = Regex("https?://[^\\s\"'<>\\u4e00-\\u9fff]+").find(text)?.value ?: text
+            runCatching { providers[MusicSource.PODCAST]?.getPlaylistDetail(urlMatch) }.getOrNull()?.let {
+                return@withContext it
+            }
+        }
 
         val parsed = parseLink(text)
         if (parsed is ParsedLinkResult.TrackCollection && !parsed.playlist.isAlbum) {

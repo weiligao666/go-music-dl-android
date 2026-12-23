@@ -159,6 +159,21 @@ enum class MusicSource(
         cookieDomain = "amp-api.music.apple.com",
         cookieHint = "免登录支持全球 8 地区 Top 100 榜单、专辑搜索与公开片段试听；公开接口仅返回 30 秒试听。",
     ),
+    PODCAST(
+        id = "podcast",
+        displayName = "英文播客",
+        shortName = "播客",
+        defaultEnabled = false,
+        supportsPlaylist = true,
+        supportsAlbum = false,
+        supportsTopList = true,
+        supportsCategories = true,
+        supportsUserPlaylists = true,
+        supportsQrLogin = false,
+        loginUrl = "https://podcasts.apple.com",
+        cookieDomain = "podcasts.apple.com",
+        cookieHint = "免登录直接收听与下载：内置精选英文听力播客、Apple Podcasts 搜索与手动 RSS 订阅，支持 SRT/VTT 字幕与节目文稿转同步歌词。",
+    ),
     LOCAL(
         id = "local",
         displayName = "本地音乐",
@@ -169,12 +184,13 @@ enum class MusicSource(
     );
 
     companion object {
-        val onlineSources: List<MusicSource> = entries.filter { it != LOCAL }
+        val onlineSources: List<MusicSource> = entries.filter { it != LOCAL && it != PODCAST }
+        val searchableSources: List<MusicSource> = entries.filter { it != LOCAL }
         val defaultSearchSources: List<MusicSource> = onlineSources.filter { it.defaultEnabled }
-        val topListSources: List<MusicSource> = onlineSources.filter { it.supportsTopList }
-        val categorySources: List<MusicSource> = onlineSources.filter { it.supportsCategories }
+        val topListSources: List<MusicSource> = searchableSources.filter { it.supportsTopList }
+        val categorySources: List<MusicSource> = searchableSources.filter { it.supportsCategories }
         val qrLoginSources: List<MusicSource> = onlineSources.filter { it.supportsQrLogin }
-        val userPlaylistSources: List<MusicSource> = onlineSources.filter { it.supportsUserPlaylists }
+        val userPlaylistSources: List<MusicSource> = searchableSources.filter { it.supportsUserPlaylists }
 
         fun fromId(id: String?): MusicSource? {
             val normalized = id?.trim()?.lowercase(Locale.ROOT) ?: return null

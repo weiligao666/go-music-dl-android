@@ -79,28 +79,38 @@ fun DiscoverScreen(
     val colors = MaterialTheme.colorScheme
     val source = ui.discoverSource
     val subTab = ui.discoverSubTab
+    val isPodcast = source == MusicSource.PODCAST
     val isUserPlaylistsTab = subTab == DiscoverSubTab.USER_PLAYLISTS
     val hasSourceCookie = !cookies[source.id].isNullOrBlank()
     var showBindDialog by remember { mutableStateOf(false) }
     var bindInput by remember { mutableStateOf("") }
 
+    fun subTabLabel(tab: DiscoverSubTab): String = if (isPodcast) {
+        when (tab) {
+            DiscoverSubTab.TOPLISTS -> "精选播客"
+            DiscoverSubTab.CATEGORIES -> "难度分类"
+            DiscoverSubTab.USER_PLAYLISTS -> "我的订阅"
+        }
+    } else tab.label
+
     if (showBindDialog) {
         val hintText = when (source) {
+            MusicSource.PODCAST -> "粘贴任意播客 RSS 订阅地址（如 https://feeds.npr.org/510318/podcast.xml）或 Apple Podcasts 节目链接，免登录永久订阅并自动更新单集。"
             MusicSource.KUWO -> "在酷我 App 把歌单设为公开，复制分享链接（或歌单 ID）粘到下方；支持酷我、酷狗、网易云、QQ 歌单链接。"
             MusicSource.KUGOU -> "在酷狗 App 复制歌单分享链接（t1.kugou.com / 含 global_collection_id）或歌单 ID 粘到下方，免登录即可绑定。"
             else -> "粘贴 ${source.displayName}（或酷狗/酷我/网易云/QQ）公开歌单分享链接或歌单 ID，将长期保留在「我的平台歌单」中。"
         }
         AlertDialog(
             onDismissRequest = { if (!ui.isBindingPlaylist) showBindDialog = false },
-            title = { Text("绑定歌单分享链接") },
+            title = { Text(if (isPodcast) "订阅 RSS 英文播客" else "绑定歌单分享链接") },
             text = {
                 Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text(hintText, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
                     OutlinedTextField(
                         value = bindInput,
                         onValueChange = { bindInput = it },
-                        label = { Text("歌单分享链接或歌单 ID") },
-                        placeholder = { Text("粘贴分享文本或 https://...") },
+                        label = { Text(if (isPodcast) "RSS 订阅地址或 Apple Podcasts 链接" else "歌单分享链接或歌单 ID") },
+                        placeholder = { Text(if (isPodcast) "https://feeds.npr.org/510318/podcast.xml" else "粘贴分享文本或 https://...") },
                         minLines = 2,
                         maxLines = 4,
                         enabled = !ui.isBindingPlaylist,
@@ -112,7 +122,11 @@ fun DiscoverScreen(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
-                            Text("正在解析歌单信息…", style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+                            Text(
+                                if (isPodcast) "正在解析 RSS 播客单集…" else "正在解析歌单信息…",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = colors.onSurfaceVariant,
+                            )
                         }
                     }
                 }
@@ -129,7 +143,7 @@ fun DiscoverScreen(
                         }
                     },
                 ) {
-                    Text("绑定")
+                    Text(if (isPodcast) "订阅" else "绑定")
                 }
             },
             dismissButton = {
@@ -156,7 +170,13 @@ fun DiscoverScreen(
     }
     val playlists = if (isCategoryTab) ui.categoryPlaylists else ui.userPlaylists
     val hasContent = if (subTab == DiscoverSubTab.TOPLISTS) ui.topLists.isNotEmpty() else playlists.isNotEmpty()
-    val browseSubtitle = when (subTab) {
+    val browseSubtitle = if (isPodcast) {
+        when (subTab) {
+            DiscoverSubTab.TOPLISTS -> "英文播客 · 精选听力节目"
+            DiscoverSubTab.CATEGORIES -> "英文播客 · 按难度与主题挑节目"
+            DiscoverSubTab.USER_PLAYLISTS -> "英文播客 · 我的 RSS 订阅"
+        }
+    } else when (subTab) {
         DiscoverSubTab.TOPLISTS -> "${source.displayName} · 热门榜单"
         DiscoverSubTab.CATEGORIES -> "${source.displayName} · 按风格找歌"
         DiscoverSubTab.USER_PLAYLISTS -> "${source.displayName} · 我的歌单"
@@ -204,7 +224,7 @@ fun DiscoverScreen(
                 BrowseTabs(
                     options = availableTabs,
                     selected = subTab,
-                    label = { it.label },
+                    label = { subTabLabel(it) },
                     onSelect = vm::selectDiscoverSubTab,
                 )
             }
@@ -224,29 +244,31 @@ fun DiscoverScreen(
                         ) {
                             Icon(Icons.Default.AddLink, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(Modifier.width(5.dp))
-                            Text("绑定歌单链接", fontSize = 13.sp)
+                            Text(if (isPodcast) "订阅 RSS 播客" else "绑定歌单链接", fontSize = 13.sp)
                         }
-                        if (source.supportsQrLogin && (source == MusicSource.KUGOU || !hasSourceCookie)) {
-                            OutlinedButton(
-                                onClick = { vm.startQrLogin(source) },
-                                modifier = Modifier.heightIn(min = 48.dp),
-                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                            ) {
-                                Icon(Icons.Default.QrCode2, contentDescription = null, modifier = Modifier.size(16.dp))
-                                Spacer(Modifier.width(4.dp))
-                                Text("扫码登录", fontSize = 13.sp)
-                            }
-                        } else if (!hasSourceCookie) {
-                            OutlinedButton(
-                                onClick = { onWebLogin(source) },
-                                modifier = Modifier.heightIn(min = 48.dp),
-                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                            ) {
-                                Text("去登录", fontSize = 13.sp)
+                        if (!isPodcast) {
+                            if (source.supportsQrLogin && (source == MusicSource.KUGOU || !hasSourceCookie)) {
+                                OutlinedButton(
+                                    onClick = { vm.startQrLogin(source) },
+                                    modifier = Modifier.heightIn(min = 48.dp),
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                                ) {
+                                    Icon(Icons.Default.QrCode2, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("扫码登录", fontSize = 13.sp)
+                                }
+                            } else if (!hasSourceCookie) {
+                                OutlinedButton(
+                                    onClick = { onWebLogin(source) },
+                                    modifier = Modifier.heightIn(min = 48.dp),
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                                ) {
+                                    Text("去登录", fontSize = 13.sp)
+                                }
                             }
                         }
                         IconButton(onClick = { vm.loadDiscoverData(source, DiscoverSubTab.USER_PLAYLISTS) }) {
-                            Icon(Icons.Default.Refresh, contentDescription = "刷新歌单")
+                            Icon(Icons.Default.Refresh, contentDescription = if (isPodcast) "刷新订阅" else "刷新歌单")
                         }
                     }
                     if (hasContent && ui.discoverMessage.isNotBlank()) {
@@ -295,29 +317,34 @@ fun DiscoverScreen(
             }
             !hasContent -> {
                 item(key = "discover-empty", span = { GridItemSpan(maxLineSpan) }) {
+                    val tabTitle = subTabLabel(subTab)
                     val message = ui.discoverMessage.ifBlank {
-                        if (isUserPlaylistsTab) "确认已在账号中心登录后再试，或点上方「绑定歌单链接」直接添加。"
-                        else "可重新加载，也可看看其他音乐平台。"
+                        if (isUserPlaylistsTab) {
+                            if (isPodcast) "点上方「订阅 RSS 播客」粘贴任意 RSS 地址或 Apple Podcasts 链接，或在「精选播客 / 难度分类」点开节目一键订阅。"
+                            else "确认已在账号中心登录后再试，或点上方「绑定歌单链接」直接添加。"
+                        } else "可重新加载，也可看看其他音乐平台。"
                     }
                     MusicBrowseEmpty(
-                        title = "暂无${subTab.label}",
+                        title = "暂无$tabTitle",
                         message = message,
                         action = {
                             if (isUserPlaylistsTab) {
                                 FlowRow(horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterHorizontally)) {
-                                    if (source.supportsQrLogin) {
-                                        Button(onClick = { vm.startQrLogin(source) }) {
-                                            Icon(Icons.Default.QrCode2, null, modifier = Modifier.size(16.dp))
-                                            Spacer(Modifier.width(5.dp))
-                                            Text("扫码登录${source.shortName}")
-                                        }
-                                    } else {
-                                        Button(onClick = { onWebLogin(source) }) {
-                                            Text("登录${source.shortName}账号")
+                                    if (!isPodcast) {
+                                        if (source.supportsQrLogin) {
+                                            Button(onClick = { vm.startQrLogin(source) }) {
+                                                Icon(Icons.Default.QrCode2, null, modifier = Modifier.size(16.dp))
+                                                Spacer(Modifier.width(5.dp))
+                                                Text("扫码登录${source.shortName}")
+                                            }
+                                        } else {
+                                            Button(onClick = { onWebLogin(source) }) {
+                                                Text("登录${source.shortName}账号")
+                                            }
                                         }
                                     }
                                     FilledTonalButton(onClick = { showBindDialog = true }) {
-                                        Text("绑定歌单链接")
+                                        Text(if (isPodcast) "订阅 RSS 播客" else "绑定歌单链接")
                                     }
                                 }
                             } else {

@@ -98,7 +98,7 @@ fun SearchScreen(
 ) {
     val favKeys = remember(favorites) { favorites.map { it.uniqueKey }.toSet() }
     val colors = MaterialTheme.colorScheme
-    val sources = MusicSource.onlineSources
+    val sources = MusicSource.searchableSources
     val selectedSources = settings.selectedSearchSources
     var expandSources by rememberSaveable { mutableStateOf(false) }
     val focusManager = LocalFocusManager.current
@@ -382,7 +382,7 @@ private fun SearchStart(
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text("粘贴链接，或从其他应用分享到这里", style = MaterialTheme.typography.titleSmall)
                 Text(
-                    "支持网易云、QQ、酷狗、酷我、咪咕、B 站和汽水的歌曲或歌单链接。",
+                    "支持网易云、QQ、酷狗、酷我、咪咕、B 站、汽水链接，以及英文播客 RSS / Apple Podcasts 链接。",
                     style = MaterialTheme.typography.bodySmall,
                     color = colors.onSurfaceVariant,
                 )
@@ -393,6 +393,7 @@ private fun SearchStart(
 
 internal val DiscoverSources = listOf(
     MusicSource.NETEASE,
+    MusicSource.PODCAST,
     MusicSource.QQ,
     MusicSource.KUGOU,
     MusicSource.KUWO,

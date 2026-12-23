@@ -96,6 +96,7 @@ data class DetailPageState(
     val subtitle: String = "",
     val cover: String = "",
     val source: String = "",
+    val onlineId: String = "",
     val description: String = "",
     val songs: List<Song> = emptyList(),
     val originalSongs: List<Song> = songs,
@@ -554,6 +555,7 @@ class AppViewModel(
                                     subtitle = "${parsed.playlist.creator} · 共 ${parsed.songs.size} 首",
                                     cover = parsed.playlist.cover,
                                     source = parsed.playlist.source,
+                                    onlineId = parsed.playlist.id,
                                     description = parsed.playlist.description,
                                     songs = parsed.songs,
                                 ),
@@ -845,6 +847,11 @@ class AppViewModel(
                 } else {
                     "当前展示已绑定歌单；可继续绑定更多公开歌单链接或登录酷我账号尝试直拉。"
                 }
+                MusicSource.PODCAST -> if (mergedEmpty) {
+                    "尚未订阅播客：点上方「订阅 RSS 播客」粘贴任意 RSS 地址或 Apple Podcasts 链接，或在「精选播客 / 难度分类」点开节目一键订阅。"
+                } else {
+                    ""
+                }
                 else -> if (mergedEmpty) {
                     "请先登录 ${source.displayName} 账号，或点击上方「绑定歌单链接」免登录添加。"
                 } else {
@@ -878,7 +885,13 @@ class AppViewModel(
             val resolved = aggregator.parsePlaylistLink(text, preferredSource)
             _ui.update { it.copy(isBindingPlaylist = false) }
             if (resolved == null) {
-                showToast("未能解析该歌单链接，请确认歌单已设为公开并复制完整分享链接")
+                showToast(
+                    if (preferredSource == MusicSource.PODCAST) {
+                        "未能解析该 RSS 或播客链接，请确认地址有效且网络可访问"
+                    } else {
+                        "未能解析该歌单链接，请确认歌单已设为公开并复制完整分享链接"
+                    }
+                )
                 onComplete(false)
                 return@launch
             }
@@ -895,8 +908,44 @@ class AppViewModel(
             } else if (_ui.value.discoverSubTab == DiscoverSubTab.USER_PLAYLISTS) {
                 loadDiscoverData(_ui.value.discoverSource, DiscoverSubTab.USER_PLAYLISTS)
             }
-            showToast("已绑定「${saved.name}」（共 ${saved.trackCount} 首）")
+            val toastText = if (targetSrc == MusicSource.PODCAST) {
+                "已订阅播客「${saved.name}」（共 ${saved.trackCount} 期）"
+            } else {
+                "已绑定「${saved.name}」（共 ${saved.trackCount} 首）"
+            }
+            showToast(toastText)
             onComplete(true)
+        }
+    }
+
+    fun togglePodcastSubscription(detail: DetailPageState) {
+        val feedId = detail.onlineId.trim()
+        if (detail.source != MusicSource.PODCAST.id || feedId.isEmpty()) return
+        val existing = repository.boundPlaylists.value.firstOrNull {
+            it.source == MusicSource.PODCAST.id && it.id == feedId
+        }
+        if (existing != null) {
+            repository.removeBoundPlaylist(existing.source, existing.id)
+            showToast("已取消订阅「${existing.name}」")
+        } else {
+            val sub = Playlist(
+                id = feedId,
+                name = detail.title,
+                cover = detail.cover.ifBlank { detail.songs.firstOrNull()?.cover.orEmpty() },
+                trackCount = detail.songs.size,
+                creator = detail.songs.firstOrNull()?.artist.orEmpty().ifBlank { "英文播客" },
+                description = detail.description,
+                source = MusicSource.PODCAST.id,
+                link = feedId,
+                extra = mapOf("feedUrl" to feedId, "bound" to "true"),
+            )
+            repository.addBoundPlaylist(sub)
+            showToast("已订阅播客「${sub.name}」")
+        }
+        if (_ui.value.discoverSource == MusicSource.PODCAST &&
+            _ui.value.discoverSubTab == DiscoverSubTab.USER_PLAYLISTS
+        ) {
+            loadDiscoverData(MusicSource.PODCAST, DiscoverSubTab.USER_PLAYLISTS)
         }
     }
 
@@ -1045,6 +1094,7 @@ class AppViewModel(
                     subtitle = "${MusicSource.fromId(topList.source)?.displayName ?: topList.source} · ${topList.updateFrequency.ifBlank { "排行榜" }}",
                     cover = topList.cover,
                     source = topList.source,
+                    onlineId = topList.id,
                     description = topList.description,
                     isLoading = true,
                     listKind = DetailListKind.ONLINE,
@@ -1061,7 +1111,7 @@ class AppViewModel(
                             songs = songs,
                             originalSongs = songs,
                             isLoading = false,
-                            subtitle = "${d.subtitle} · ${songs.size} 首",
+                            subtitle = "${d.subtitle} · ${songs.size} ${if (topList.source == MusicSource.PODCAST.id) "期" else "首"}",
                         )
                     )
                 } ?: st
@@ -1078,6 +1128,7 @@ class AppViewModel(
                     subtitle = playlist.creator.ifBlank { MusicSource.fromId(playlist.source)?.displayName.orEmpty() },
                     cover = playlist.cover,
                     source = playlist.source,
+                    onlineId = playlist.id,
                     description = playlist.description,
                     isLoading = true,
                     listKind = DetailListKind.ONLINE,
@@ -1109,8 +1160,9 @@ class AppViewModel(
                         detailPage = cur.copy(
                             title = pair.first.name.ifBlank { cur.title },
                             cover = pair.first.cover.ifBlank { cur.cover },
+                            onlineId = pair.first.id.ifBlank { cur.onlineId },
                             description = pair.first.description.ifBlank { cur.description },
-                            subtitle = "${pair.first.creator.ifBlank { cur.subtitle }} · 共 ${pair.second.size} 首",
+                            subtitle = "${pair.first.creator.ifBlank { cur.subtitle }} · 共 ${pair.second.size} ${if (cur.source == MusicSource.PODCAST.id) "期" else "首"}",
                             songs = pair.second,
                             originalSongs = pair.second,
                             isLoading = false,

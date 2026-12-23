@@ -1,4 +1,4 @@
-# Go Music Android (v1.8.1)
+# Go Music Android (v1.8.2)
 
 基于 Windows 桌面端 `music-dl-desktop.exe`（`go-music-dl v1.0.15` + `music-lib`）核心协议与功能架构，使用 **Kotlin + Jetpack Compose + Material 3 + Media3 (ExoPlayer)** 原生构建的 Android 手机端多平台音乐搜索、试听与下载软件。
 
@@ -7,6 +7,12 @@
 - **Gradle Release 输出路径**：`app/build/outputs/apk/release/app-release.apk`
 - **升级**：延用 v1.1.0 起的 Release 签名，可覆盖安装；v1.0.0 Debug 的签名不同。
 - **图标未刷新**：小米／澎湃 OS 覆盖安装或切换图标后，桌面可能需 2～5 秒刷新；首次从 v1.5.0/v1.5.1 升级到双入口别名架构时，若原桌面图标消失，从应用抽屉/桌尾重新拖出即可。
+
+## v1.8.2 新增英文播客听力模式（预置精选 + Apple Podcasts + RSS 订阅 + 字幕转歌词）
+- **预置 22 个精选英文听力播客**：在 **发现 → 英文播客** 中内置 5 大听力分类（精听入门 / 日常口语 / 演讲与故事 / 国际新闻 / 科技极客），收录 *All Ears English*、*NPR Up First*、*TED Talks Daily*、*BBC 6 Minute English*、*VOA Learning English*、*Luke's English Podcast*、*NPR Planet Money*、*Hidden Brain*、*Hard Fork*、*Syntax*、*Huberman Lab* 等精选节目，免登录即点即听、支持离线下载与倍速续播。
+- **Apple Podcasts 节目与单集搜索**：搜索页展开音源勾选「播客」即可免费搜索全球 Apple Podcasts 节目（歌单 Tab）与单集（单曲 Tab），同时支持直接在搜索栏粘贴任意 RSS 地址或 Apple Podcasts 链接解析。
+- **手动 RSS 订阅与一键订阅**：在 **发现 → 英文播客 → 我的订阅** 可粘贴任意 RSS / Apple Podcasts 链接永久订阅，节目详情页亦提供「一键订阅 / 取消订阅」，订阅列表自动持久化并随本地 JSON / WebDAV 备份同步。
+- **播客字幕与文稿转同步歌词**：`LyricParser` 扩展支持 **SRT**、**WebVTT（含说话人 `<v>` 标签）**、**Podcasting 2.0 JSON 字幕** 与 **章节时间戳 / Show Notes 文稿** 解析，自动转为实时高亮、可点击跳转复读的同步歌词，并跳过不相关的中文音乐歌词回退。
 
 ## v1.8.1 启动直达全屏播放页与 4 标签极简底栏
 - **启动即全屏播放**：打开应用直接进入沉浸式全屏播放界面（不显示底部标签栏，保留动态封面背景、歌词与一键运动大键模式；首次安装无曲目时显示「随时开听」全屏引导）。
