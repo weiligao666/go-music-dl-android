@@ -2,93 +2,141 @@ package com.gomusicdl.android.ui.theme
 
 import android.view.Window
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.ColorScheme
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Shapes
+import androidx.compose.material3.Typography
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.SideEffect
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowCompat
 import com.gomusicdl.android.model.ThemeMode
 
-// Keep the surface ladder violet as well as the accents, so default Material components
-// (including the navigation bar and its selected indicator) carry the same palette.
+// Fixed-contrast pairs for the artwork panels and transport controls in both modes.
+// Volt is deliberately not a text color on light surfaces.
+internal object Pace {
+    val Ink = Color(0xFF0C1834)
+    val Track = Color(0xFF1C45AA)
+    val Volt = Color(0xFFC4FA59)
+    val Frost = Color(0xFFE0EBFF)
+    val Ice = Color(0xFF78E5F7)
+    val Alert = Color(0xFFFFBAC0)
+}
+
 private val DarkColors = darkColorScheme(
-    primary = Color(0xFFD2BAFF),
-    onPrimary = Color(0xFF352064),
-    primaryContainer = Color(0xFF412674),
-    onPrimaryContainer = Color(0xFFF0E5FF),
-    secondary = Color(0xFFD2BFF1),
-    onSecondary = Color(0xFF382954),
-    secondaryContainer = Color(0xFF4A346C),
-    onSecondaryContainer = Color(0xFFF0E5FF),
-    tertiary = Color(0xFFF2B8E6),
-    onTertiary = Color(0xFF472040),
-    tertiaryContainer = Color(0xFF512C55),
-    onTertiaryContainer = Color(0xFFFFE4F5),
-    background = Color(0xFF14101D),
-    onBackground = Color(0xFFF2EAF9),
-    surface = Color(0xFF171220),
-    onSurface = Color(0xFFF2EAF9),
-    surfaceVariant = Color(0xFF30253F),
-    onSurfaceVariant = Color(0xFFCBC0D8),
-    surfaceTint = Color(0xFFD2BAFF),
-    inverseSurface = Color(0xFFF0E6F6),
-    inverseOnSurface = Color(0xFF30243C),
-    inversePrimary = Color(0xFF6333A5),
-    outline = Color(0xFF9A8CAA),
-    outlineVariant = Color(0xFF463853),
+    primary = Color(0xFFA8C5FF),
+    onPrimary = Color(0xFF002962),
+    primaryContainer = Color(0xFF1A3872),
+    onPrimaryContainer = Color(0xFFDFEBFF),
+    secondary = Pace.Ice,
+    onSecondary = Color(0xFF00333E),
+    secondaryContainer = Color(0xFF123D4D),
+    onSecondaryContainer = Color(0xFFC6F5FF),
+    tertiary = Color(0xFFFFAABC),
+    onTertiary = Color(0xFF5D1028),
+    tertiaryContainer = Color(0xFF592239),
+    onTertiaryContainer = Color(0xFFFFE0E7),
+    background = Color(0xFF090F1C),
+    onBackground = Color(0xFFF0F4FF),
+    surface = Color(0xFF121C2E),
+    onSurface = Color(0xFFF0F4FF),
+    surfaceVariant = Color(0xFF26344B),
+    onSurfaceVariant = Color(0xFFB8C6DE),
+    surfaceTint = Color(0xFFA8C5FF),
+    inverseSurface = Color(0xFFE2EAFB),
+    inverseOnSurface = Color(0xFF152135),
+    inversePrimary = Color(0xFF1546CA),
+    outline = Color(0xFF8C9DB6),
+    outlineVariant = Color(0xFF31405A),
     error = Color(0xFFFFB4AB),
     onError = Color(0xFF690005),
     errorContainer = Color(0xFF93000A),
     onErrorContainer = Color(0xFFFFDAD6),
-    surfaceBright = Color(0xFF3C304A),
-    surfaceDim = Color(0xFF171220),
-    surfaceContainerLowest = Color(0xFF0F0B17),
-    surfaceContainerLow = Color(0xFF1E172A),
-    surfaceContainer = Color(0xFF251D33),
-    surfaceContainerHigh = Color(0xFF2E243E),
-    surfaceContainerHighest = Color(0xFF382C49),
+    surfaceBright = Color(0xFF35435A),
+    surfaceDim = Color(0xFF0B1220),
+    surfaceContainerLowest = Color(0xFF070C16),
+    surfaceContainerLow = Color(0xFF101929),
+    surfaceContainer = Color(0xFF152136),
+    surfaceContainerHigh = Color(0xFF1B2A42),
+    surfaceContainerHighest = Color(0xFF25354E),
 )
 
 private val LightColors = lightColorScheme(
-    primary = Color(0xFF6333A5),
+    primary = Color(0xFF1546CA),
     onPrimary = Color(0xFFFFFFFF),
-    primaryContainer = Color(0xFFE9DBFF),
-    onPrimaryContainer = Color(0xFF2E1353),
-    secondary = Color(0xFF655083),
+    primaryContainer = Color(0xFFDDE8FF),
+    onPrimaryContainer = Color(0xFF092C7A),
+    secondary = Color(0xFF005D73),
     onSecondary = Color(0xFFFFFFFF),
-    secondaryContainer = Color(0xFFEDE1FA),
-    onSecondaryContainer = Color(0xFF38264F),
-    tertiary = Color(0xFF874473),
+    secondaryContainer = Color(0xFFCFF4FC),
+    onSecondaryContainer = Color(0xFF003945),
+    tertiary = Color(0xFFAD224D),
     onTertiary = Color(0xFFFFFFFF),
-    tertiaryContainer = Color(0xFFF7E0F2),
-    onTertiaryContainer = Color(0xFF461B3C),
-    background = Color(0xFFFAF6FF),
-    onBackground = Color(0xFF23172D),
-    surface = Color(0xFFFCF8FF),
-    onSurface = Color(0xFF23172D),
-    surfaceVariant = Color(0xFFEEE4F6),
-    onSurfaceVariant = Color(0xFF594D64),
-    surfaceTint = Color(0xFF6333A5),
-    inverseSurface = Color(0xFF392B44),
-    inverseOnSurface = Color(0xFFF8EEFE),
-    inversePrimary = Color(0xFFD2BAFF),
-    outline = Color(0xFF82748D),
-    outlineVariant = Color(0xFFD9CBE5),
+    tertiaryContainer = Color(0xFFFFDEE6),
+    onTertiaryContainer = Color(0xFF600E2C),
+    background = Color(0xFFF3F6FC),
+    onBackground = Pace.Ink,
+    surface = Color.White,
+    onSurface = Pace.Ink,
+    surfaceVariant = Color(0xFFE5EBF6),
+    onSurfaceVariant = Color(0xFF485970),
+    surfaceTint = Color(0xFF1546CA),
+    inverseSurface = Color(0xFF192641),
+    inverseOnSurface = Color(0xFFF2F6FF),
+    inversePrimary = Color(0xFFA8C5FF),
+    outline = Color(0xFF71829B),
+    outlineVariant = Color(0xFFCFD9EA),
     error = Color(0xFFBA1A1A),
     onError = Color(0xFFFFFFFF),
     errorContainer = Color(0xFFFFDAD6),
     onErrorContainer = Color(0xFF410002),
-    surfaceBright = Color(0xFFFCF8FF),
-    surfaceDim = Color(0xFFE5D9F0),
+    surfaceBright = Color.White,
+    surfaceDim = Color(0xFFD7E0EF),
     surfaceContainerLowest = Color(0xFFFFFFFF),
-    surfaceContainerLow = Color(0xFFF8F1FD),
-    surfaceContainer = Color(0xFFF2EAF9),
-    surfaceContainerHigh = Color(0xFFECE2F5),
-    surfaceContainerHighest = Color(0xFFE7DCF1),
+    surfaceContainerLow = Color(0xFFF7F9FF),
+    surfaceContainer = Color(0xFFEDF2FA),
+    surfaceContainerHigh = Color(0xFFE6EDF8),
+    surfaceContainerHighest = Color(0xFFDDE6F5),
+)
+
+internal val ColorScheme.positive: Color
+    get() = if (surface.luminance() < 0.5f) Color(0xFF71E8BD) else Color(0xFF006447)
+
+internal val ColorScheme.warning: Color
+    get() = if (surface.luminance() < 0.5f) Color(0xFFFFCC82) else Color(0xFF864400)
+
+internal val ColorScheme.splashBottom: Color
+    get() = lerp(background, primaryContainer, 0.55f)
+
+private val PaceTypography = Typography(
+    headlineSmall = TextStyle(fontSize = 26.sp, lineHeight = 34.sp, fontWeight = FontWeight.Bold),
+    titleLarge = TextStyle(fontSize = 22.sp, lineHeight = 30.sp, fontWeight = FontWeight.Bold),
+    titleMedium = TextStyle(fontSize = 17.sp, lineHeight = 24.sp, fontWeight = FontWeight.SemiBold),
+    titleSmall = TextStyle(fontSize = 15.sp, lineHeight = 22.sp, fontWeight = FontWeight.SemiBold),
+    bodyLarge = TextStyle(fontSize = 16.sp, lineHeight = 23.sp),
+    bodyMedium = TextStyle(fontSize = 14.sp, lineHeight = 21.sp),
+    bodySmall = TextStyle(fontSize = 13.sp, lineHeight = 19.sp),
+    labelLarge = TextStyle(fontSize = 14.sp, lineHeight = 20.sp, fontWeight = FontWeight.SemiBold),
+    labelMedium = TextStyle(fontSize = 13.sp, lineHeight = 18.sp, fontWeight = FontWeight.Medium, fontFeatureSettings = "tnum"),
+    labelSmall = TextStyle(fontSize = 12.sp, lineHeight = 17.sp, fontWeight = FontWeight.Medium, fontFeatureSettings = "tnum"),
+)
+
+private val PaceShapes = Shapes(
+    extraSmall = RoundedCornerShape(8.dp),
+    small = RoundedCornerShape(12.dp),
+    medium = RoundedCornerShape(16.dp),
+    large = RoundedCornerShape(20.dp),
+    extraLarge = RoundedCornerShape(24.dp),
 )
 
 @Composable
@@ -111,17 +159,16 @@ fun sourceBadgeColor(sourceId: String): Color {
             "joox" -> if (darkTheme) 0xFFB3E39B else 0xFF3D601A
             "apple" -> if (darkTheme) 0xFFFFAAB2 else 0xFF9D2537
             "local" -> if (darkTheme) 0xFFC6CDDD else 0xFF4B5568
-            else -> if (darkTheme) 0xFFD2BAFF else 0xFF6333A5
+            else -> return MaterialTheme.colorScheme.primary
         },
     )
 }
 
 @Composable
 internal fun GoMusicSystemBars(window: Window, splashVisible: Boolean = false) {
-    val splashTop = Color(0xFFF3F8FA)
-    val splashBottom = Color(0xFFF1EDFB)
-    val status = if (splashVisible) splashTop else MaterialTheme.colorScheme.background
-    val navigation = if (splashVisible) splashBottom else MaterialTheme.colorScheme.surfaceContainer
+    val colors = MaterialTheme.colorScheme
+    val status = colors.background
+    val navigation = if (splashVisible) colors.splashBottom else colors.surface
     SideEffect {
         window.statusBarColor = status.toArgb()
         window.navigationBarColor = navigation.toArgb()
@@ -144,6 +191,8 @@ fun GoMusicTheme(
     }
     MaterialTheme(
         colorScheme = if (darkTheme) DarkColors else LightColors,
+        typography = PaceTypography,
+        shapes = PaceShapes,
         content = content,
     )
 }

@@ -1,16 +1,18 @@
 package com.gomusicdl.android.ui.screens
 
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -19,30 +21,16 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.LazyRow
-import androidx.compose.foundation.lazy.grid.GridCells
-import androidx.compose.foundation.lazy.grid.GridItemSpan
-import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.grid.items
-import androidx.compose.foundation.lazy.grid.rememberLazyGridState
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.KeyboardActions
-import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Sort
-import androidx.compose.material.icons.filled.AddLink
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CheckBox
 import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.CleaningServices
 import androidx.compose.material.icons.filled.Delete
-import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.DragHandle
 import androidx.compose.material.icons.filled.Edit
@@ -52,35 +40,29 @@ import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.MyLocation
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.automirrored.filled.PlaylistAdd
-import androidx.compose.material.icons.filled.QrCode2
 import androidx.compose.material.icons.automirrored.filled.QueueMusic
-import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.VerticalAlignTop
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilledTonalButton
-import androidx.compose.material3.AssistChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -91,38 +73,31 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
-import com.gomusicdl.android.model.AppSettings
 import com.gomusicdl.android.model.DetailListKind
-import com.gomusicdl.android.model.MusicSource
 import com.gomusicdl.android.model.PlaylistSortOrder
 import com.gomusicdl.android.model.PlaylistSorter
 import com.gomusicdl.android.model.Song
 import com.gomusicdl.android.player.PlaybackUiState
 import com.gomusicdl.android.ui.AppViewModel
 import com.gomusicdl.android.ui.DetailPageState
-import com.gomusicdl.android.ui.DiscoverSubTab
-import com.gomusicdl.android.ui.MainUiState
-import com.gomusicdl.android.ui.SearchTab
-import com.gomusicdl.android.ui.components.BrowseChoiceChip
-import com.gomusicdl.android.ui.components.BrowseTabs
 import com.gomusicdl.android.ui.components.CoverArt
-import com.gomusicdl.android.ui.components.DiscoverHero
 import com.gomusicdl.android.ui.components.MusicBrowseEmpty
-import com.gomusicdl.android.ui.components.PlaylistRowCard
 import com.gomusicdl.android.ui.components.SongRow
+import com.gomusicdl.android.ui.theme.Pace
 import kotlinx.coroutines.launch
-
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -150,6 +125,10 @@ fun DetailPageOverlay(
     val latestKeys by rememberUpdatedState(rowKeys)
     val latestSongCount by rememberUpdatedState(filteredSongs.size)
 
+    // The hero scrolls with the songs. In reorder mode the list contains no leading
+    // item, so gesture indices continue to map directly to the original song list.
+    val showHero = !detail.isReordering && !detail.batchMode && !detail.searchVisible && detail.searchQuery.isBlank()
+    var locateRequested by remember { mutableStateOf(false) }
     val currentPlayingKey = playback.currentSong?.uniqueKey
     val currentIndexInVisible = remember(filteredSongs, currentPlayingKey) {
         if (currentPlayingKey == null) -1
@@ -158,6 +137,16 @@ fun DetailPageOverlay(
     val currentIndexInAll = remember(detail.songs, currentPlayingKey) {
         if (currentPlayingKey == null) -1
         else detail.songs.indexOfFirst { it.uniqueKey == currentPlayingKey }
+    }
+
+    // Wait for a cleared filter to be reflected in the actual list before locating.
+    LaunchedEffect(locateRequested, currentIndexInVisible, showHero, currentIndexInAll) {
+        if (!locateRequested) return@LaunchedEffect
+        if (currentIndexInVisible >= 0) {
+            val index = currentIndexInVisible + if (showHero) 1 else 0
+            listState.animateScrollToItem(index, -listState.layoutInfo.viewportSize.height / 4)
+        }
+        if (currentIndexInVisible >= 0 || currentIndexInAll < 0) locateRequested = false
     }
 
     LaunchedEffect(detail.isReordering) {
@@ -202,6 +191,8 @@ fun DetailPageOverlay(
     ) {
         Column(modifier = Modifier.fillMaxSize()) {
             TopAppBar(
+                windowInsets = WindowInsets(0, 0, 0, 0),
+                colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background),
                 title = {
                     Text(
                         when {
@@ -209,6 +200,8 @@ fun DetailPageOverlay(
                             detail.batchMode -> "已选 ${detail.selectedSongKeys.size} 首"
                             else -> detail.title
                         },
+                        style = MaterialTheme.typography.titleMedium,
+                        modifier = Modifier.semantics { heading() },
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
@@ -256,17 +249,12 @@ fun DetailPageOverlay(
                             if (currentIndexInAll >= 0) {
                                 IconButton(onClick = {
                                     if (currentIndexInVisible >= 0) {
-                                        scope.launch {
-                                            listState.animateScrollToItem((currentIndexInVisible - 2).coerceAtLeast(0))
-                                        }
                                         vm.showToast("已定位至第 ${currentIndexInVisible + 1} 首正在播放的歌曲")
                                     } else {
                                         vm.updateDetailSearchQuery("")
-                                        scope.launch {
-                                            listState.animateScrollToItem((currentIndexInAll - 2).coerceAtLeast(0))
-                                        }
                                         vm.showToast("已清空筛选并定位到当前播放歌曲")
                                     }
+                                    locateRequested = true
                                 }) {
                                     Icon(
                                         Icons.Default.MyLocation,
@@ -386,14 +374,14 @@ fun DetailPageOverlay(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 14.dp, vertical = 6.dp),
+                        .padding(horizontal = 16.dp, vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     OutlinedTextField(
                         value = detail.searchQuery,
                         onValueChange = vm::updateDetailSearchQuery,
-                        placeholder = { Text("搜索歌单内歌名 / 歌手 / 专辑 / 平台...", fontSize = 13.sp) },
+                        placeholder = { Text("歌名、歌手、专辑或平台", maxLines = 1, overflow = TextOverflow.Ellipsis) },
                         leadingIcon = { Icon(Icons.Default.Search, null, modifier = Modifier.size(18.dp)) },
                         trailingIcon = {
                             if (detail.searchQuery.isNotEmpty()) {
@@ -403,7 +391,12 @@ fun DetailPageOverlay(
                             }
                         },
                         singleLine = true,
-                        shape = RoundedCornerShape(12.dp),
+                        shape = MaterialTheme.shapes.medium,
+                        colors = OutlinedTextFieldDefaults.colors(
+                            unfocusedContainerColor = MaterialTheme.colorScheme.surface,
+                            focusedContainerColor = MaterialTheme.colorScheme.surface,
+                            unfocusedBorderColor = MaterialTheme.colorScheme.outlineVariant,
+                        ),
                         modifier = Modifier.weight(1f),
                     )
                     if (detail.searchQuery.isNotBlank()) {
@@ -424,91 +417,49 @@ fun DetailPageOverlay(
                 ) {
                     Text(
                         text = if (detail.isPersistedList) {
-                            "拖动右侧手柄或点箭头调整歌曲顺序，调整后自动保存"
+                            "拖动右侧手柄或点箭头调序，自动保存。"
                         } else {
-                            "拖动右侧手柄或点箭头调整顺序（点击导入自建歌单可长期保存）"
+                            "拖动手柄或点箭头调序。导入自建歌单可保存。"
                         },
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.onSecondaryContainer,
                         modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
                     )
                 }
-            } else if (!detail.batchMode && detail.searchQuery.isBlank()) {
-                // Header Card
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    CoverArt(url = detail.cover, modifier = Modifier.size(86.dp), cornerRadius = 14)
-                    Spacer(Modifier.width(14.dp))
-                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Text(detail.title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                        if (detail.subtitle.isNotBlank()) {
-                            val subText = if (detail.sortOrder != PlaylistSortOrder.DEFAULT) {
-                                "${detail.subtitle} · ${detail.sortOrder.label}"
-                            } else {
-                                detail.subtitle
-                            }
-                            Text(subText, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        }
-                        if (detail.description.isNotBlank()) {
-                            Text(detail.description, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                        }
-                    }
-                }
+            }
 
-                // Action Buttons
-                if (detail.songs.isNotEmpty()) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 16.dp, vertical = 6.dp),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        FilledTonalButton(
-                            onClick = { vm.playerController.playSong(detail.songs.first(), detail.songs) },
-                            modifier = Modifier.weight(1f),
-                        ) {
-                            Icon(Icons.Default.PlayArrow, null, modifier = Modifier.size(18.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text("播放全部 (${detail.songs.size})")
-                        }
-                        OutlinedButton(
-                            onClick = {
+            LazyColumn(
+                state = listState,
+                modifier = Modifier.weight(1f).fillMaxWidth(),
+                contentPadding = PaddingValues(bottom = 24.dp),
+            ) {
+                if (showHero) {
+                    item(key = "__detail_hero__") {
+                        DetailHero(
+                            detail = detail,
+                            onPlay = { vm.playerController.playSong(detail.songs.first(), detail.songs) },
+                            onDownload = {
                                 val online = detail.songs.filterNot { it.isLocal }
                                 if (online.isEmpty()) vm.showToast("当前歌单全是本地歌曲")
                                 else vm.enqueueBatchWithNetworkNotice(online)
                             },
-                            modifier = Modifier.weight(1f),
-                        ) {
-                            Icon(Icons.Default.Download, null, modifier = Modifier.size(18.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text("全部下载")
-                        }
+                        )
                     }
                 }
-            }
-
-            HorizontalDivider(thickness = 0.5.dp)
-
-            if (detail.isLoading) {
-                Box(modifier = Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
-                    CircularProgressIndicator()
-                }
-            } else if (filteredSongs.isEmpty()) {
-                Box(modifier = Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
-                    Text(
-                        if (detail.searchQuery.isNotBlank()) "未找到包含「${detail.searchQuery}」的歌曲" else "暂无歌曲数据",
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-            } else {
-                LazyColumn(
-                    state = listState,
-                    modifier = Modifier.weight(1f).fillMaxWidth(),
-                ) {
+                if (detail.isLoading) {
+                    item { Box(Modifier.fillMaxWidth().padding(32.dp), contentAlignment = Alignment.Center) { CircularProgressIndicator() } }
+                } else if (filteredSongs.isEmpty()) {
+                    item {
+                        MusicBrowseEmpty(
+                            title = if (detail.searchQuery.isNotBlank()) "没有匹配的歌曲" else "暂无歌曲数据",
+                            message = if (detail.searchQuery.isNotBlank()) "未找到包含「${detail.searchQuery}」的歌曲" else "",
+                        ) {
+                            if (detail.searchQuery.isNotBlank()) {
+                                TextButton(onClick = { vm.updateDetailSearchQuery("") }) { Text("清空搜索") }
+                            }
+                        }
+                    }
+                } else {
                     itemsIndexed(filteredSongs, key = { idx, _ -> rowKeys[idx] }) { idx, song ->
                         val rowKey = rowKeys[idx]
                         if (detail.isReordering) {
@@ -611,71 +562,108 @@ fun DetailPageOverlay(
                             )
                         }
                     }
-                    item(key = "__detail_bottom_spacer__") { Spacer(Modifier.height(24.dp)) }
                 }
             }
 
-            // Bottom Batch Action Bar
             if (detail.batchMode) {
                 val hasSelection = detail.selectedSongKeys.isNotEmpty()
-                Surface(
-                    tonalElevation = 6.dp,
-                    shadowElevation = 6.dp,
-                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 10.dp, vertical = 8.dp),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        FilledTonalButton(
-                            onClick = vm::downloadSelectedDetailSongs,
-                            enabled = hasSelection,
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                            modifier = Modifier.weight(1f),
-                        ) {
-                            Icon(Icons.Default.Download, null, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(3.dp))
-                            Text("下载", fontSize = 12.sp, maxLines = 1)
-                        }
-                        FilledTonalButton(
-                            onClick = vm::openBatchAddSelectedDetailToCollection,
-                            enabled = hasSelection,
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                            modifier = Modifier.weight(1f),
-                        ) {
-                            Icon(Icons.AutoMirrored.Filled.PlaylistAdd, null, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(3.dp))
-                            Text("加歌单", fontSize = 12.sp, maxLines = 1)
-                        }
-                        OutlinedButton(
-                            onClick = vm::addSelectedDetailSongsToQueueNext,
-                            enabled = hasSelection,
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                            modifier = Modifier.weight(1f),
-                        ) {
-                            Icon(Icons.AutoMirrored.Filled.QueueMusic, null, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(3.dp))
-                            Text("下一首", fontSize = 12.sp, maxLines = 1)
-                        }
+                Surface(color = MaterialTheme.colorScheme.surface) {
+                    Row(Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 4.dp)) {
+                        val cell = Modifier.weight(1f)
+                        BatchAction("下载", Icons.Default.Download, hasSelection, cell, vm::downloadSelectedDetailSongs)
+                        BatchAction("加歌单", Icons.AutoMirrored.Filled.PlaylistAdd, hasSelection, cell, vm::openBatchAddSelectedDetailToCollection)
+                        BatchAction("下一首", Icons.AutoMirrored.Filled.QueueMusic, hasSelection, cell, vm::addSelectedDetailSongsToQueueNext)
                         if (detail.isPersistedList) {
-                            OutlinedButton(
-                                onClick = vm::removeSelectedFromDetail,
-                                enabled = hasSelection,
-                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                                modifier = Modifier.weight(1f),
-                            ) {
-                                Icon(Icons.Default.Delete, null, modifier = Modifier.size(16.dp), tint = MaterialTheme.colorScheme.error)
-                                Spacer(Modifier.width(3.dp))
-                                Text("移出", fontSize = 12.sp, color = MaterialTheme.colorScheme.error, maxLines = 1)
-                            }
+                            BatchAction("移出", Icons.Default.Delete, hasSelection, cell, vm::removeSelectedFromDetail, MaterialTheme.colorScheme.error)
                         }
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun DetailHero(detail: DetailPageState, onPlay: () -> Unit, onDownload: () -> Unit) {
+    Column(
+        modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 10.dp)
+            .clip(MaterialTheme.shapes.extraLarge)
+            .background(Brush.linearGradient(listOf(Pace.Ink, Pace.Track)))
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+            CoverArt(url = detail.cover, modifier = Modifier.size(88.dp), cornerRadius = 16)
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(detail.title, color = Color.White, style = MaterialTheme.typography.titleLarge, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                val info = buildList {
+                    if (detail.subtitle.isNotBlank()) add(detail.subtitle)
+                    if (detail.sortOrder != PlaylistSortOrder.DEFAULT) add(detail.sortOrder.label)
+                }.joinToString(" · ")
+                if (info.isNotBlank()) Text(info, style = MaterialTheme.typography.bodySmall, color = Pace.Ice)
+                if (detail.description.isNotBlank()) {
+                    Text(detail.description, style = MaterialTheme.typography.bodySmall, color = Pace.Frost, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                }
+            }
+        }
+        if (detail.songs.isNotEmpty()) {
+            BoxWithConstraints(Modifier.fillMaxWidth()) {
+                val compact = maxWidth < 252.dp * LocalDensity.current.fontScale
+                Row(
+                    Modifier.fillMaxWidth().height(IntrinsicSize.Min),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    val button = Modifier.heightIn(min = 52.dp).fillMaxHeight()
+                    Button(
+                        onClick = onPlay,
+                        modifier = button.weight(if (compact) 1f else 1.5f),
+                        contentPadding = PaddingValues(4.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = Pace.Volt, contentColor = Pace.Ink),
+                    ) {
+                        if (!compact) {
+                            Icon(Icons.Default.PlayArrow, null, Modifier.size(24.dp))
+                            Spacer(Modifier.width(4.dp))
+                        }
+                        Text(if (compact) "播放全部" else "播放全部 ${detail.songs.size}")
+                    }
+                    Button(
+                        onClick = onDownload,
+                        modifier = button.weight(1f),
+                        contentPadding = PaddingValues(4.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = Pace.Frost, contentColor = Pace.Ink),
+                    ) {
+                        if (!compact) {
+                            Icon(Icons.Default.Download, null, Modifier.size(20.dp))
+                            Spacer(Modifier.width(4.dp))
+                        }
+                        Text("全部下载")
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun BatchAction(
+    title: String,
+    icon: ImageVector,
+    enabled: Boolean,
+    modifier: Modifier,
+    onClick: () -> Unit,
+    color: Color = MaterialTheme.colorScheme.primary,
+) {
+    TextButton(
+        onClick = onClick,
+        enabled = enabled,
+        modifier = modifier.heightIn(min = 56.dp),
+        contentPadding = PaddingValues(4.dp),
+        shape = MaterialTheme.shapes.medium,
+        colors = ButtonDefaults.textButtonColors(contentColor = color),
+    ) {
+        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            Icon(icon, null, Modifier.size(22.dp))
+            Text(title, style = MaterialTheme.typography.labelMedium)
         }
     }
 }
@@ -705,18 +693,16 @@ private fun ReorderableSongRow(
                 if (isDragging) MaterialTheme.colorScheme.surfaceContainerHigh
                 else MaterialTheme.colorScheme.background
             )
-            .padding(start = 14.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
+            .padding(start = 12.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(
             text = rankNumber.toString(),
-            modifier = Modifier.width(26.dp),
+            modifier = Modifier.width(32.dp),
             fontWeight = if (rankNumber <= 3) FontWeight.Bold else FontWeight.Medium,
-            color = if (rankNumber <= 3) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurfaceVariant,
-            fontSize = 14.sp,
+            color = if (rankNumber <= 3) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+            style = MaterialTheme.typography.labelMedium,
         )
-        CoverArt(url = song.cover, modifier = Modifier.size(44.dp))
-        Spacer(Modifier.width(10.dp))
         Column(modifier = Modifier.weight(1f)) {
             Text(
                 text = song.name,
@@ -736,7 +722,6 @@ private fun ReorderableSongRow(
         IconButton(
             onClick = onMoveToTop,
             enabled = canMoveUp,
-            modifier = Modifier.size(34.dp),
         ) {
             Icon(
                 Icons.Default.VerticalAlignTop,
@@ -747,7 +732,6 @@ private fun ReorderableSongRow(
         IconButton(
             onClick = onMoveUp,
             enabled = canMoveUp,
-            modifier = Modifier.size(34.dp),
         ) {
             Icon(
                 Icons.Default.KeyboardArrowUp,
@@ -758,7 +742,6 @@ private fun ReorderableSongRow(
         IconButton(
             onClick = onMoveDown,
             enabled = canMoveDown,
-            modifier = Modifier.size(34.dp),
         ) {
             Icon(
                 Icons.Default.KeyboardArrowDown,
@@ -767,8 +750,7 @@ private fun ReorderableSongRow(
             )
         }
         Box(
-            modifier = dragHandleModifier
-                .size(40.dp),
+            modifier = dragHandleModifier.size(48.dp),
             contentAlignment = Alignment.Center,
         ) {
             Icon(

@@ -18,6 +18,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -26,7 +27,6 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
@@ -35,6 +35,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import com.gomusicdl.android.R
 import com.gomusicdl.android.data.AppAppearanceManager
 import com.gomusicdl.android.model.SplashCoverMode
+import com.gomusicdl.android.ui.theme.splashBottom
 import java.io.File
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withTimeoutOrNull
@@ -170,6 +171,7 @@ fun LaunchSplash(
                     Modifier.clickable(
                         interactionSource = skipInteraction,
                         indication = null,
+                        onClickLabel = "跳过开屏",
                         onClick = { finish.value() },
                     )
                 } else {
@@ -179,9 +181,8 @@ fun LaunchSplash(
             .graphicsLayer { alpha = splashAlpha.value }
             .background(
                 Brush.verticalGradient(
-                    0f to Color(0xFFF3F8FA),
-                    0.5f to Color(0xFFF5F6FB),
-                    1f to Color(0xFFF1EDFB),
+                    0f to MaterialTheme.colorScheme.background,
+                    1f to MaterialTheme.colorScheme.splashBottom,
                 )
             ),
         contentAlignment = Alignment.Center,

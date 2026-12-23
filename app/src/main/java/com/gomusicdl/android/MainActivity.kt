@@ -14,27 +14,32 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Download
-import androidx.compose.material.icons.filled.Explore
-import androidx.compose.material.icons.filled.LibraryMusic
-import androidx.compose.material.icons.filled.Search
-import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.Explore
+import androidx.compose.material.icons.rounded.LibraryMusic
+import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.NavigationRail
 import androidx.compose.material3.NavigationRailItem
+import androidx.compose.material3.NavigationRailItemDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
@@ -49,9 +54,13 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.unit.dp
 import com.gomusicdl.android.data.AppAppearanceManager
 import com.gomusicdl.android.engine.HttpClientFactory
@@ -70,6 +79,7 @@ import com.gomusicdl.android.ui.components.DiagnosticLogViewerDialog
 import com.gomusicdl.android.ui.components.EqualizerBottomSheet
 import com.gomusicdl.android.ui.components.LaunchSplash
 import com.gomusicdl.android.ui.components.MiniPlayerBar
+import com.gomusicdl.android.ui.components.PaceMark
 import com.gomusicdl.android.ui.components.QrLoginDialog
 import com.gomusicdl.android.ui.components.SurroundAudioBottomSheet
 import com.gomusicdl.android.ui.components.SwitchSourceBottomSheet
@@ -261,11 +271,11 @@ class MainActivity : ComponentActivity() {
 }
 
 private fun tabIconFor(route: MainTabRoute): ImageVector = when (route) {
-    MainTabRoute.SEARCH -> Icons.Default.Search
-    MainTabRoute.DISCOVER -> Icons.Default.Explore
-    MainTabRoute.DOWNLOADS -> Icons.Default.Download
-    MainTabRoute.LIBRARY -> Icons.Default.LibraryMusic
-    MainTabRoute.SETTINGS -> Icons.Default.Settings
+    MainTabRoute.SEARCH -> Icons.Rounded.Search
+    MainTabRoute.DISCOVER -> Icons.Rounded.Explore
+    MainTabRoute.DOWNLOADS -> Icons.Rounded.Download
+    MainTabRoute.LIBRARY -> Icons.Rounded.LibraryMusic
+    MainTabRoute.SETTINGS -> Icons.Rounded.Settings
 }
 
 @Composable
@@ -277,14 +287,14 @@ private fun TabBadgedIcon(
     val icon = tabIconFor(route)
     if (route == MainTabRoute.DOWNLOADS && activeDownloadCount > 0) {
         BadgedBox(badge = { Badge { Text(activeDownloadCount.toString()) } }) {
-            Icon(icon, contentDescription = route.label)
+            Icon(icon, contentDescription = "$activeDownloadCount 项下载任务")
         }
     } else if (route == MainTabRoute.SETTINGS && hasUpdate) {
         BadgedBox(badge = { Badge() }) {
-            Icon(icon, contentDescription = route.label)
+            Icon(icon, contentDescription = "有可用更新")
         }
     } else {
-        Icon(icon, contentDescription = route.label)
+        Icon(icon, contentDescription = null) // Navigation items already announce their text label.
     }
 }
 
@@ -345,6 +355,10 @@ private fun GoMusicRoot(
     }
 
     val activeDownloadCount = downloadTasks.count { it.status.isActive }
+    val colors = MaterialTheme.colorScheme
+    // Minimize and reopen the player without resetting the workout controls.
+    // This is a transient UI preference, not a new persisted setting.
+    var workout by rememberSaveable { mutableStateOf(false) }
 
     val renderActiveTabScreen: @Composable () -> Unit = {
         when (ui.activeTab) {
@@ -431,26 +445,27 @@ private fun GoMusicRoot(
                         .fillMaxSize()
                         .padding(innerPadding),
                 ) {
-                    NavigationRail {
-                        Spacer(Modifier.weight(0.3f))
-                        MainTabRoute.entries.forEach { route ->
-                            NavigationRailItem(
-                                selected = ui.activeTab == route,
-                                onClick = {
-                                    // Keep split detail pane open when switching between browse tabs on expanded displays
-                                    vm.selectTab(route, closeDetail = !adaptive.useMasterDetailSplitPane)
-                                },
-                                icon = {
-                                    TabBadgedIcon(
-                                        route = route,
-                                        activeDownloadCount = activeDownloadCount,
-                                        hasUpdate = ui.updateState.hasUpdate,
-                                    )
-                                },
-                                label = { Text(route.label) },
-                            )
+                    NavigationRail(containerColor = colors.surface) {
+                        if (adaptive.heightDp >= 600) PaceMark(Modifier.padding(vertical = 18.dp))
+                        Column(
+                            modifier = Modifier.fillMaxHeight().verticalScroll(rememberScrollState()),
+                            verticalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterVertically),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                        ) {
+                            MainTabRoute.entries.forEach { route ->
+                                NavigationRailItem(
+                                    selected = ui.activeTab == route,
+                                    onClick = { vm.selectTab(route, closeDetail = !adaptive.useMasterDetailSplitPane) },
+                                    colors = NavigationRailItemDefaults.colors(
+                                        selectedIconColor = colors.onPrimary,
+                                        selectedTextColor = colors.primary,
+                                        indicatorColor = colors.primary,
+                                    ),
+                                    icon = { TabBadgedIcon(route, activeDownloadCount, ui.updateState.hasUpdate) },
+                                    label = { Text(route.label, style = MaterialTheme.typography.labelSmall) },
+                                )
+                            }
                         }
-                        Spacer(Modifier.weight(0.7f))
                     }
                     VerticalDivider(thickness = 0.5.dp)
                     Column(
@@ -524,11 +539,17 @@ private fun GoMusicRoot(
                             onNext = vm.playerController::playNext,
                             onOpenQueue = { vm.setShowQueueSheet(true) },
                         )
-                        NavigationBar {
+                        NavigationBar(containerColor = colors.surface, tonalElevation = 0.dp) {
+                            val shortLabels = adaptive.widthDp / MainTabRoute.entries.size < 16 + 36 * LocalDensity.current.fontScale
                             MainTabRoute.entries.forEach { route ->
                                 NavigationBarItem(
                                     selected = ui.activeTab == route,
                                     onClick = { vm.selectTab(route, closeDetail = true) },
+                                    colors = NavigationBarItemDefaults.colors(
+                                        selectedIconColor = colors.onPrimary,
+                                        selectedTextColor = colors.primary,
+                                        indicatorColor = colors.primary,
+                                    ),
                                     icon = {
                                         TabBadgedIcon(
                                             route = route,
@@ -536,7 +557,12 @@ private fun GoMusicRoot(
                                             hasUpdate = ui.updateState.hasUpdate,
                                         )
                                     },
-                                    label = { Text(route.label) },
+                                    label = {
+                                        if (shortLabels && route == MainTabRoute.LIBRARY) {
+                                            Text("曲库", style = MaterialTheme.typography.labelSmall,
+                                                modifier = Modifier.clearAndSetSemantics { contentDescription = route.label })
+                                        } else Text(route.label, style = MaterialTheme.typography.labelSmall)
+                                    },
                                 )
                             }
                         }
@@ -568,6 +594,8 @@ private fun GoMusicRoot(
                 state = playback,
                 settings = settings,
                 isFavorite = vm.repository.isFavorite(playback.currentSong),
+                workout = workout,
+                onToggleWorkout = { workout = !workout },
                 vm = vm,
                 onClose = { vm.setShowNowPlaying(false) },
             )

@@ -72,7 +72,6 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -438,7 +437,7 @@ private fun WebLoginScreen(
                 // Slim status / hint banner
                 Surface(
                     color = if (capturedSuccess) {
-                        Color(0xFF16A34A).copy(alpha = 0.14f)
+                        MaterialTheme.colorScheme.secondaryContainer
                     } else {
                         MaterialTheme.colorScheme.surfaceContainerHigh
                     },
@@ -454,7 +453,7 @@ private fun WebLoginScreen(
                         Text(
                             text = if (capturedSuccess) "✓ 已检测到登录成功，正在自动保存..." else spec.loginHint,
                             style = MaterialTheme.typography.labelSmall,
-                            color = if (capturedSuccess) Color(0xFF15803D) else MaterialTheme.colorScheme.onSurfaceVariant,
+                            color = if (capturedSuccess) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.weight(1f),
                             maxLines = 2,
                             overflow = TextOverflow.Ellipsis,

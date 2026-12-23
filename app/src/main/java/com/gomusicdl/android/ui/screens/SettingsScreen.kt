@@ -1,72 +1,79 @@
 package com.gomusicdl.android.ui.screens
 
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.FlowRowScope
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListScope
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.AddToHomeScreen
 import androidx.compose.material.icons.automirrored.filled.Login
 import androidx.compose.material.icons.automirrored.filled.Logout
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
-import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.automirrored.filled.AddToHomeScreen
-import androidx.compose.material.icons.filled.Cancel
+import androidx.compose.material.icons.automirrored.filled.QueueMusic
+import androidx.compose.material.icons.filled.AccountCircle
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.CloudUpload
-import androidx.compose.material.icons.filled.Delete
-import androidx.compose.material.icons.filled.DeleteSweep
-import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.ErrorOutline
-import androidx.compose.material.icons.filled.ExpandLess
-import androidx.compose.material.icons.filled.ExpandMore
-import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.FileDownload
 import androidx.compose.material.icons.filled.FileUpload
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.GraphicEq
+import androidx.compose.material.icons.filled.GridView
 import androidx.compose.material.icons.filled.Headphones
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.QrCode2
-import androidx.compose.material.icons.automirrored.filled.QueueMusic
-import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Shield
+import androidx.compose.material.icons.filled.Subtitles
 import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material.icons.filled.SystemUpdate
+import androidx.compose.material.icons.filled.Visibility
+import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilledTonalButton
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -83,19 +90,28 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
-import androidx.compose.foundation.text.KeyboardOptions
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
 import com.gomusicdl.android.R
 import com.gomusicdl.android.data.AppAppearanceManager
@@ -104,35 +120,41 @@ import com.gomusicdl.android.model.AppIconPreset
 import com.gomusicdl.android.model.AppSettings
 import com.gomusicdl.android.model.AudioQuality
 import com.gomusicdl.android.model.DownloadDirMode
-import com.gomusicdl.android.model.DownloadStatus
-import com.gomusicdl.android.model.DownloadTask
-import com.gomusicdl.android.model.ListeningStats
-import com.gomusicdl.android.model.PlatformListenStat
-import com.gomusicdl.android.model.PlatformListenSyncStatus
-import com.gomusicdl.android.model.formatListenDuration
-import com.gomusicdl.android.model.formatListenDurationDaysHint
-import com.gomusicdl.android.model.LocalCollection
 import com.gomusicdl.android.model.LyricSecondaryMode
 import com.gomusicdl.android.model.MusicSource
-import com.gomusicdl.android.model.Song
 import com.gomusicdl.android.model.SplashCoverMode
 import com.gomusicdl.android.model.ThemeMode
+import com.gomusicdl.android.player.DesktopLyricsService
+import com.gomusicdl.android.player.LyricsOverlayState
+import com.gomusicdl.android.ui.AppUpdateUiState
+import com.gomusicdl.android.ui.AppViewModel
+import com.gomusicdl.android.ui.components.BrowseChoiceChip
+import com.gomusicdl.android.ui.components.PaceHeader
+import com.gomusicdl.android.ui.theme.positive
+import com.gomusicdl.android.ui.theme.sourceBadgeColor
+import com.gomusicdl.android.ui.theme.warning
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
-import com.gomusicdl.android.player.DesktopLyricsService
-import com.gomusicdl.android.player.LyricsOverlayState
-import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import com.gomusicdl.android.player.PlaybackUiState
-import com.gomusicdl.android.ui.AppUpdateUiState
-import com.gomusicdl.android.ui.AppViewModel
-import com.gomusicdl.android.ui.MainUiState
-import com.gomusicdl.android.ui.components.CoverArt
-import com.gomusicdl.android.ui.components.SongRow
-import com.gomusicdl.android.ui.components.SourcePill
-import com.gomusicdl.android.ui.components.TagPill
+import kotlinx.coroutines.launch
 
+// The directory and the lazy list use the same ordering and stable keys.
+private enum class SettingsSection(val label: String, val icon: ImageVector, val title: String = label) {
+    DIRECTORY("目录", Icons.Default.GridView),
+    PERMISSIONS("后台权限", Icons.Default.Shield, "权限与后台播放"),
+    SOUND("播放音效", Icons.Default.GraphicEq, "环绕声与均衡器"),
+    QUALITY("音质下载", Icons.Default.Headphones, "音质、离线与下载"),
+    ACCOUNTS("平台账号", Icons.Default.AccountCircle),
+    DESKTOP("桌面歌词", Icons.Default.Subtitles),
+    THEME("主题歌词", Icons.Default.Palette, "主题与应用内歌词"),
+    APPEARANCE("图标开屏", Icons.Default.PhotoLibrary, "名称、图标与开屏"),
+    WEBDAV("WebDAV", Icons.Default.CloudUpload, "WebDAV 云端同步"),
+    BACKUP("备份迁移", Icons.Default.Sync, "备份、迁移与导入"),
+    CACHE("音频缓存", Icons.Default.Folder),
+    DIAGNOSTICS("运行日志", Icons.Default.History, "运行诊断与崩溃日志"),
+    ABOUT("版本更新", Icons.Default.SystemUpdate, "关于与更新"),
+}
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -163,13 +185,21 @@ fun SettingsScreen(
     var cookieEditSource by remember { mutableStateOf<MusicSource?>(null) }
     var cookieInput by remember { mutableStateOf("") }
     var includeSensitiveInBackup by remember { mutableStateOf(false) }
+    var appNameInput by rememberSaveable(settings.customAppName) { mutableStateOf(settings.customAppName) }
+    val listState = rememberLazyListState()
+    val scope = rememberCoroutineScope()
+    val focusManager = LocalFocusManager.current
+    val jump: (SettingsSection) -> Unit = { section ->
+        focusManager.clearFocus()
+        scope.launch { listState.scrollToItem(SettingsSection.entries.indexOf(section)) }
+    }
 
     cookieEditSource?.let { src ->
         AlertDialog(
             onDismissRequest = { cookieEditSource = null },
             title = { Text("${src.displayName} Cookie 设置") },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     if (src.cookieHint.isNotBlank()) {
                         Text(src.cookieHint, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
@@ -203,73 +233,47 @@ fun SettingsScreen(
         )
     }
 
-    LazyColumn(
-        contentPadding = PaddingValues(14.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp),
-        modifier = Modifier.fillMaxSize(),
-    ) {
-        item {
-            Text("账号与设置", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
-        }
-        item {
-            Card(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(20.dp),
-                colors = androidx.compose.material3.CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer),
-            ) {
-                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("桌面歌词与后台保活权限", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-                    Text("悬浮窗：${if (overlayAllowed) "已允许" else "未允许"} · 通知：${if (notificationsAllowed) "已允许" else "未允许（可选）"}",
-                        style = MaterialTheme.typography.bodyMedium)
-                    Text("省电策略：${if (ignoringBatteryOptimizations) "已设无限制" else "受系统省电限制（建议改为无限制）"}",
-                        style = MaterialTheme.typography.bodyMedium)
-                    Text("只需开启悬浮窗就能在媒体卡片用「词」控歌词；小米／澎湃 OS 建议把省电策略设为「无限制」，减少锁屏断播与歌词被回收。",
-                        style = MaterialTheme.typography.bodySmall)
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+    SettingsList(listState, onDirectory = { jump(SettingsSection.DIRECTORY) }) {
+        items(SettingsSection.entries, key = { it.name }) { section ->
+            when (section) {
+                SettingsSection.DIRECTORY -> SettingsDirectory(onJump = jump)
+                SettingsSection.PERMISSIONS -> SettingsCard(section) {
+                    PermissionStatus("桌面歌词悬浮窗", if (overlayAllowed) "已允许" else "未允许", overlayAllowed)
+                    PermissionStatus("通知（可选）", if (notificationsAllowed) "已允许" else "未允许", notificationsAllowed, optional = true)
+                    PermissionStatus("后台省电策略", if (ignoringBatteryOptimizations) "无限制" else "受限制", ignoringBatteryOptimizations)
+                    Text(
+                        "允许悬浮窗后，可在媒体卡片点「词」控制桌面歌词。锁屏后若出现断播或歌词消失，建议把省电策略设为「无限制」，尤其是小米或澎湃 OS。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    SettingsActions {
                         if (!overlayAllowed) {
-                            Button(onClick = { onOpenLyricsPermission(true) }) { Text("设置悬浮窗权限") }
+                            Button(onClick = { onOpenLyricsPermission(true) }, modifier = Modifier.weight(1f)) { Text("允许悬浮窗") }
                         } else {
-                            OutlinedButton(onClick = { onOpenLyricsPermission(false) }) { Text("权限与帮助") }
+                            OutlinedButton(onClick = { onOpenLyricsPermission(false) }, modifier = Modifier.weight(1f)) { Text("权限与帮助") }
                         }
                         if (!ignoringBatteryOptimizations) {
-                            Button(onClick = onOpenBatterySettings) { Text("关闭省电限制") }
+                            FilledTonalButton(onClick = onOpenBatterySettings, modifier = Modifier.weight(1f)) { Text("关闭省电限制") }
                         } else {
-                            OutlinedButton(onClick = onOpenBatterySettings) { Text("省电设置") }
+                            OutlinedButton(onClick = onOpenBatterySettings, modifier = Modifier.weight(1f)) { Text("省电设置") }
                         }
                     }
                 }
-            }
-        }
 
-        // 0.5 App Display Name, Icon & Launch Splash Cover Customization
-        item {
-            val hasCustomSplash = remember(settings.customSplashPath) {
-                settings.customSplashPath.isNotBlank() && File(settings.customSplashPath).let { it.exists() && it.length() > 0L }
-            }
-            val pendingIconSwitch = settings.appIconPreset != activeLauncherIcon
-            var appNameInput by remember(settings.customAppName) { mutableStateOf(settings.customAppName) }
-            val previewAppName = AppAppearanceManager.resolveEffectiveAppName(appNameInput)
-
-            Card(shape = RoundedCornerShape(16.dp), modifier = Modifier.fillMaxWidth()) {
-                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        Text("名称、图标与启动封面", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-                        Text(
-                            "自定义软件显示名与桌面快捷方式，支持内置套系与启动封面搭配",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
+                SettingsSection.APPEARANCE -> SettingsCard(section) {
+                    val hasCustomSplash = remember(settings.customSplashPath) {
+                        settings.customSplashPath.isNotBlank() && File(settings.customSplashPath).let { it.exists() && it.length() > 0L }
                     }
+                    val pendingIconSwitch = settings.appIconPreset != activeLauncherIcon
+                    val previewAppName = AppAppearanceManager.resolveEffectiveAppName(appNameInput)
 
-                    // Custom App Display Name & Pinned Custom-Named Desktop Icon
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text("软件显示名称（任意输入）", style = MaterialTheme.typography.labelLarge)
                         OutlinedTextField(
                             value = appNameInput,
                             onValueChange = { next ->
                                 appNameInput = next.take(AppAppearanceManager.MAX_APP_NAME_LENGTH)
                             },
-                            label = { Text("自定义名称（留空默认 Go Music）") },
+                            label = { Text("应用名称") },
                             placeholder = { Text(AppSettings.DEFAULT_APP_NAME) },
                             singleLine = true,
                             trailingIcon = {
@@ -281,10 +285,7 @@ fun SettingsScreen(
                             },
                             modifier = Modifier.fillMaxWidth(),
                         )
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
+                        SettingsActions {
                             FilledTonalButton(
                                 onClick = {
                                     val applied = vm.setCustomAppName(appNameInput)
@@ -292,7 +293,7 @@ fun SettingsScreen(
                                 },
                                 modifier = Modifier.weight(1f),
                             ) {
-                                Text("应用改名", fontSize = 13.sp)
+                                Text("应用改名")
                             }
                             OutlinedButton(
                                 onClick = {
@@ -302,7 +303,7 @@ fun SettingsScreen(
                                 enabled = settings.customAppName.isNotBlank() || appNameInput.isNotBlank(),
                                 modifier = Modifier.weight(1f),
                             ) {
-                                Text("恢复默认", fontSize = 13.sp)
+                                Text("恢复默认")
                             }
                         }
                         Button(
@@ -311,23 +312,19 @@ fun SettingsScreen(
                         ) {
                             Icon(Icons.AutoMirrored.Filled.AddToHomeScreen, contentDescription = null, modifier = Modifier.size(17.dp))
                             Spacer(Modifier.width(6.dp))
-                            Text("一键生成「$previewAppName」桌面图标", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text("添加「$previewAppName」桌面图标")
                         }
                         Text(
-                            text = "应用后立即更新软件内名称与后台多任务卡片标题；点上方按钮可在桌面添加当前图标 + 自定义名称的新启动图标。安装包默认名保持 Go Music。",
-                            style = MaterialTheme.typography.labelSmall,
+                            text = "名称用于应用内、多任务卡片和新建的桌面快捷方式。留空恢复 ${AppSettings.DEFAULT_APP_NAME}，安装包名称保持默认。",
+                            style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
 
                     HorizontalDivider(thickness = 0.5.dp)
 
-                    // One-tap preset bundles (Icon + Animated Splash together)
                     Text("一键套系（图标 + 启动动图）", style = MaterialTheme.typography.labelLarge)
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
+                    SettingsActions {
                         AppearancePresetBundleCard(
                             title = "猫耳少女",
                             subtitle = "默认套系",
@@ -350,11 +347,10 @@ fun SettingsScreen(
 
                     HorizontalDivider(thickness = 0.5.dp)
 
-                    // Independent Desktop Icon selector
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text("桌面图标（单独切换）", style = MaterialTheme.typography.labelLarge)
                         Row(
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier = Modifier.fillMaxWidth().selectableGroup(),
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             AppIconPreset.entries.forEach { preset ->
@@ -365,6 +361,8 @@ fun SettingsScreen(
                                     AppIconPreset.CLASSIC -> R.drawable.ic_preview_classic
                                 }
                                 Surface(
+                                    selected = selected,
+                                    onClick = { vm.selectAppIcon(preset) },
                                     shape = RoundedCornerShape(12.dp),
                                     color = if (selected) {
                                         MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f)
@@ -375,9 +373,7 @@ fun SettingsScreen(
                                         width = if (selected) 2.dp else 1.dp,
                                         color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant,
                                     ),
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .clickable { vm.selectAppIcon(preset) },
+                                    modifier = Modifier.weight(1f),
                                 ) {
                                     Column(
                                         modifier = Modifier.padding(vertical = 8.dp, horizontal = 6.dp),
@@ -386,7 +382,7 @@ fun SettingsScreen(
                                     ) {
                                         Image(
                                             painter = painterResource(id = previewRes),
-                                            contentDescription = preset.label,
+                                            contentDescription = null,
                                             contentScale = ContentScale.Crop,
                                             modifier = Modifier
                                                 .size(44.dp)
@@ -396,8 +392,7 @@ fun SettingsScreen(
                                             text = preset.label,
                                             style = MaterialTheme.typography.labelMedium,
                                             fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
+                                            textAlign = TextAlign.Center,
                                         )
                                     }
                                 }
@@ -414,22 +409,13 @@ fun SettingsScreen(
                         )
                     }
 
-                    // Independent Launch Splash Cover selector (presets + custom gallery)
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text("启动封面（单独切换 / 相册自选）", style = MaterialTheme.typography.labelLarge)
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            SplashCoverMode.entries.forEach { mode ->
-                                FilterChip(
-                                    selected = settings.splashCoverMode == mode,
-                                    onClick = {
-                                        if (mode == SplashCoverMode.CUSTOM && !hasCustomSplash) {
-                                            onPickCustomSplash()
-                                        } else {
-                                            vm.selectSplashCover(mode)
-                                        }
-                                    },
-                                    label = { Text(mode.label) },
-                                )
+                        Text("启动封面", style = MaterialTheme.typography.labelLarge)
+                        SettingsChoices(SplashCoverMode.entries, settings.splashCoverMode, { it.label }) { mode ->
+                            if (mode == SplashCoverMode.CUSTOM && !hasCustomSplash) {
+                                onPickCustomSplash()
+                            } else {
+                                vm.selectSplashCover(mode)
                             }
                         }
 
@@ -464,24 +450,21 @@ fun SettingsScreen(
                                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                                         )
                                     }
-                                    TextButton(onClick = vm::clearCustomSplash) {
-                                        Text("清除", color = MaterialTheme.colorScheme.error, fontSize = 12.sp)
+                                    IconButton(onClick = vm::clearCustomSplash) {
+                                        Icon(Icons.Default.Clear, "清除相册封面", tint = MaterialTheme.colorScheme.error)
                                     }
                                 }
                             }
                         }
 
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
+                        SettingsActions {
                             OutlinedButton(
                                 onClick = onPickCustomSplash,
                                 modifier = Modifier.weight(1f),
                             ) {
                                 Icon(Icons.Default.PhotoLibrary, null, modifier = Modifier.size(16.dp))
                                 Spacer(Modifier.width(5.dp))
-                                Text(if (hasCustomSplash) "更换相册封面" else "相册选封面", fontSize = 13.sp)
+                                Text(if (hasCustomSplash) "更换封面" else "相册选图")
                             }
                             FilledTonalButton(
                                 onClick = onPreviewSplash,
@@ -489,282 +472,182 @@ fun SettingsScreen(
                             ) {
                                 Icon(Icons.Default.PlayArrow, null, modifier = Modifier.size(17.dp))
                                 Spacer(Modifier.width(4.dp))
-                                Text("预览开屏", fontSize = 13.sp)
+                                Text("预览开屏")
                             }
                         }
                     }
                 }
-            }
-        }
 
-        // 1. Account & WebView Login Center
-        item {
-            Card(shape = RoundedCornerShape(14.dp), modifier = Modifier.fillMaxWidth()) {
-                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("多平台账号登录", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                SettingsSection.ACCOUNTS -> SettingsCard(section) {
+                    val sources = MusicSource.onlineSources
+                    val count = sources.count { !cookies[it.id].isNullOrBlank() }
+                    Text("已登录 $count / ${sources.size} 个平台", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
                     Text(
-                        "点击「登录」在应用内打开官方页面（支持手机验证码 / 密码 / QQ 微信快捷授权），成功后自动保存登录态；不登录也可用基础曲库。",
+                        "基础曲库无需登录。点「登录」打开平台官方页面，成功后自动保存登录状态。更多菜单可扫码（部分平台）、设置 Cookie 或退出。",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
-                    MusicSource.onlineSources.forEach { src ->
+                    sources.forEach { src ->
                         val loggedIn = !cookies[src.id].isNullOrBlank()
                         var menuExpanded by remember(src.id) { mutableStateOf(false) }
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(vertical = 4.dp),
-                            verticalAlignment = Alignment.CenterVertically,
+                        HorizontalDivider()
+                        FlowRow(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
                         ) {
-                            SourcePill(src.id)
-                            Spacer(Modifier.width(8.dp))
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(src.displayName, fontWeight = FontWeight.Medium, fontSize = 14.sp)
+                            Column(Modifier.align(Alignment.CenterVertically).padding(end = 8.dp)) {
+                                Text(src.displayName, style = MaterialTheme.typography.titleSmall, color = sourceBadgeColor(src.id))
                                 Text(
-                                    text = if (loggedIn) "已登录（点击右侧可重登或退出）" else "未登录（免登录可用基础曲库）",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = if (loggedIn) Color(0xFF16A34A) else MaterialTheme.colorScheme.onSurfaceVariant,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
+                                    text = if (loggedIn) "已登录" else "未登录",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = if (loggedIn) MaterialTheme.colorScheme.positive else MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
                             }
-                            Spacer(Modifier.width(6.dp))
-                            if (loggedIn) {
-                                OutlinedButton(
-                                    onClick = { onWebLogin(src) },
-                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
-                                    modifier = Modifier.height(34.dp),
-                                ) {
-                                    Text("重登", fontSize = 12.sp)
-                                }
-                            } else {
-                                FilledTonalButton(
-                                    onClick = { onWebLogin(src) },
-                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
-                                    modifier = Modifier.height(34.dp),
-                                ) {
-                                    Icon(Icons.AutoMirrored.Filled.Login, null, modifier = Modifier.size(15.dp))
-                                    Spacer(Modifier.width(4.dp))
-                                    Text("登录", fontSize = 12.sp)
-                                }
-                            }
-                            Box {
-                                IconButton(
-                                    onClick = { menuExpanded = true },
-                                    modifier = Modifier.size(34.dp),
-                                ) {
-                                    Icon(Icons.Default.MoreVert, contentDescription = "${src.displayName}更多登录方式", modifier = Modifier.size(18.dp))
-                                }
-                                DropdownMenu(
-                                    expanded = menuExpanded,
-                                    onDismissRequest = { menuExpanded = false },
-                                ) {
-                                    if (src.supportsQrLogin) {
-                                        DropdownMenuItem(
-                                            text = { Text("扫码登录") },
-                                            leadingIcon = { Icon(Icons.Default.QrCode2, null, modifier = Modifier.size(18.dp)) },
-                                            onClick = {
-                                                menuExpanded = false
-                                                vm.startQrLogin(src)
-                                            },
-                                        )
+                            Row(Modifier.align(Alignment.CenterVertically), verticalAlignment = Alignment.CenterVertically) {
+                                if (loggedIn) {
+                                    OutlinedButton(onClick = { onWebLogin(src) }, modifier = Modifier.heightIn(min = 48.dp)) { Text("重登") }
+                                } else {
+                                    FilledTonalButton(onClick = { onWebLogin(src) }, modifier = Modifier.heightIn(min = 48.dp)) {
+                                        Icon(Icons.AutoMirrored.Filled.Login, null, modifier = Modifier.size(18.dp))
+                                        Spacer(Modifier.width(6.dp))
+                                        Text("登录")
                                     }
-                                    DropdownMenuItem(
-                                        text = { Text("手动设置 Cookie") },
-                                        leadingIcon = { Icon(Icons.Default.Key, null, modifier = Modifier.size(18.dp)) },
-                                        onClick = {
-                                            menuExpanded = false
-                                            cookieInput = cookies[src.id].orEmpty()
-                                            cookieEditSource = src
-                                        },
-                                    )
-                                    if (loggedIn) {
+                                }
+                                Box {
+                                    IconButton(onClick = { menuExpanded = true }) {
+                                        Icon(Icons.Default.MoreVert, contentDescription = "${src.displayName}更多登录方式")
+                                    }
+                                    DropdownMenu(
+                                        expanded = menuExpanded,
+                                        onDismissRequest = { menuExpanded = false },
+                                    ) {
+                                        if (src.supportsQrLogin) {
+                                            DropdownMenuItem(
+                                                text = { Text("扫码登录") },
+                                                leadingIcon = { Icon(Icons.Default.QrCode2, null) },
+                                                onClick = {
+                                                    menuExpanded = false
+                                                    vm.startQrLogin(src)
+                                                },
+                                            )
+                                        }
                                         DropdownMenuItem(
-                                            text = { Text("退出登录", color = MaterialTheme.colorScheme.error) },
-                                            leadingIcon = {
-                                                Icon(
-                                                    Icons.AutoMirrored.Filled.Logout,
-                                                    null,
-                                                    modifier = Modifier.size(18.dp),
-                                                    tint = MaterialTheme.colorScheme.error,
-                                                )
-                                            },
+                                            text = { Text("手动设置 Cookie") },
+                                            leadingIcon = { Icon(Icons.Default.Key, null) },
                                             onClick = {
                                                 menuExpanded = false
-                                                vm.saveCookie(src.id, "")
+                                                cookieInput = cookies[src.id].orEmpty()
+                                                cookieEditSource = src
                                             },
                                         )
+                                        if (loggedIn) {
+                                            DropdownMenuItem(
+                                                text = { Text("退出登录", color = MaterialTheme.colorScheme.error) },
+                                                leadingIcon = {
+                                                    Icon(Icons.AutoMirrored.Filled.Logout, null, tint = MaterialTheme.colorScheme.error)
+                                                },
+                                                onClick = {
+                                                    menuExpanded = false
+                                                    vm.saveCookie(src.id, "")
+                                                },
+                                            )
+                                        }
                                     }
                                 }
                             }
                         }
                     }
                 }
-            }
-        }
 
-        // 1.5 Surround Audio 5.1, Equalizer, Volume Leveling & Smooth Fade
-        item {
-            Card(shape = RoundedCornerShape(14.dp), modifier = Modifier.fillMaxWidth()) {
-                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-                        Icon(Icons.Default.GraphicEq, null, tint = MaterialTheme.colorScheme.primary)
-                        Spacer(Modifier.width(8.dp))
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text("沉浸环绕声与均衡器音效", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-                            Text(
-                                text = when {
-                                    settings.surroundEnabled && settings.eqEnabled ->
-                                        "5.1 环绕 (${settings.surroundPreset.label} ${settings.normalizedSurroundStrength}%) · EQ ${settings.eqPreset.label}"
-                                    settings.surroundEnabled ->
-                                        "沉浸环绕声已开启 · ${settings.surroundPreset.label}（强度 ${settings.normalizedSurroundStrength}%）"
-                                    settings.eqEnabled ->
-                                        "EQ 已开启 · ${settings.eqPreset.label}（重低音 ${settings.bassBoostStrength / 10}%）"
-                                    else -> "本地实时 5.1 沉浸环绕声、多段均衡器、音量均衡与淡入淡出"
-                                },
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
+                SettingsSection.SOUND -> SettingsCard(section) {
+                    Text(
+                        text = when {
+                            settings.surroundEnabled && settings.eqEnabled ->
+                                "${settings.surroundPreset.label} ${settings.normalizedSurroundStrength}% · EQ ${settings.eqPreset.label}"
+                            settings.surroundEnabled ->
+                                "${settings.surroundPreset.label} · 强度 ${settings.normalizedSurroundStrength}%"
+                            settings.eqEnabled ->
+                                "EQ ${settings.eqPreset.label} · 重低音 ${settings.bassBoostStrength / 10}%"
+                            else -> "环绕声与均衡器均已关闭"
+                        },
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    SettingsActions {
+                        Button(onClick = { vm.setShowSurroundSheet(true) }, modifier = Modifier.weight(1f)) {
+                            Text("5.1 声场")
                         }
-                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            OutlinedButton(
-                                onClick = { vm.setShowSurroundSheet(true) },
-                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                            ) {
-                                Text("5.1 声场", fontSize = 12.sp)
-                            }
-                            FilledTonalButton(
-                                onClick = { vm.setShowEqualizerSheet(true) },
-                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                            ) {
-                                Text("均衡器", fontSize = 12.sp)
-                            }
+                        FilledTonalButton(onClick = { vm.setShowEqualizerSheet(true) }, modifier = Modifier.weight(1f)) {
+                            Text("均衡器")
                         }
                     }
                     SettingSwitchRow(
-                        title = "沉浸环绕声 Surround Audio（最高 5.1 声道）",
-                        subtitle = "12 平台与本地歌曲通用，实时中置人声锁定 + 前后环绕声场与 .1 低音增强",
+                        title = "沉浸环绕声",
+                        subtitle = "最高 5.1 声道，增强中置人声、前后环绕与低音。支持在线和本地歌曲。",
                         checked = settings.surroundEnabled,
                         onCheckedChange = vm::setSurroundEnabled,
                     )
                     SettingSwitchRow(
-                        title = "启用多段均衡器 (EQ)",
-                        subtitle = "支持流行/人声/重低音/摇滚/ACG/古典/爵士及 5 段自定义曲线",
+                        title = "多段均衡器 (EQ)",
+                        subtitle = "使用流行、人声、重低音等预设，或自定义 5 段曲线。",
                         checked = settings.eqEnabled,
                         onCheckedChange = vm::setEqEnabled,
                     )
                     SettingSwitchRow(
-                        title = "跨平台音量均衡（防忽大忽小）",
-                        subtitle = "动态柔化老歌/新歌与跨平台响度落差，峰值限幅防爆音",
+                        title = "跨平台音量均衡",
+                        subtitle = "减小切歌时的音量差异，并限制峰值。",
                         checked = settings.volumeLevelingEnabled,
                         onCheckedChange = { c -> vm.updateSettings { it.copy(volumeLevelingEnabled = c) } },
                     )
                     SettingSwitchRow(
-                        title = "暂停 / 恢复 / 切歌平滑淡入淡出",
-                        subtitle = "消除硬切突兀感，定时结束前 10 秒同步渐弱",
+                        title = "平滑淡入淡出",
+                        subtitle = "暂停、恢复或切歌时平滑过渡，定时结束前 10 秒渐弱。",
                         checked = settings.smoothFadeEnabled,
                         onCheckedChange = { c -> vm.updateSettings { it.copy(smoothFadeEnabled = c) } },
                     )
-                    Text("曲间平滑淡出 / 淡入过渡", style = MaterialTheme.typography.labelLarge)
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        AppSettings.CROSSFADE_OPTIONS_SEC.forEach { sec ->
-                            FilterChip(
-                                selected = settings.crossfadeDurationSec == sec,
-                                onClick = { vm.updateSettings { it.copy(crossfadeDurationSec = sec) } },
-                                label = { Text(if (sec == 0) "关闭" else "${sec}秒", fontSize = 11.sp) },
-                                modifier = Modifier.weight(1f),
-                            )
-                        }
-                    }
+                    Text("曲间过渡时长", style = MaterialTheme.typography.labelLarge)
+                    SettingsChoices(
+                        AppSettings.CROSSFADE_OPTIONS_SEC,
+                        settings.crossfadeDurationSec,
+                        { if (it == 0) "关闭" else "$it 秒" },
+                    ) { sec -> vm.updateSettings { it.copy(crossfadeDurationSec = sec) } }
                 }
-            }
-        }
 
-        // 2. Audio Quality, Offline & Download
-        item {
-            Card(shape = RoundedCornerShape(14.dp), modifier = Modifier.fillMaxWidth()) {
-                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text("音质、离线与下载设置", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                SettingsSection.QUALITY -> SettingsCard(section) {
                     SettingSwitchRow(
-                        title = "已下载歌曲自动优先本地离线播放",
-                        subtitle = "播放在线歌单时优先命中本机已下载音频，地铁/弱网真离线零流量秒播",
+                        title = "优先播放本地下载",
+                        subtitle = "播放在线歌单时，优先使用已下载的歌曲。",
                         checked = settings.preferLocalDownloadedPlayback,
                         onCheckedChange = { c -> vm.updateSettings { it.copy(preferLocalDownloadedPlayback = c) } },
                     )
                     SettingSwitchRow(
-                        title = "Wi-Fi / 移动网络播放音质分离",
-                        subtitle = "Wi-Fi 下畅享母带无损，移动流量下自动省流量播放",
+                        title = "按网络设置播放音质",
+                        subtitle = "为 Wi-Fi 和移动网络分别选择音质。",
                         checked = settings.separateNetworkQuality,
                         onCheckedChange = { c -> vm.updateSettings { it.copy(separateNetworkQuality = c) } },
                     )
                     if (settings.separateNetworkQuality) {
-                        Text("Wi-Fi 下试听音质", style = MaterialTheme.typography.labelLarge)
-                        FlowRow(
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            verticalArrangement = Arrangement.spacedBy(4.dp),
-                        ) {
-                            AudioQuality.userSelectable.forEach { q ->
-                                FilterChip(
-                                    selected = settings.wifiPlayQuality == q,
-                                    onClick = { vm.updateSettings { it.copy(wifiPlayQuality = q) } },
-                                    label = { Text(q.label.take(6), fontSize = 11.sp) },
-                                )
-                            }
+                        Text("Wi-Fi 播放音质", style = MaterialTheme.typography.labelLarge)
+                        SettingsChoices(AudioQuality.userSelectable, settings.wifiPlayQuality, { it.label }) { q ->
+                            vm.updateSettings { it.copy(wifiPlayQuality = q) }
                         }
-                        Text("移动网络（流量）下试听音质", style = MaterialTheme.typography.labelLarge)
-                        FlowRow(
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            verticalArrangement = Arrangement.spacedBy(4.dp),
-                        ) {
-                            AudioQuality.userSelectable.forEach { q ->
-                                FilterChip(
-                                    selected = settings.cellularPlayQuality == q,
-                                    onClick = { vm.updateSettings { it.copy(cellularPlayQuality = q) } },
-                                    label = { Text(q.label.take(6), fontSize = 11.sp) },
-                                )
-                            }
+                        Text("移动网络播放音质", style = MaterialTheme.typography.labelLarge)
+                        SettingsChoices(AudioQuality.userSelectable, settings.cellularPlayQuality, { it.label }) { q ->
+                            vm.updateSettings { it.copy(cellularPlayQuality = q) }
                         }
                     }
+                    Text(if (settings.separateNetworkQuality) "默认下载音质" else "默认播放与下载音质", style = MaterialTheme.typography.labelLarge)
+                    SettingsChoices(AudioQuality.userSelectable, settings.defaultQuality, { it.label }) { q ->
+                        vm.updateSettings { it.copy(defaultQuality = q) }
+                    }
+                    HorizontalDivider()
+                    Text("下载设置", style = MaterialTheme.typography.titleSmall)
                     SettingSwitchRow(
                         title = "仅在 Wi-Fi 下允许下载",
                         subtitle = "处于移动网络时阻止发起音频下载，避免无损大文件误耗流量",
                         checked = settings.wifiOnlyDownload,
                         onCheckedChange = { c -> vm.updateSettings { it.copy(wifiOnlyDownload = c) } },
                     )
-                    HorizontalDivider(thickness = 0.5.dp)
-                    Text("默认下载与未分离时的音质偏好", style = MaterialTheme.typography.labelLarge)
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        val firstRow = listOf(AudioQuality.AUTO, AudioQuality.MASTER, AudioQuality.HIRES, AudioQuality.LOSSLESS)
-                        firstRow.forEach { q ->
-                            FilterChip(
-                                selected = settings.defaultQuality == q,
-                                onClick = { vm.updateSettings { it.copy(defaultQuality = q) } },
-                                label = { Text(q.label.take(4), fontSize = 11.sp) },
-                                modifier = Modifier.weight(1f),
-                            )
-                        }
-                    }
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        val secondRow = listOf(AudioQuality.HIGH, AudioQuality.HIGHER, AudioQuality.STANDARD, AudioQuality.LOW)
-                        secondRow.forEach { q ->
-                            FilterChip(
-                                selected = settings.defaultQuality == q,
-                                onClick = { vm.updateSettings { it.copy(defaultQuality = q) } },
-                                label = { Text(q.label.take(4), fontSize = 11.sp) },
-                                modifier = Modifier.weight(1f),
-                            )
-                        }
-                    }
-
                     OutlinedTextField(
                         value = settings.filenameTemplate,
                         onValueChange = { v -> vm.updateSettings { it.copy(filenameTemplate = v) } },
@@ -775,14 +658,8 @@ fun SettingsScreen(
                     )
 
                     Text("保存目录", style = MaterialTheme.typography.labelLarge)
-                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        DownloadDirMode.entries.forEach { mode ->
-                            FilterChip(
-                                selected = settings.downloadDirMode == mode,
-                                onClick = { vm.updateSettings { it.copy(downloadDirMode = mode) } },
-                                label = { Text(mode.label, fontSize = 12.sp) },
-                            )
-                        }
+                    SettingsChoices(DownloadDirMode.entries, settings.downloadDirMode, { it.label }) { mode ->
+                        vm.updateSettings { it.copy(downloadDirMode = mode) }
                     }
 
                     SettingSwitchRow(
@@ -799,7 +676,7 @@ fun SettingsScreen(
                     )
                     SettingSwitchRow(
                         title = "自动跨平台换源",
-                        subtitle = "当当前平台无版权或仅限试听时，自动从其他可用平台匹配完整音频",
+                        subtitle = "当前平台无版权或仅限试听时，从其他可用平台匹配完整音频。",
                         checked = settings.autoSwitchSource,
                         onCheckedChange = { c -> vm.updateSettings { it.copy(autoSwitchSource = c) } },
                     )
@@ -809,8 +686,17 @@ fun SettingsScreen(
                         checked = settings.exportLyricsLrc,
                         onCheckedChange = { c -> vm.updateSettings { it.copy(exportLyricsLrc = c) } },
                     )
+                    Text("同时下载任务数：${settings.maxConcurrentDownloads}", style = MaterialTheme.typography.bodyMedium)
+                    Slider(
+                        value = settings.maxConcurrentDownloads.toFloat(),
+                        onValueChange = { v -> vm.updateSettings { it.copy(maxConcurrentDownloads = v.toInt().coerceIn(1, 5)) } },
+                        valueRange = 1f..5f,
+                        steps = 3,
+                    )
+                    HorizontalDivider()
+                    Text("搜索过滤", style = MaterialTheme.typography.titleSmall)
                     SettingSwitchRow(
-                        title = "过滤短音频 (<45秒)",
+                        title = "过滤短于 45 秒的音频",
                         subtitle = "搜索结果中隐藏铃声或试听片段",
                         checked = settings.filterShortTracks,
                         onCheckedChange = { c -> vm.updateSettings { it.copy(filterShortTracks = c) } },
@@ -825,28 +711,15 @@ fun SettingsScreen(
                         OutlinedTextField(
                             value = settings.versionFilterKeywords,
                             onValueChange = { v -> vm.updateSettings { it.copy(versionFilterKeywords = v) } },
-                            label = { Text("过滤关键词（逗号分隔）") },
+                            label = { Text("过滤关键词") },
+                            supportingText = { Text("用逗号分隔多个关键词") },
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth(),
                         )
                     }
-
-                    Text("同时下载任务数：${settings.maxConcurrentDownloads}", style = MaterialTheme.typography.bodyMedium)
-                    Slider(
-                        value = settings.maxConcurrentDownloads.toFloat(),
-                        onValueChange = { v -> vm.updateSettings { it.copy(maxConcurrentDownloads = v.toInt().coerceIn(1, 5)) } },
-                        valueRange = 1f..5f,
-                        steps = 3,
-                    )
                 }
-            }
-        }
 
-        // 3. Appearance & Desktop Floating Lyrics
-        item {
-            Card(shape = RoundedCornerShape(14.dp), modifier = Modifier.fillMaxWidth()) {
-                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text("桌面歌词样式",  style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                SettingsSection.DESKTOP -> SettingsCard(section) {
                     SettingSwitchRow(
                         title = "开启手机桌面悬浮歌词",
                         subtitle = when {
@@ -877,28 +750,22 @@ fun SettingsScreen(
                     )
                     if (settings.desktopLyricsShowTranslation) {
                         Text("第二行优先显示内容（无译文/罗马音时自动显示下一句）", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        FlowRow(
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            verticalArrangement = Arrangement.spacedBy(4.dp),
-                        ) {
-                            LyricSecondaryMode.entries.forEach { mode ->
-                                val chipLabel = when (mode) {
+                        SettingsChoices(
+                            LyricSecondaryMode.entries,
+                            settings.desktopLyricsSecondaryMode,
+                            { mode ->
+                                when (mode) {
                                     LyricSecondaryMode.OFF -> "仅下一句"
                                     LyricSecondaryMode.TRANSLATION -> "优先翻译"
                                     LyricSecondaryMode.ROMAJI -> "优先罗马音"
                                     LyricSecondaryMode.BOTH -> "译文 + 罗马音"
                                 }
-                                FilterChip(
-                                    selected = settings.desktopLyricsSecondaryMode == mode,
-                                    onClick = {
-                                        vm.updateSettings {
-                                            it.copy(
-                                                desktopLyricsShowTranslation = true,
-                                                desktopLyricsSecondaryMode = mode,
-                                            )
-                                        }
-                                    },
-                                    label = { Text(chipLabel, fontSize = 12.sp) },
+                            },
+                        ) { mode ->
+                            vm.updateSettings {
+                                it.copy(
+                                    desktopLyricsShowTranslation = true,
+                                    desktopLyricsSecondaryMode = mode,
                                 )
                             }
                         }
@@ -910,23 +777,26 @@ fun SettingsScreen(
                         valueRange = 14f..32f,
                     )
                     Text("桌面歌词高亮配色", style = MaterialTheme.typography.bodyMedium)
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
+                    FlowRow(
+                        modifier = Modifier.fillMaxWidth().selectableGroup(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         DesktopLyricsService.PRESET_COLORS.forEach { (name, colorHex) ->
                             val selected = settings.desktopLyricsColor == colorHex
                             val swatch = Color(colorHex)
                             Column(
                                 horizontalAlignment = Alignment.CenterHorizontally,
-                                modifier = Modifier.clickable {
-                                    vm.updateSettings { it.copy(desktopLyricsColor = colorHex) }
-                                },
+                                modifier = Modifier
+                                    .clip(MaterialTheme.shapes.small)
+                                    .selectable(selected, role = Role.RadioButton) {
+                                        vm.updateSettings { it.copy(desktopLyricsColor = colorHex) }
+                                    }
+                                    .padding(6.dp),
                             ) {
                                 Box(
                                     modifier = Modifier
-                                        .size(30.dp)
+                                        .size(36.dp)
                                         .clip(CircleShape)
                                         .background(swatch)
                                         .border(
@@ -937,8 +807,9 @@ fun SettingsScreen(
                                 )
                                 Spacer(Modifier.height(3.dp))
                                 Text(
-                                    text = name.take(2),
-                                    fontSize = 10.sp,
+                                    text = name,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
                                     color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
                             }
@@ -951,34 +822,14 @@ fun SettingsScreen(
                         Text("重置桌面歌词位置")
                     }
                 }
-            }
-        }
 
-        item {
-            Card(shape = RoundedCornerShape(14.dp), modifier = Modifier.fillMaxWidth()) {
-                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text("外观与应用内歌词", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        ThemeMode.entries.forEach { mode ->
-                            FilterChip(
-                                selected = settings.themeMode == mode,
-                                onClick = { vm.updateSettings { it.copy(themeMode = mode) } },
-                                label = { Text(mode.label) },
-                            )
-                        }
+                SettingsSection.THEME -> SettingsCard(section) {
+                    SettingsChoices(ThemeMode.entries, settings.themeMode, { it.label }) { mode ->
+                        vm.updateSettings { it.copy(themeMode = mode) }
                     }
-                    Text("应用内歌词副行显示（译文 / 罗马音）", style = MaterialTheme.typography.bodyMedium)
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp),
-                    ) {
-                        LyricSecondaryMode.entries.forEach { mode ->
-                            FilterChip(
-                                selected = settings.lyricSecondaryMode == mode,
-                                onClick = { vm.updateSettings { it.copy(lyricSecondaryMode = mode) } },
-                                label = { Text(mode.label, fontSize = 12.sp) },
-                            )
-                        }
+                    Text("应用内歌词副行", style = MaterialTheme.typography.bodyMedium)
+                    SettingsChoices(LyricSecondaryMode.entries, settings.lyricSecondaryMode, { it.label }) { mode ->
+                        vm.updateSettings { it.copy(lyricSecondaryMode = mode) }
                     }
                     Text("应用内歌词字号：${settings.lyricFontSizeSp} sp", style = MaterialTheme.typography.bodyMedium)
                     Slider(
@@ -987,18 +838,9 @@ fun SettingsScreen(
                         valueRange = 14f..26f,
                     )
                 }
-            }
-        }
 
-        // 4. WebDAV Sync
-        item {
-            Card(shape = RoundedCornerShape(14.dp), modifier = Modifier.fillMaxWidth()) {
-                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(Icons.Default.CloudUpload, null, tint = MaterialTheme.colorScheme.primary)
-                        Spacer(Modifier.width(8.dp))
-                        Text("WebDAV 云端同步", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-                    }
+                SettingsSection.WEBDAV -> SettingsCard(section) {
+                    var showPassword by remember { mutableStateOf(false) }
                     SettingSwitchRow(
                         title = "下载完成后自动同步至 WebDAV",
                         subtitle = "兼容坚果云 / Alist / Nextcloud / NAS",
@@ -1008,26 +850,36 @@ fun SettingsScreen(
                     OutlinedTextField(
                         value = settings.webDav.url,
                         onValueChange = { v -> vm.updateSettings { it.copy(webDav = it.webDav.copy(url = v)) } },
-                        label = { Text("WebDAV 地址 (如 https://dav.example.com/dav)") },
+                        label = { Text("WebDAV 地址") },
+                        placeholder = { Text("https://dav.example.com/dav") },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth(),
                     )
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        OutlinedTextField(
-                            value = settings.webDav.username,
-                            onValueChange = { v -> vm.updateSettings { it.copy(webDav = it.webDav.copy(username = v)) } },
-                            label = { Text("用户名") },
-                            singleLine = true,
-                            modifier = Modifier.weight(1f),
-                        )
-                        OutlinedTextField(
-                            value = settings.webDav.password,
-                            onValueChange = { v -> vm.updateSettings { it.copy(webDav = it.webDav.copy(password = v)) } },
-                            label = { Text("密码") },
-                            singleLine = true,
-                            modifier = Modifier.weight(1f),
-                        )
-                    }
+                    OutlinedTextField(
+                        value = settings.webDav.username,
+                        onValueChange = { v -> vm.updateSettings { it.copy(webDav = it.webDav.copy(username = v)) } },
+                        label = { Text("用户名") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(
+                        value = settings.webDav.password,
+                        onValueChange = { v -> vm.updateSettings { it.copy(webDav = it.webDav.copy(password = v)) } },
+                        label = { Text("密码") },
+                        visualTransformation = if (showPassword) VisualTransformation.None else PasswordVisualTransformation(),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                        trailingIcon = {
+                            IconButton(onClick = { showPassword = !showPassword }) {
+                                Icon(
+                                    if (showPassword) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                                    contentDescription = if (showPassword) "隐藏密码" else "显示密码",
+                                )
+                            }
+                        },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
                     OutlinedTextField(
                         value = settings.webDav.remoteDir,
                         onValueChange = { v -> vm.updateSettings { it.copy(webDav = it.webDav.copy(remoteDir = v)) } },
@@ -1039,18 +891,12 @@ fun SettingsScreen(
                         Text("测试 WebDAV 连接")
                     }
                 }
-            }
-        }
 
-        // 4.2 Full Data Backup, WebDAV Cloud Restore & M3U8 Import
-        item {
-            val lastBackupText = remember(lastWebDavBackupMs) {
-                if (lastWebDavBackupMs <= 0L) "尚未通过 WebDAV 备份过数据"
-                else "上次 WebDAV 备份：" + SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.ROOT).format(Date(lastWebDavBackupMs))
-            }
-            Card(shape = RoundedCornerShape(14.dp), modifier = Modifier.fillMaxWidth()) {
-                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text("数据备份、换机迁移与歌单导入", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                SettingsSection.BACKUP -> SettingsCard(section) {
+                    val lastBackupText = remember(lastWebDavBackupMs) {
+                        if (lastWebDavBackupMs <= 0L) "尚未通过 WebDAV 备份过数据"
+                        else "上次 WebDAV 备份：" + SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.ROOT).format(Date(lastWebDavBackupMs))
+                    }
                     Text(
                         "完整保存：我喜欢、自建歌单、绑定平台歌单、四平台听歌时长与校准、歌词时间偏移/换词记录、音效与设置；恢复时支持「合并保留」或「覆盖恢复」。",
                         style = MaterialTheme.typography.bodySmall,
@@ -1062,10 +908,7 @@ fun SettingsScreen(
                         checked = includeSensitiveInBackup,
                         onCheckedChange = { includeSensitiveInBackup = it },
                     )
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
+                    SettingsActions {
                         FilledTonalButton(
                             onClick = { onExportBackupJson(includeSensitiveInBackup) },
                             enabled = !isBackupBusy,
@@ -1073,7 +916,7 @@ fun SettingsScreen(
                         ) {
                             Icon(Icons.Default.FileUpload, null, modifier = Modifier.size(16.dp))
                             Spacer(Modifier.width(4.dp))
-                            Text("导出 JSON", fontSize = 12.sp)
+                            Text("导出 JSON")
                         }
                         OutlinedButton(
                             onClick = onImportBackupJson,
@@ -1082,13 +925,10 @@ fun SettingsScreen(
                         ) {
                             Icon(Icons.Default.FileDownload, null, modifier = Modifier.size(16.dp))
                             Spacer(Modifier.width(4.dp))
-                            Text("导入 JSON", fontSize = 12.sp)
+                            Text("导入 JSON")
                         }
                     }
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
+                    SettingsActions {
                         Button(
                             onClick = { vm.backupToWebDav(includeSensitiveInBackup) },
                             enabled = !isBackupBusy,
@@ -1096,7 +936,7 @@ fun SettingsScreen(
                         ) {
                             Icon(Icons.Default.CloudUpload, null, modifier = Modifier.size(16.dp))
                             Spacer(Modifier.width(4.dp))
-                            Text("云端备份", fontSize = 12.sp)
+                            Text("云端备份")
                         }
                         OutlinedButton(
                             onClick = vm::fetchBackupFromWebDav,
@@ -1105,12 +945,13 @@ fun SettingsScreen(
                         ) {
                             Icon(Icons.Default.CloudDownload, null, modifier = Modifier.size(16.dp))
                             Spacer(Modifier.width(4.dp))
-                            Text("云端恢复", fontSize = 12.sp)
+                            Text("云端恢复")
                         }
                     }
+                    if (isBackupBusy) LinearProgressIndicator(Modifier.fillMaxWidth())
                     Text(
-                        text = if (isBackupBusy) "正在同步备份数据，请稍候..." else lastBackupText,
-                        style = MaterialTheme.typography.labelSmall,
+                        text = if (isBackupBusy) "正在同步备份数据…" else lastBackupText,
+                        style = MaterialTheme.typography.bodySmall,
                         color = if (isBackupBusy) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                     HorizontalDivider(thickness = 0.5.dp)
@@ -1120,90 +961,43 @@ fun SettingsScreen(
                     ) {
                         Icon(Icons.AutoMirrored.Filled.QueueMusic, null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(6.dp))
-                        Text("导入通用 .m3u8 歌单到自建歌单", fontSize = 12.sp)
+                        Text("导入 .m3u8 到自建歌单")
                     }
                 }
-            }
-        }
 
-        // 4.5 Audio Cache (Play-and-Save) with Dynamic Limit
-        item {
-            val cacheMb = String.format(Locale.ROOT, "%.1f MB", audioCacheBytes / (1024.0 * 1024.0))
-            val limitLabel = if (settings.audioCacheMaxMb >= 1024) {
-                "${settings.audioCacheMaxMb / 1024} GB"
-            } else {
-                "${settings.audioCacheMaxMb} MB"
-            }
-            Card(shape = RoundedCornerShape(14.dp), modifier = Modifier.fillMaxWidth()) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(14.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    Row(
+                SettingsSection.CACHE -> SettingsCard(section) {
+                    val usedMb = audioCacheBytes / (1024.0 * 1024.0)
+                    val cacheMb = String.format(Locale.ROOT, "%.1f MB", usedMb)
+                    val limit = settings.audioCacheMaxMb
+                    Text("已用 $cacheMb / 上限 ${cacheLimitLabel(limit)}", style = MaterialTheme.typography.titleSmall)
+                    LinearProgressIndicator(
+                        progress = { (usedMb / limit.coerceAtLeast(1)).toFloat().coerceIn(0f, 1f) },
                         modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text("边听边存磁盘缓存", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-                            Text(
-                                text = "已缓存 $cacheMb / 上限 $limitLabel（完整听过的曲目下载将秒存免流量）",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                        Spacer(Modifier.width(8.dp))
-                        OutlinedButton(onClick = vm::clearAudioCache) {
-                            Text("清理")
-                        }
+                    )
+                    Text(
+                        "播放时自动缓存音频。下载已完整缓存的歌曲时，可直接保存到本地。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    SettingsChoices(AppSettings.CACHE_LIMIT_OPTIONS_MB, limit, ::cacheLimitLabel) { mb ->
+                        vm.setAudioCacheMaxMb(mb)
                     }
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        AppSettings.CACHE_LIMIT_OPTIONS_MB.forEach { mb ->
-                            val chipLabel = if (mb >= 1024) "${mb / 1024} GB" else "$mb MB"
-                            FilterChip(
-                                selected = settings.audioCacheMaxMb == mb,
-                                onClick = { vm.setAudioCacheMaxMb(mb) },
-                                label = { Text(chipLabel, fontSize = 11.sp) },
-                                modifier = Modifier.weight(1f),
-                            )
-                        }
-                    }
+                    OutlinedButton(onClick = vm::clearAudioCache) { Text("清理音频缓存") }
                 }
-            }
-        }
 
-        // 4.8 Diagnostic Blackbox & Crash Log Export
-        item {
-            val sizeLabel = remember(diagnosticSummary.totalBytes) {
-                when {
-                    diagnosticSummary.totalBytes <= 0L -> "0 KB"
-                    diagnosticSummary.totalBytes < 1024L -> "${diagnosticSummary.totalBytes} B"
-                    else -> String.format(Locale.ROOT, "%.1f KB", diagnosticSummary.totalBytes / 1024.0)
-                }
-            }
-            Card(shape = RoundedCornerShape(14.dp), modifier = Modifier.fillMaxWidth()) {
-                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        Text(
-                            text = "运行诊断与崩溃日志",
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.Bold,
-                            modifier = Modifier.weight(1f),
-                        )
-                        if (diagnosticSummary.hasCrashLog) {
-                            TagPill("含崩溃记录", MaterialTheme.colorScheme.error)
-                        } else {
-                            TagPill("运行正常", Color(0xFF2E9E63))
+                SettingsSection.DIAGNOSTICS -> SettingsCard(section) {
+                    val sizeLabel = remember(diagnosticSummary.totalBytes) {
+                        when {
+                            diagnosticSummary.totalBytes <= 0L -> "0 KB"
+                            diagnosticSummary.totalBytes < 1024L -> "${diagnosticSummary.totalBytes} B"
+                            else -> String.format(Locale.ROOT, "%.1f KB", diagnosticSummary.totalBytes / 1024.0)
                         }
                     }
+                    Text(
+                        text = if (diagnosticSummary.hasCrashLog) "含崩溃记录" else "暂无崩溃记录",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = if (diagnosticSummary.hasCrashLog) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.positive,
+                    )
                     Text(
                         text = buildString {
                             append("当前记录 ${diagnosticSummary.entryCount} 条（磁盘占用 $sizeLabel，上限 384 KB 自动滚动覆盖）")
@@ -1223,15 +1017,12 @@ fun SettingsScreen(
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
+                    SettingsActions {
                         FilledTonalButton(
                             onClick = vm::openDiagnosticViewer,
                             modifier = Modifier.weight(1f),
                         ) {
-                            Text("查看日志", fontSize = 12.sp)
+                            Text("查看日志")
                         }
                         Button(
                             onClick = vm::shareDiagnosticReport,
@@ -1239,44 +1030,35 @@ fun SettingsScreen(
                         ) {
                             Icon(Icons.Default.FileUpload, null, modifier = Modifier.size(15.dp))
                             Spacer(Modifier.width(4.dp))
-                            Text("导出分享", fontSize = 12.sp)
-                        }
-                        OutlinedButton(
-                            onClick = vm::clearDiagnosticLogs,
-                        ) {
-                            Text("清空", fontSize = 12.sp)
+                            Text("导出分享")
                         }
                     }
+                    TextButton(onClick = vm::clearDiagnosticLogs) {
+                        Text("清空日志", color = MaterialTheme.colorScheme.error)
+                    }
                 }
-            }
-        }
 
-        // 5. About & GitHub Auto-Update
-        item {
-            val latestRelease = updateState.latestRelease
-            val updateGreen = Color(0xFF2E9E63)
-            Card(shape = RoundedCornerShape(14.dp), modifier = Modifier.fillMaxWidth()) {
-                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Row(
+                SettingsSection.ABOUT -> SettingsCard(section) {
+                    val latestRelease = updateState.latestRelease
+                    val updateGreen = MaterialTheme.colorScheme.positive
+                    FlowRow(
                         modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
                         Text(
-                            text = "关于 ${settings.effectiveAppName} v${com.gomusicdl.android.BuildConfig.VERSION_NAME}",
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.Bold,
-                            modifier = Modifier.weight(1f),
+                            text = "${settings.effectiveAppName} v${com.gomusicdl.android.BuildConfig.VERSION_NAME}",
+                            style = MaterialTheme.typography.titleSmall,
                         )
                         when {
                             updateState.isChecking -> {
                                 CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
                             }
                             updateState.hasUpdate && latestRelease != null -> {
-                                TagPill("新版本 ${latestRelease.displayTag}", updateGreen)
+                                Text("新版本 ${latestRelease.displayTag}", color = updateGreen, style = MaterialTheme.typography.labelLarge)
                             }
                             latestRelease != null -> {
-                                TagPill("已是最新", MaterialTheme.colorScheme.primary)
+                                Text("已是最新", color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.labelLarge)
                             }
                         }
                     }
@@ -1299,10 +1081,7 @@ fun SettingsScreen(
                             vm.updateSettings { it.copy(autoCheckUpdates = c) }
                         },
                     )
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
+                    SettingsActions {
                         Button(
                             onClick = {
                                 if (updateState.hasUpdate) {
@@ -1322,7 +1101,6 @@ fun SettingsScreen(
                                     updateState.hasUpdate -> "查看更新"
                                     else -> "检查更新"
                                 },
-                                fontSize = 13.sp,
                             )
                         }
                         OutlinedButton(
@@ -1331,19 +1109,149 @@ fun SettingsScreen(
                         ) {
                             Icon(Icons.AutoMirrored.Filled.OpenInNew, null, modifier = Modifier.size(15.dp))
                             Spacer(Modifier.width(5.dp))
-                            Text("打开发布页", fontSize = 13.sp)
+                            Text("打开发布页")
                         }
                     }
                     if (settings.effectiveAppName != AppSettings.DEFAULT_APP_NAME) {
                         Text("安装包默认名：${AppSettings.DEFAULT_APP_NAME}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
                     }
                     Text("参考 go-music-dl 与 music-lib 架构打造的原生 Android 手机版多平台音乐搜索、试听与下载软件。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    Text("引擎：Kotlin + Jetpack Compose + Media3 边听边存 + 网易云同款桌面悬浮逐字歌词 + 原生封面标签 + 12 平台曲库直连", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text("Kotlin · Jetpack Compose · Media3 · ${MusicSource.onlineSources.size} 个在线音乐平台", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
             }
         }
     }
 }
+
+@Composable
+private fun SettingsList(
+    state: LazyListState,
+    onDirectory: () -> Unit,
+    content: LazyListScope.() -> Unit,
+) {
+    Column(Modifier.fillMaxSize().imePadding()) {
+        PaceHeader("设置", modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) {
+            if (state.canScrollBackward) {
+                TextButton(onClick = onDirectory) {
+                    Icon(Icons.Default.GridView, null, modifier = Modifier.size(20.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("目录")
+                }
+            }
+        }
+        LazyColumn(
+            state = state,
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 20.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp),
+            content = content,
+        )
+    }
+}
+
+@Composable
+private fun SettingsDirectory(onJump: (SettingsSection) -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val available = maxWidth / LocalDensity.current.fontScale
+        val columns = when {
+            available >= 500.dp -> 6
+            available >= 312.dp -> 4
+            available >= 234.dp -> 3
+            available >= 138.dp -> 2
+            else -> 1
+        }
+        val groups = SettingsSection.entries.filterNot { it == SettingsSection.DIRECTORY }
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            groups.chunked(columns).forEach { row ->
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    row.forEach { group ->
+                        Surface(
+                            onClick = { onJump(group) },
+                            modifier = Modifier.weight(1f),
+                            color = colors.surface,
+                            shape = MaterialTheme.shapes.small,
+                            border = BorderStroke(1.dp, colors.outlineVariant),
+                        ) {
+                            Column(
+                                modifier = Modifier.heightIn(min = 56.dp).padding(horizontal = 4.dp, vertical = 8.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterVertically),
+                            ) {
+                                Icon(group.icon, null, tint = colors.primary, modifier = Modifier.size(22.dp))
+                                Text(group.label, style = MaterialTheme.typography.labelLarge, textAlign = TextAlign.Center)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SettingsCard(section: SettingsSection, content: @Composable () -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        shape = MaterialTheme.shapes.large,
+        colors = CardDefaults.cardColors(containerColor = colors.surface, contentColor = colors.onSurface),
+    ) {
+        Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Icon(
+                    section.icon,
+                    contentDescription = null,
+                    tint = colors.onPrimaryContainer,
+                    modifier = Modifier.size(36.dp).background(colors.primaryContainer, MaterialTheme.shapes.small).padding(7.dp),
+                )
+                Text(section.title, style = MaterialTheme.typography.titleMedium, modifier = Modifier.semantics { heading() })
+            }
+            content()
+        }
+    }
+}
+
+@Composable
+private fun PermissionStatus(label: String, status: String, granted: Boolean, optional: Boolean = false) {
+    val colors = MaterialTheme.colorScheme
+    val tint = when {
+        granted -> colors.positive
+        optional -> colors.onSurfaceVariant
+        else -> colors.warning
+    }
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Icon(if (granted) Icons.Default.CheckCircle else Icons.Default.ErrorOutline, null, tint = tint, modifier = Modifier.size(18.dp))
+        Text(label, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
+        Text(status, color = tint, style = MaterialTheme.typography.labelLarge)
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun SettingsActions(content: @Composable FlowRowScope.() -> Unit) {
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        FlowRow(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+            maxItemsInEachRow = if (maxWidth >= 292.dp * LocalDensity.current.fontScale) 2 else 1,
+            content = content,
+        )
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun <T> SettingsChoices(options: List<T>, selected: T, label: (T) -> String, onSelect: (T) -> Unit) {
+    FlowRow(Modifier.fillMaxWidth().selectableGroup(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        options.forEach { option ->
+            BrowseChoiceChip(label = label(option), selected = selected == option, onClick = { onSelect(option) })
+        }
+    }
+}
+
+private fun cacheLimitLabel(mb: Int): String = if (mb >= 1024 && mb % 1024 == 0) "${mb / 1024} GB" else "$mb MB"
 
 @Composable
 private fun AppearancePresetBundleCard(
@@ -1356,6 +1264,7 @@ private fun AppearancePresetBundleCard(
 ) {
     val colors = MaterialTheme.colorScheme
     Surface(
+        selected = selected,
         onClick = onClick,
         modifier = modifier,
         shape = RoundedCornerShape(14.dp),
@@ -1372,38 +1281,18 @@ private fun AppearancePresetBundleCard(
         ) {
             Image(
                 painter = painterResource(previewRes),
-                contentDescription = title,
+                contentDescription = null,
                 contentScale = ContentScale.Crop,
                 modifier = Modifier
                     .size(50.dp)
                     .clip(RoundedCornerShape(12.dp)),
             )
             Column(modifier = Modifier.weight(1f)) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    Text(
-                        text = title,
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    if (selected) {
-                        Icon(
-                            Icons.Default.CheckCircle,
-                            contentDescription = "已选中",
-                            tint = colors.primary,
-                            modifier = Modifier.size(16.dp),
-                        )
-                    }
-                }
+                Text(title, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
                 Text(
-                    text = subtitle,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = colors.onSurfaceVariant,
-                    maxLines = 1,
+                    text = if (selected) "已选中" else subtitle,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = if (selected) colors.primary else colors.onSurfaceVariant,
                 )
             }
         }
@@ -1420,15 +1309,17 @@ private fun SettingSwitchRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable { onCheckedChange(!checked) }
+            .heightIn(min = 48.dp)
+            .clip(MaterialTheme.shapes.small)
+            .toggleable(value = checked, role = Role.Switch, onValueChange = onCheckedChange)
             .padding(vertical = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Column(modifier = Modifier.weight(1f)) {
-            Text(title, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
-            Text(subtitle, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            Text(title, style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium)
+            Text(subtitle, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
-        Spacer(Modifier.width(8.dp))
-        Switch(checked = checked, onCheckedChange = onCheckedChange)
+        Spacer(Modifier.width(12.dp))
+        Switch(checked = checked, onCheckedChange = null)
     }
 }

@@ -110,7 +110,8 @@ object CoverPaletteExtractor {
                 (avgB / count).toInt().coerceIn(0, 255),
             )
         } else {
-            AndroidColor.rgb(79, 70, 229)
+            // A fully transparent cover has no hue. Use the same cobalt as the light theme.
+            AndroidColor.rgb(21, 70, 202)
         }
 
         val secondIdx = sortedBins.drop(1).firstOrNull { binWeight[it] > 0.35f && kotlin.math.abs(it - sortedBins[0]) >= 2 }

@@ -2,29 +2,34 @@ package com.gomusicdl.android.ui.components
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.InstallMobile
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -35,23 +40,17 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.luminance
-import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.gomusicdl.android.data.AppUpdater
 import com.gomusicdl.android.ui.AppUpdateUiState
+import com.gomusicdl.android.ui.theme.positive
+import com.gomusicdl.android.ui.theme.warning
 import java.io.File
-import java.util.Locale
 
-private val UpdateGreenLight = Color(0xFF39A96B)
-private val UpdateGreenTextLight = Color(0xFF1F7A4D)
-private val UpdateGreenDark = Color(0xFF34B371)
-private val UpdateGreenTextDark = Color(0xFF6EE7A8)
-
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun AppUpdateDialog(
     appName: String,
@@ -64,22 +63,9 @@ fun AppUpdateDialog(
     onOpenReleasePage: () -> Unit,
     onIgnoreVersion: () -> Unit,
 ) {
-    val isDark = MaterialTheme.colorScheme.surface.luminance() < 0.5f
-    val accentGreen = if (isDark) UpdateGreenDark else UpdateGreenLight
-    val accentGreenText = if (isDark) UpdateGreenTextDark else UpdateGreenTextLight
-    val softCloseBg = if (isDark) {
-        MaterialTheme.colorScheme.surfaceContainerHighest
-    } else {
-        Color(0xFFEEF4FA)
-    }
-    val softCloseFg = if (isDark) {
-        MaterialTheme.colorScheme.onSurface
-    } else {
-        Color(0xFF1F3A52)
-    }
-
-    val currentTag = AppUpdater.displayVersionTag(state.currentVersion)
+    val colors = MaterialTheme.colorScheme
     val release = state.latestRelease
+    val showDirectInstall = state.hasUpdate && release?.hasDirectApk == true
     val hasDownloadedApk = remember(state.downloadedApkPath) {
         state.downloadedApkPath.isNotBlank() && File(state.downloadedApkPath).let { it.exists() && it.length() > 1024L }
     }
@@ -87,349 +73,114 @@ fun AppUpdateDialog(
         AppUpdater.formatReleaseNotes(release?.releaseNotes.orEmpty())
     }
 
-    Dialog(
-        onDismissRequest = {
-            if (!state.isDownloading) onDismiss()
-        },
-        properties = DialogProperties(
-            dismissOnBackPress = !state.isDownloading,
-            dismissOnClickOutside = !state.isDownloading,
-            usePlatformDefaultWidth = false,
-        ),
-    ) {
-        Surface(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 20.dp),
-            shape = RoundedCornerShape(24.dp),
-            color = MaterialTheme.colorScheme.surfaceContainerHigh,
-            tonalElevation = 6.dp,
-            shadowElevation = 12.dp,
-        ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 22.dp, vertical = 22.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                // Header: "关于 Go Music v1.6.3"
+    InfoDialog(title = "关于 $appName", onDismiss = onDismiss, dismissible = !state.isDownloading) {
+        VersionSummary(state)
+        when {
+            state.isDownloading -> DownloadStatus(state)
+            state.downloadError.isNotBlank() -> Text(state.downloadError, color = colors.error, style = MaterialTheme.typography.bodyMedium)
+            state.hasUpdate && hasDownloadedApk -> {
                 Text(
-                    text = "关于 $appName $currentTag",
-                    style = MaterialTheme.typography.titleLarge,
-                    fontWeight = FontWeight.Bold,
-                    color = MaterialTheme.colorScheme.onSurface,
+                    text = if (state.awaitingInstallPermission) {
+                        "安装包已下载。请在系统设置中开启「允许安装未知应用」，返回后继续安装。"
+                    } else {
+                        "安装包已下载。覆盖安装会保留本地歌单与设置。"
+                    },
+                    color = if (state.awaitingInstallPermission) colors.warning else colors.positive,
+                    style = MaterialTheme.typography.bodyMedium,
                 )
+            }
+        }
 
-                // Version comparison line
-                when {
-                    state.isChecking -> {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                            modifier = Modifier.padding(vertical = 4.dp),
-                        ) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(18.dp),
-                                strokeWidth = 2.2.dp,
-                                color = accentGreen,
-                            )
-                            Text(
-                                text = "当前版本 $currentTag，正在检查 GitHub 最新版本...",
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                    }
-
-                    state.checkError.isNotBlank() -> {
-                        Text(
-                            text = "当前版本 $currentTag",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        Text(
-                            text = state.checkError,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.error,
-                        )
-                    }
-
-                    release != null -> {
-                        Text(
-                            text = "当前版本 $currentTag，GitHub 最新版本 ${release.displayTag}",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        if (state.hasUpdate) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            ) {
-                                Text(
-                                    text = "发现新版本 ${release.displayTag}",
-                                    style = MaterialTheme.typography.titleSmall,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = accentGreenText,
-                                )
-                                val sizeText = AppUpdater.formatBytes(release.apkSizeBytes)
-                                if (sizeText.isNotBlank()) {
-                                    TagPill(sizeText, accentGreen)
-                                }
-                            }
-                        } else {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            ) {
-                                Icon(
-                                    Icons.Default.CheckCircle,
-                                    contentDescription = null,
-                                    tint = accentGreenText,
-                                    modifier = Modifier.size(16.dp),
-                                )
-                                Text(
-                                    text = "当前已是最新版本",
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    fontWeight = FontWeight.Medium,
-                                    color = accentGreenText,
-                                )
-                            }
-                        }
-                    }
+        val primary = Modifier.fillMaxWidth().heightIn(min = 48.dp)
+        when {
+            state.isDownloading -> OutlinedButton(onClick = onCancelDownload, modifier = primary) {
+                Text("取消下载")
+            }
+            showDirectInstall -> Button(
+                onClick = if (hasDownloadedApk) onInstallDownloaded else onStartDownload,
+                modifier = primary,
+            ) {
+                Icon(
+                    imageVector = if (hasDownloadedApk) Icons.Default.InstallMobile else Icons.Default.Download,
+                    contentDescription = null,
+                    modifier = Modifier.size(20.dp),
+                )
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    when {
+                        hasDownloadedApk -> "立即安装"
+                        state.downloadError.isNotBlank() -> "重试下载"
+                        else -> "立即更新"
+                    },
+                )
+            }
+            state.checkError.isNotBlank() -> Button(onClick = onRetryCheck, modifier = primary) {
+                Icon(Icons.Default.Refresh, null, modifier = Modifier.size(20.dp))
+                Spacer(Modifier.width(8.dp))
+                Text("重试检查")
+            }
+            else -> Button(onClick = onOpenReleasePage, modifier = primary) { ReleasePageLabel() }
+        }
+        val releasePageIsPrimary = !state.isDownloading && !showDirectInstall && state.checkError.isBlank()
+        if (!releasePageIsPrimary || state.hasUpdate) {
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterHorizontally),
+            ) {
+                if (!releasePageIsPrimary) {
+                    TextButton(onClick = onOpenReleasePage) { ReleasePageLabel() }
                 }
-
-                // Release notes preview when a newer version is found
-                if (state.hasUpdate && formattedNotes.isNotBlank()) {
-                    Surface(
-                        shape = RoundedCornerShape(14.dp),
-                        color = MaterialTheme.colorScheme.surfaceContainerLow,
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(max = 170.dp)
-                                .verticalScroll(rememberScrollState())
-                                .padding(12.dp),
-                            verticalArrangement = Arrangement.spacedBy(4.dp),
-                        ) {
-                            Text(
-                                text = "更新内容",
-                                style = MaterialTheme.typography.labelMedium,
-                                fontWeight = FontWeight.SemiBold,
-                                color = MaterialTheme.colorScheme.onSurface,
-                            )
-                            Text(
-                                text = formattedNotes,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                lineHeight = 19.sp,
-                            )
-                        }
-                    }
+                if (!state.isDownloading && state.hasUpdate) {
+                    TextButton(onClick = onIgnoreVersion) { Text("忽略此版本", color = colors.onSurfaceVariant) }
                 }
+            }
+        }
+        if (state.hasUpdate && formattedNotes.isNotBlank()) {
+            HorizontalDivider()
+            Text("更新内容", style = MaterialTheme.typography.titleMedium)
+            Text(formattedNotes, style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant)
+        }
+    }
+}
 
-                // Download progress / ready / error block
-                if (state.isDownloading) {
-                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        if (state.downloadTotalBytes > 0L) {
-                            LinearProgressIndicator(
-                                progress = { state.downloadProgress },
-                                modifier = Modifier.fillMaxWidth(),
-                                color = accentGreen,
-                            )
-                            val pct = (state.downloadProgress * 100f).toInt().coerceIn(0, 100)
-                            Text(
-                                text = "正在下载安装包：${AppUpdater.formatBytes(state.downloadBytes)} / ${AppUpdater.formatBytes(state.downloadTotalBytes)} ($pct%)",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        } else {
-                            LinearProgressIndicator(
-                                modifier = Modifier.fillMaxWidth(),
-                                color = accentGreen,
-                            )
-                            val downloaded = AppUpdater.formatBytes(state.downloadBytes)
-                            Text(
-                                text = if (downloaded.isNotBlank()) "正在下载安装包：$downloaded..." else "正在连接 GitHub 下载安装包...",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                    }
-                } else if (state.downloadError.isNotBlank()) {
+@Composable
+private fun ReleasePageLabel() {
+    Icon(Icons.AutoMirrored.Filled.OpenInNew, null, modifier = Modifier.size(18.dp))
+    Spacer(Modifier.width(6.dp))
+    Text("打开发布页")
+}
+
+@Composable
+private fun VersionSummary(state: AppUpdateUiState) {
+    val colors = MaterialTheme.colorScheme
+    val release = state.latestRelease
+    val currentTag = AppUpdater.displayVersionTag(state.currentVersion)
+    Surface(shape = MaterialTheme.shapes.medium, color = colors.surfaceContainerLow) {
+        Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text("当前版本 $currentTag", style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant)
+            when {
+                state.isChecking -> Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
+                    Text("正在检查 GitHub 最新版本…", style = MaterialTheme.typography.bodyMedium)
+                }
+                state.checkError.isNotBlank() -> Text(state.checkError, style = MaterialTheme.typography.bodyMedium, color = colors.error)
+                release != null && state.hasUpdate -> {
+                    Text("发现新版本 ${release.displayTag}", style = MaterialTheme.typography.titleLarge, color = colors.primary)
+                    val size = AppUpdater.formatBytes(release.apkSizeBytes)
                     Text(
-                        text = state.downloadError,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.error,
-                    )
-                } else if (state.hasUpdate && hasDownloadedApk) {
-                    Text(
-                        text = if (state.awaitingInstallPermission) {
-                            "安装包已下载完成，请在系统设置开启「允许安装未知应用」后点击安装。"
-                        } else {
-                            "安装包已校验就绪，点击「立即安装」可直接覆盖升级（保留本地歌单与设置）。"
-                        },
-                        style = MaterialTheme.typography.labelMedium,
-                        color = accentGreenText,
+                        if (size.isBlank()) "GitHub 发布" else "GitHub 发布 · $size",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = colors.onSurfaceVariant,
                     )
                 }
-
-                Spacer(Modifier.height(4.dp))
-
-                // Pill buttons matching go-music-dl visual design + Android direct install
-                val pillShape = RoundedCornerShape(999.dp)
-                val showDirectInstall = state.hasUpdate && release?.hasDirectApk == true
-
-                if (state.isDownloading) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterHorizontally),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        FilledTonalButton(
-                            onClick = onCancelDownload,
-                            shape = pillShape,
-                            colors = ButtonDefaults.filledTonalButtonColors(
-                                containerColor = softCloseBg,
-                                contentColor = softCloseFg,
-                            ),
-                            contentPadding = PaddingValues(horizontal = 20.dp, vertical = 10.dp),
-                        ) {
-                            Text("取消下载", fontWeight = FontWeight.Medium)
-                        }
-                        OutlinedButton(
-                            onClick = onOpenReleasePage,
-                            shape = pillShape,
-                            contentPadding = PaddingValues(horizontal = 18.dp, vertical = 10.dp),
-                        ) {
-                            Icon(Icons.AutoMirrored.Filled.OpenInNew, null, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(6.dp))
-                            Text("打开发布页")
-                        }
-                    }
-                } else if (showDirectInstall) {
-                    // Primary row: 关闭 + 立即更新/立即安装
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterHorizontally),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        FilledTonalButton(
-                            onClick = onDismiss,
-                            shape = pillShape,
-                            colors = ButtonDefaults.filledTonalButtonColors(
-                                containerColor = softCloseBg,
-                                contentColor = softCloseFg,
-                            ),
-                            contentPadding = PaddingValues(horizontal = 22.dp, vertical = 11.dp),
-                        ) {
-                            Text("关闭", fontWeight = FontWeight.Medium)
-                        }
-                        Button(
-                            onClick = if (hasDownloadedApk) onInstallDownloaded else onStartDownload,
-                            shape = pillShape,
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = accentGreen,
-                                contentColor = Color.White,
-                            ),
-                            contentPadding = PaddingValues(horizontal = 22.dp, vertical = 11.dp),
-                        ) {
-                            Icon(
-                                imageVector = if (hasDownloadedApk) Icons.Default.InstallMobile else Icons.Default.Download,
-                                contentDescription = null,
-                                modifier = Modifier.size(17.dp),
-                            )
-                            Spacer(Modifier.width(6.dp))
-                            Text(
-                                text = when {
-                                    hasDownloadedApk -> "立即安装"
-                                    state.downloadError.isNotBlank() -> "重试下载"
-                                    else -> "立即更新"
-                                },
-                                fontWeight = FontWeight.SemiBold,
-                            )
-                        }
-                    }
-                    // Secondary row: 打开发布页 + 忽略此版本
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterHorizontally),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        TextButton(onClick = onOpenReleasePage) {
-                            Icon(Icons.AutoMirrored.Filled.OpenInNew, null, modifier = Modifier.size(15.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text("打开发布页", fontSize = 13.sp)
-                        }
-                        TextButton(onClick = onIgnoreVersion) {
-                            Text(
-                                "忽略此版本",
-                                fontSize = 13.sp,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                    }
-                } else {
-                    // Exact screenshot pill pair: [关闭]  [↗ 打开发布页] (or [重试] on error)
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterHorizontally),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        FilledTonalButton(
-                            onClick = onDismiss,
-                            shape = pillShape,
-                            colors = ButtonDefaults.filledTonalButtonColors(
-                                containerColor = softCloseBg,
-                                contentColor = softCloseFg,
-                            ),
-                            contentPadding = PaddingValues(horizontal = 24.dp, vertical = 11.dp),
-                        ) {
-                            Text("关闭", fontWeight = FontWeight.Medium)
-                        }
-                        if (state.checkError.isNotBlank()) {
-                            FilledTonalButton(
-                                onClick = onRetryCheck,
-                                shape = pillShape,
-                                contentPadding = PaddingValues(horizontal = 18.dp, vertical = 11.dp),
-                            ) {
-                                Icon(Icons.Default.Refresh, null, modifier = Modifier.size(16.dp))
-                                Spacer(Modifier.width(5.dp))
-                                Text("重试")
-                            }
-                        }
-                        Button(
-                            onClick = onOpenReleasePage,
-                            shape = pillShape,
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = accentGreen,
-                                contentColor = Color.White,
-                            ),
-                            contentPadding = PaddingValues(horizontal = 20.dp, vertical = 11.dp),
-                        ) {
-                            Icon(
-                                Icons.AutoMirrored.Filled.OpenInNew,
-                                contentDescription = null,
-                                modifier = Modifier.size(16.dp),
-                            )
-                            Spacer(Modifier.width(6.dp))
-                            Text("打开发布页", fontWeight = FontWeight.SemiBold)
-                        }
-                    }
-                    if (state.hasUpdate) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.Center,
-                        ) {
-                            TextButton(onClick = onIgnoreVersion) {
-                                Text(
-                                    "忽略此版本",
-                                    fontSize = 13.sp,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            }
-                        }
+                release != null -> {
+                    Text("GitHub 最新版本 ${release.displayTag}", style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant)
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Icon(Icons.Default.CheckCircle, null, tint = colors.positive, modifier = Modifier.size(20.dp))
+                        Text("当前已是最新版本", style = MaterialTheme.typography.titleSmall, color = colors.positive)
                     }
                 }
             }
@@ -438,6 +189,31 @@ fun AppUpdateDialog(
 }
 
 @Composable
+private fun DownloadStatus(state: AppUpdateUiState) {
+    val downloaded = AppUpdater.formatBytes(state.downloadBytes)
+    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        if (state.downloadTotalBytes > 0L) {
+            val progress = state.downloadProgress.coerceIn(0f, 1f)
+            val total = AppUpdater.formatBytes(state.downloadTotalBytes)
+            Text("正在下载 · ${(progress * 100f).toInt()}%", style = MaterialTheme.typography.titleSmall)
+            LinearProgressIndicator(progress = { progress }, modifier = Modifier.fillMaxWidth())
+            Text(
+                "${downloaded.ifBlank { "0 KB" }} / $total",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        } else {
+            Text(
+                if (downloaded.isBlank()) "正在连接 GitHub…" else "已下载 $downloaded",
+                style = MaterialTheme.typography.titleSmall,
+            )
+            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
 fun DiagnosticLogViewerDialog(
     reportText: String,
     onDismiss: () -> Unit,
@@ -445,84 +221,69 @@ fun DiagnosticLogViewerDialog(
     onShareFile: () -> Unit,
     onClearLogs: () -> Unit,
 ) {
+    val colors = MaterialTheme.colorScheme
+    val lines = remember(reportText) { reportText.ifBlank { "暂无诊断记录" }.lines() }
+    InfoDialog(title = "诊断日志", onDismiss = onDismiss) {
+        Text("运行与崩溃记录已自动脱敏。", style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant)
+        FlowRow(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Button(onClick = onShareFile, modifier = Modifier.heightIn(min = 48.dp)) { Text("导出分享") }
+            FilledTonalButton(onClick = onCopyAll, modifier = Modifier.heightIn(min = 48.dp)) { Text("复制全部") }
+            TextButton(onClick = onClearLogs) { Text("清空", color = colors.error) }
+        }
+        Surface(
+            shape = MaterialTheme.shapes.medium,
+            color = colors.surfaceContainerLow,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            LazyColumn(modifier = Modifier.heightIn(max = 380.dp), contentPadding = PaddingValues(12.dp)) {
+                items(lines) { line ->
+                    Text(
+                        line,
+                        style = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
+                        color = colors.onSurfaceVariant,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun InfoDialog(
+    title: String,
+    onDismiss: () -> Unit,
+    dismissible: Boolean = true,
+    content: @Composable () -> Unit,
+) {
     Dialog(
-        onDismissRequest = onDismiss,
-        properties = DialogProperties(usePlatformDefaultWidth = false),
+        onDismissRequest = { if (dismissible) onDismiss() },
+        properties = DialogProperties(
+            dismissOnBackPress = dismissible,
+            dismissOnClickOutside = dismissible,
+            usePlatformDefaultWidth = false,
+        ),
     ) {
         Surface(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp),
-            shape = RoundedCornerShape(22.dp),
+            modifier = Modifier.padding(16.dp).widthIn(max = 560.dp).fillMaxWidth(),
+            shape = MaterialTheme.shapes.extraLarge,
             color = MaterialTheme.colorScheme.surface,
-            tonalElevation = 6.dp,
-            shadowElevation = 14.dp,
         ) {
             Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(18.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                Text(
-                    text = "运行诊断与崩溃日志（已自动脱敏）",
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.Bold,
-                )
-                Surface(
-                    shape = RoundedCornerShape(12.dp),
-                    color = MaterialTheme.colorScheme.surfaceContainerLow,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 200.dp, max = 380.dp),
-                ) {
-                    Column(
-                        modifier = Modifier
-                            .padding(10.dp)
-                            .verticalScroll(rememberScrollState()),
-                    ) {
-                        Text(
-                            text = reportText.ifBlank { "(暂无诊断记录)" },
-                            style = MaterialTheme.typography.bodySmall.copy(
-                                fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace,
-                                fontSize = 11.sp,
-                                lineHeight = 16.sp,
-                            ),
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
+                PaceHeader(title) {
+                    if (dismissible) {
+                        IconButton(onClick = onDismiss, modifier = Modifier.size(48.dp)) {
+                            Icon(Icons.Default.Close, contentDescription = "关闭")
+                        }
                     }
                 }
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    OutlinedButton(
-                        onClick = onClearLogs,
-                        modifier = Modifier.weight(1f),
-                    ) {
-                        Text("清空", fontSize = 12.sp)
-                    }
-                    FilledTonalButton(
-                        onClick = onCopyAll,
-                        modifier = Modifier.weight(1f),
-                    ) {
-                        Text("复制全部", fontSize = 12.sp)
-                    }
-                    Button(
-                        onClick = onShareFile,
-                        modifier = Modifier.weight(1.1f),
-                    ) {
-                        Text("导出分享", fontSize = 12.sp)
-                    }
-                }
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.End,
-                ) {
-                    TextButton(onClick = onDismiss) {
-                        Text("关闭")
-                    }
-                }
+                content()
             }
         }
     }

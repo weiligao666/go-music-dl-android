@@ -1,46 +1,42 @@
 package com.gomusicdl.android.ui.components
 
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.GraphicEq
-import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.Restore
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilledTonalButton
-import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
@@ -53,11 +49,18 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.gomusicdl.android.data.AppBackupPayload
 import com.gomusicdl.android.data.RestoreMergeMode
@@ -70,58 +73,36 @@ import com.gomusicdl.android.player.AudioEffectsController
 import com.gomusicdl.android.player.AudioEffectsRuntimeInfo
 import com.gomusicdl.android.player.PlaybackUiState
 import com.gomusicdl.android.ui.AppViewModel
+import com.gomusicdl.android.ui.theme.positive
+import com.gomusicdl.android.ui.theme.warning
 import java.util.Locale
 import kotlin.math.roundToInt
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun EqualizerBottomSheet(
     settings: AppSettings,
     vm: AppViewModel,
     onDismiss: () -> Unit,
 ) {
+    val colors = MaterialTheme.colorScheme
     val fxInfo by AudioEffectsController.runtimeInfo.collectAsStateWithLifecycle()
     val bands = settings.normalizedEqBands
     val freqLabels = remember(fxInfo.bandCenterFreqHz) {
-        List(5) { idx ->
-            val hz = fxInfo.bandCenterFreqHz.getOrElse(idx) {
-                AudioEffectsRuntimeInfo.DEFAULT_BAND_FREQS_HZ[idx]
-            }
-            AudioEffectsController.formatFreqLabel(hz)
+        AudioEffectsRuntimeInfo.DEFAULT_BAND_FREQS_HZ.mapIndexed { index, fallback ->
+            AudioEffectsController.formatFreqLabel(fxInfo.bandCenterFreqHz.getOrElse(index) { fallback })
         }
     }
 
-    ModalBottomSheet(onDismissRequest = onDismiss) {
+    ModalBottomSheet(onDismissRequest = onDismiss, containerColor = colors.surface) {
         Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = 18.dp)
-                .padding(bottom = 28.dp),
+            modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp).padding(bottom = 24.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Icon(Icons.Default.GraphicEq, null, tint = MaterialTheme.colorScheme.primary)
-                Spacer(Modifier.width(8.dp))
-                Column(modifier = Modifier.weight(1f)) {
-                    Text("内置均衡器与听感音效", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-                    Text(
-                        text = if (fxInfo.attachedSessionId > 0) "音频引擎已挂载（实时生效）" else "开始播放音乐后音效自动生效",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-                TextButton(onClick = vm::resetEqualizer) {
-                    Icon(Icons.Default.Refresh, null, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(3.dp))
-                    Text("重置", fontSize = 12.sp)
-                }
+            PaceHeader("音效与均衡器") {
+                TextButton(onClick = vm::resetEqualizer) { Text("重置") }
             }
-
-            // Virtual 5.1 Surround Audio DSP Engine quick entry
             SurroundHighlightCard(
                 enabled = settings.surroundEnabled,
                 preset = settings.surroundPreset,
@@ -132,126 +113,135 @@ fun EqualizerBottomSheet(
                     vm.setShowSurroundSheet(true)
                 },
             )
-
-            // Master EQ Switch
             SheetSwitchRow(
-                title = "启用多段均衡器 (EQ)",
-                subtitle = "当前预设：${settings.eqPreset.label}",
+                title = "五段均衡器 · ${settings.eqPreset.label}",
+                subtitle = when {
+                    fxInfo.attachedSessionId <= 0 -> "播放后自动连接音频引擎"
+                    !fxInfo.isEqualizerSupported -> "当前设备的音频会话不支持均衡器"
+                    else -> "音频引擎已连接，调整即时生效"
+                },
                 checked = settings.eqEnabled,
                 onCheckedChange = vm::setEqEnabled,
             )
-
-            // Preset chips
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 EqPreset.entries.forEach { preset ->
-                    FilterChip(
-                        selected = settings.eqPreset == preset,
-                        onClick = { vm.selectEqPreset(preset) },
-                        label = { Text(preset.label, fontSize = 12.sp) },
-                    )
+                    BrowseChoiceChip(preset.label, settings.eqPreset == preset) { vm.selectEqPreset(preset) }
                 }
             }
-
-            // 5-band sliders
-            Surface(
-                shape = RoundedCornerShape(14.dp),
-                color = MaterialTheme.colorScheme.surfaceContainerLow,
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Column(
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                    verticalArrangement = Arrangement.spacedBy(2.dp),
-                ) {
+            Surface(shape = MaterialTheme.shapes.large, color = colors.surfaceContainerLow) {
+                Column(Modifier.fillMaxWidth().padding(16.dp)) {
+                    Text("增益曲线", style = MaterialTheme.typography.titleSmall)
+                    EqCurve(bands, settings.eqEnabled)
                     bands.forEachIndexed { idx, levelMb ->
-                        val db = levelMb / 100f
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Text(
-                                text = freqLabels[idx],
-                                style = MaterialTheme.typography.labelMedium,
-                                fontWeight = FontWeight.Medium,
-                                modifier = Modifier.width(54.dp),
-                            )
-                            Slider(
-                                value = levelMb.toFloat(),
-                                onValueChange = { v -> vm.setEqBandLevel(idx, (v / 50f).roundToInt() * 50) },
-                                valueRange = -1200f..1200f,
-                                enabled = settings.eqEnabled,
-                                modifier = Modifier.weight(1f),
-                            )
-                            Text(
-                                text = String.format(Locale.ROOT, "%+.1fdB", db),
-                                style = MaterialTheme.typography.labelSmall,
-                                color = if (settings.eqEnabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.width(54.dp),
-                            )
-                        }
+                        LabeledSlider(
+                            label = freqLabels[idx],
+                            displayValue = String.format(Locale.ROOT, "%+.1f dB", levelMb / 100f),
+                            value = levelMb.toFloat(),
+                            valueRange = -1200f..1200f,
+                            enabled = settings.eqEnabled,
+                            onValueChange = { vm.setEqBandLevel(idx, (it / 50f).roundToInt() * 50) },
+                        )
                     }
-                }
-            }
-
-            // Bass Boost
-            Column {
-                Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    Text("重低音增强 (BassBoost)", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
-                    Spacer(Modifier.weight(1f))
-                    Text(
-                        "${settings.bassBoostStrength / 10}%",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.primary,
+                    HorizontalDivider(Modifier.padding(bottom = 12.dp))
+                    LabeledSlider(
+                        label = "重低音增强",
+                        displayValue = "${settings.bassBoostStrength / 10}%",
+                        value = settings.bassBoostStrength.toFloat(),
+                        valueRange = 0f..1000f,
+                        enabled = settings.eqEnabled,
+                        onValueChange = { vm.setBassBoostStrength((it / 50f).roundToInt() * 50) },
                     )
                 }
-                Slider(
-                    value = settings.bassBoostStrength.toFloat(),
-                    onValueChange = { vm.setBassBoostStrength((it / 50f).roundToInt() * 50) },
-                    valueRange = 0f..1000f,
-                    enabled = settings.eqEnabled,
-                )
             }
-
-            HorizontalDivider(thickness = 0.5.dp)
-
-            // Cross-platform volume leveling
+            Text("音量与过渡", style = MaterialTheme.typography.titleMedium)
             SheetSwitchRow(
-                title = "跨平台音量均衡（防忽大忽小）",
-                subtitle = "动态柔化老歌/新歌及跨平台响度落差，峰值限幅防爆音",
+                title = "跨平台音量均衡",
+                subtitle = "减小歌曲之间的音量落差，限制过高的峰值。",
                 checked = settings.volumeLevelingEnabled,
-                onCheckedChange = { c -> vm.updateSettings { it.copy(volumeLevelingEnabled = c) } },
+                onCheckedChange = { checked -> vm.updateSettings { it.copy(volumeLevelingEnabled = checked) } },
             )
-
-            // Smooth pause/resume/track fade
             SheetSwitchRow(
-                title = "暂停 / 恢复 / 切歌微淡入淡出",
-                subtitle = "消除硬切突兀感，听歌衔接更柔和自然",
+                title = "平滑淡入淡出",
+                subtitle = "暂停、恢复和切歌时，音量渐变。",
                 checked = settings.smoothFadeEnabled,
-                onCheckedChange = { c -> vm.updateSettings { it.copy(smoothFadeEnabled = c) } },
+                onCheckedChange = { checked -> vm.updateSettings { it.copy(smoothFadeEnabled = checked) } },
             )
-
-            // Crossfade duration
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text("曲间平滑淡出 / 淡入过渡时长", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    AppSettings.CROSSFADE_OPTIONS_SEC.forEach { sec ->
-                        FilterChip(
-                            selected = settings.crossfadeDurationSec == sec,
-                            onClick = { vm.updateSettings { it.copy(crossfadeDurationSec = sec) } },
-                            label = { Text(if (sec == 0) "关闭" else "${sec}秒", fontSize = 12.sp) },
-                            modifier = Modifier.weight(1f),
-                        )
+            Text("曲间过渡时长", style = MaterialTheme.typography.titleSmall)
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                AppSettings.CROSSFADE_OPTIONS_SEC.forEach { sec ->
+                    BrowseChoiceChip(if (sec == 0) "关闭" else "${sec}秒", settings.crossfadeDurationSec == sec) {
+                        vm.updateSettings { it.copy(crossfadeDurationSec = sec) }
                     }
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun EqCurve(bands: List<Int>, enabled: Boolean) {
+    val colors = MaterialTheme.colorScheme
+    val ink = if (enabled) colors.primary else colors.onSurfaceVariant
+    Canvas(Modifier.fillMaxWidth().height(72.dp).padding(horizontal = 8.dp, vertical = 12.dp)) {
+        drawLine(colors.outlineVariant, Offset(0f, center.y), Offset(size.width, center.y), 1.dp.toPx())
+        var previous: Offset? = null
+        bands.forEachIndexed { index, level ->
+            val x = size.width * index / bands.lastIndex
+            val point = Offset(x, center.y * (1f - level / 1200f))
+            drawLine(colors.outlineVariant, Offset(x, 0f), Offset(x, size.height), 1.dp.toPx())
+            previous?.let { drawLine(ink, it, point, 3.dp.toPx(), StrokeCap.Round) }
+            drawCircle(ink, 4.dp.toPx(), point)
+            previous = point
+        }
+    }
+}
+
+@Composable
+private fun LabeledSlider(
+    label: String,
+    displayValue: String,
+    value: Float,
+    valueRange: ClosedFloatingPointRange<Float>,
+    enabled: Boolean = true,
+    onValueChange: (Float) -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
+    Column {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(label, Modifier.weight(1f), style = MaterialTheme.typography.labelLarge)
+            Text(displayValue, style = MaterialTheme.typography.labelLarge, color = if (enabled) colors.primary else colors.onSurfaceVariant)
+        }
+        Slider(
+            value = value,
+            onValueChange = onValueChange,
+            valueRange = valueRange,
+            enabled = enabled,
+            modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).semantics {
+                contentDescription = label
+                stateDescription = displayValue
+            },
+        )
+    }
+}
+
+@Composable
+private fun SheetSwitchRow(
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp).clip(MaterialTheme.shapes.small)
+            .toggleable(checked, role = Role.Switch, onValueChange = onCheckedChange).padding(vertical = 4.dp),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(title, style = MaterialTheme.typography.titleSmall)
+            Text(subtitle, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        Switch(checked = checked, onCheckedChange = null)
     }
 }
 
@@ -266,207 +256,157 @@ fun LyricsToolsBottomSheet(
     onDismiss: () -> Unit,
 ) {
     val song = state.currentSong ?: return
-    var searchKeyword by remember(song.uniqueKey) {
-        mutableStateOf("${song.name} ${song.artist}".trim())
-    }
+    val colors = MaterialTheme.colorScheme
+    var searchKeyword by remember(song.uniqueKey) { mutableStateOf("${song.name} ${song.artist}".trim()) }
+    var searched by remember(song.uniqueKey) { mutableStateOf(false) }
     val hasTrans = remember(state.lyrics) { state.lyrics.lines.any { it.translation.isNotBlank() } }
     val hasRoma = remember(state.lyrics) { state.lyrics.lines.any { it.romaji.isNotBlank() } }
-    val offsetSecText = remember(state.lyricOffsetMs) {
-        when {
-            state.lyricOffsetMs > 0L -> String.format(Locale.ROOT, "提前 +%.1fs", state.lyricOffsetMs / 1000.0)
-            state.lyricOffsetMs < 0L -> String.format(Locale.ROOT, "延后 %.1fs", state.lyricOffsetMs / 1000.0)
-            else -> "同步 0.0s"
+    val canSearch = !isSearching && searchKeyword.isNotBlank()
+
+    ModalBottomSheet(onDismissRequest = onDismiss, containerColor = colors.surface) {
+        val focusManager = LocalFocusManager.current
+        val search: () -> Unit = {
+            if (canSearch) {
+                focusManager.clearFocus()
+                searched = true
+                vm.searchLyricCandidates(searchKeyword)
+            }
         }
-    }
-
-    ModalBottomSheet(onDismissRequest = onDismiss) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = 18.dp)
-                .padding(bottom = 28.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+        LazyColumn(
+            modifier = Modifier.fillMaxWidth(),
+            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 24.dp),
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("歌词调校与手动换词", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-                Spacer(Modifier.weight(1f))
-                if (state.hasCustomLyricOverride) {
-                    TextButton(onClick = vm::clearManualLyricOverride) {
-                        Icon(Icons.Default.Restore, null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(3.dp))
-                        Text("恢复默认", fontSize = 12.sp)
+            item {
+                PaceHeader("歌词调校") {
+                    if (state.hasCustomLyricOverride) {
+                        TextButton(onClick = vm::clearManualLyricOverride) { Text("恢复默认") }
                     }
                 }
-            }
-
-            // Availability pills
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                TagPill(if (hasTrans) "含翻译" else "无翻译", if (hasTrans) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline)
-                TagPill(if (hasRoma) "含罗马音" else "无罗马音", if (hasRoma) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.outline)
-                if (state.hasCustomLyricOverride) {
-                    TagPill("已自定义歌词", MaterialTheme.colorScheme.secondary)
-                }
-            }
-
-            // Secondary mode picker (译 / 音 / 全 / 仅原文)
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text("副行显示（译文 / 罗马音）", style = MaterialTheme.typography.labelLarge)
+                Text(song.name, style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 FlowRow(
+                    modifier = Modifier.padding(top = 6.dp, bottom = 16.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
-                    LyricSecondaryMode.entries.forEach { mode ->
-                        FilterChip(
-                            selected = settings.lyricSecondaryMode == mode,
-                            onClick = { vm.updateSettings { it.copy(lyricSecondaryMode = mode) } },
-                            label = { Text(mode.label, fontSize = 12.sp) },
-                        )
-                    }
+                    TagPill(if (hasTrans) "含翻译" else "无翻译", if (hasTrans) colors.primary else colors.onSurfaceVariant)
+                    TagPill(if (hasRoma) "含罗马音" else "无罗马音", if (hasRoma) colors.secondary else colors.onSurfaceVariant)
+                    if (state.hasCustomLyricOverride) TagPill("自定义歌词", colors.positive)
                 }
-            }
-
-            // Time offset fine-tuning (persisted per song)
-            Surface(
-                shape = RoundedCornerShape(14.dp),
-                color = MaterialTheme.colorScheme.surfaceContainerLow,
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Column(
-                    modifier = Modifier.padding(12.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text("时间轴微调（按曲记忆）", style = MaterialTheme.typography.labelLarge)
-                        Spacer(Modifier.weight(1f))
-                        Text(
-                            text = offsetSecText,
-                            style = MaterialTheme.typography.labelMedium,
-                            fontWeight = FontWeight.Bold,
-                            color = if (state.lyricOffsetMs == 0L) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.primary,
-                        )
-                    }
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        OutlinedButton(
-                            onClick = { vm.playerController.adjustLyricOffsetMs(-500L) },
-                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
-                            modifier = Modifier.weight(1f),
-                        ) { Text("-0.5s", fontSize = 12.sp) }
-                        OutlinedButton(
-                            onClick = { vm.playerController.adjustLyricOffsetMs(-100L) },
-                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
-                            modifier = Modifier.weight(1f),
-                        ) { Text("-0.1s", fontSize = 12.sp) }
-                        FilledTonalButton(
-                            onClick = { vm.playerController.resetLyricOffset() },
-                            enabled = state.lyricOffsetMs != 0L,
-                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
-                            modifier = Modifier.weight(1f),
-                        ) { Text("重置", fontSize = 12.sp) }
-                        OutlinedButton(
-                            onClick = { vm.playerController.adjustLyricOffsetMs(100L) },
-                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
-                            modifier = Modifier.weight(1f),
-                        ) { Text("+0.1s", fontSize = 12.sp) }
-                        OutlinedButton(
-                            onClick = { vm.playerController.adjustLyricOffsetMs(500L) },
-                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
-                            modifier = Modifier.weight(1f),
-                        ) { Text("+0.5s", fontSize = 12.sp) }
-                    }
-                    Text(
-                        "歌词慢了点「+0.5s」让歌词提前出现，快了点「-0.5s」延后；全屏歌词与桌面歌词同步生效。",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-            }
-
-            // Font size quick slider
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("歌词字号 ${settings.lyricFontSizeSp}sp", style = MaterialTheme.typography.labelLarge, modifier = Modifier.width(96.dp))
-                Slider(
-                    value = settings.lyricFontSizeSp.toFloat(),
-                    onValueChange = { v -> vm.updateSettings { it.copy(lyricFontSizeSp = v.toInt().coerceIn(14, 26)) } },
-                    valueRange = 14f..26f,
-                    modifier = Modifier.weight(1f),
+                LyricOffsetPanel(
+                    offsetMs = state.lyricOffsetMs,
+                    onAdjust = vm.playerController::adjustLyricOffsetMs,
+                    onReset = vm.playerController::resetLyricOffset,
                 )
             }
-
-            HorizontalDivider(thickness = 0.5.dp)
-
-            // Manual lyric search & replace
-            Text("手动搜词换词（支持跨平台匹配）", style = MaterialTheme.typography.labelLarge)
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
+            item {
+                Text("副行显示", Modifier.padding(top = 16.dp), style = MaterialTheme.typography.titleMedium)
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    LyricSecondaryMode.entries.forEach { mode ->
+                        BrowseChoiceChip(mode.label, settings.lyricSecondaryMode == mode) {
+                            vm.updateSettings { it.copy(lyricSecondaryMode = mode) }
+                        }
+                    }
+                }
+                LabeledSlider(
+                    label = "歌词字号",
+                    displayValue = "${settings.lyricFontSizeSp} sp",
+                    value = settings.lyricFontSizeSp.toFloat(),
+                    valueRange = 14f..26f,
+                    onValueChange = { size -> vm.updateSettings { it.copy(lyricFontSizeSp = size.toInt().coerceIn(14, 26)) } },
+                )
+                HorizontalDivider()
+            }
+            item {
+                Text("跨平台换词", Modifier.padding(vertical = 12.dp), style = MaterialTheme.typography.titleMedium)
                 OutlinedTextField(
                     value = searchKeyword,
-                    onValueChange = { searchKeyword = it },
-                    placeholder = { Text("输入歌名或歌手搜歌词...") },
+                    onValueChange = { searchKeyword = it; searched = false },
+                    label = { Text("输入歌名或歌手") },
                     singleLine = true,
                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                    keyboardActions = KeyboardActions(onSearch = { vm.searchLyricCandidates(searchKeyword) }),
-                    modifier = Modifier.weight(1f),
+                    keyboardActions = KeyboardActions(onSearch = { search() }),
+                    trailingIcon = {
+                        FilledIconButton(onClick = search, enabled = canSearch, modifier = Modifier.size(48.dp)) {
+                            Icon(Icons.Default.Search, contentDescription = "搜词")
+                        }
+                    },
+                    shape = MaterialTheme.shapes.medium,
+                    modifier = Modifier.fillMaxWidth(),
                 )
-                FilledTonalButton(
-                    onClick = { vm.searchLyricCandidates(searchKeyword) },
-                    enabled = !isSearching && searchKeyword.isNotBlank(),
-                ) {
-                    Icon(Icons.Default.Search, null, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text("搜词", fontSize = 12.sp)
-                }
             }
-
             if (isSearching) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(90.dp),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    CircularProgressIndicator(modifier = Modifier.size(26.dp))
+                item {
+                    Row(Modifier.padding(vertical = 16.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
+                        Text("正在搜索歌词…", style = MaterialTheme.typography.bodyMedium)
+                    }
                 }
             } else if (candidates.isNotEmpty()) {
-                LazyColumn(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(max = 220.dp),
-                ) {
-                    items(candidates, key = { it.uniqueKey }) { cand ->
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable {
-                                    vm.applyManualLyricCandidate(cand) { ok ->
-                                        if (ok) onDismiss()
-                                    }
-                                }
-                                .padding(vertical = 8.dp, horizontal = 4.dp),
-                            verticalAlignment = Alignment.CenterVertically,
+                items(candidates, key = { it.uniqueKey }) { candidate ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 64.dp).clip(MaterialTheme.shapes.small)
+                            .clickable(onClickLabel = "应用歌词") {
+                                vm.applyManualLyricCandidate(candidate) { ok -> if (ok) onDismiss() }
+                            }.padding(vertical = 10.dp, horizontal = 4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        SourcePill(candidate.source)
+                        Column(Modifier.weight(1f)) {
+                            Text(candidate.name, style = MaterialTheme.typography.titleSmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                            Text(
+                                "${candidate.artist.ifBlank { "未知歌手" }} · ${candidate.formatDuration()}",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = colors.onSurfaceVariant,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        Text("应用", style = MaterialTheme.typography.labelLarge, color = colors.primary)
+                    }
+                }
+            } else if (searched) {
+                item {
+                    Text("没有匹配结果，试试其他歌名或歌手。", Modifier.padding(top = 12.dp), color = colors.onSurfaceVariant)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun LyricOffsetPanel(offsetMs: Long, onAdjust: (Long) -> Unit, onReset: () -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    val offsetText = when {
+        offsetMs > 0L -> String.format(Locale.ROOT, "提前 +%.1f s", offsetMs / 1000.0)
+        offsetMs < 0L -> String.format(Locale.ROOT, "延后 %.1f s", offsetMs / 1000.0)
+        else -> "同步 0.0 s"
+    }
+    Surface(shape = MaterialTheme.shapes.large, color = colors.surfaceContainerLow) {
+        Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text("歌词偏移 · 按曲记忆", style = MaterialTheme.typography.labelLarge)
+                    Text(offsetText, style = MaterialTheme.typography.titleLarge, color = colors.primary)
+                }
+                TextButton(onClick = onReset, enabled = offsetMs != 0L) { Text("重置") }
+            }
+            listOf(100L, 500L).forEach { step ->
+                val seconds = String.format(Locale.ROOT, "%.1f", step / 1000.0)
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    listOf(-step, step).forEach { delta ->
+                        OutlinedButton(
+                            onClick = { onAdjust(delta) },
+                            modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+                            shape = MaterialTheme.shapes.small,
+                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 8.dp),
                         ) {
-                            SourcePill(cand.source)
-                            Spacer(Modifier.width(8.dp))
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(cand.name, maxLines = 1, overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.Medium, fontSize = 14.sp)
-                                Text(
-                                    "${cand.artist.ifBlank { "未知歌手" }} · ${cand.formatDuration()}",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    maxLines = 1,
-                                )
-                            }
-                            Text("应用", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+                            Text(if (delta < 0) "延后 $seconds 秒" else "提前 $seconds 秒", textAlign = TextAlign.Center)
                         }
                     }
                 }
             }
+            Text("歌词慢了就提前，快了就延后。全屏和桌面歌词同步调整。", style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant)
         }
     }
 }
@@ -478,102 +418,75 @@ fun BackupRestorePreviewDialog(
     onConfirm: (RestoreMergeMode, Boolean) -> Unit,
     onDismiss: () -> Unit,
 ) {
+    val colors = MaterialTheme.colorScheme
     val summary = remember(payload) { payload.summarize() }
     var selectedMode by remember(payload) { mutableStateOf(RestoreMergeMode.MERGE) }
     var restoreCookies by remember(payload) { mutableStateOf(false) }
+    val overwrite = selectedMode == RestoreMergeMode.OVERWRITE
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("确认恢复备份数据") },
+        containerColor = colors.surface,
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(
-                    "来源：$sourceLabel${if (summary.appVersion.isNotBlank()) " (v${summary.appVersion})" else ""}",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                Text(
-                    "备份时间：${summary.formatExportTime()}",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                Surface(
-                    shape = RoundedCornerShape(10.dp),
-                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Column(
-                        modifier = Modifier.padding(10.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp),
-                    ) {
-                        Text("• 我喜欢的音乐：${summary.favoritesCount} 首", style = MaterialTheme.typography.bodySmall)
-                        Text("• 自建歌单：${summary.collectionsCount} 个（共 ${summary.collectionSongsCount} 首）", style = MaterialTheme.typography.bodySmall)
-                        Text("• 绑定平台歌单：${summary.boundPlaylistsCount} 个", style = MaterialTheme.typography.bodySmall)
-                        Text("• 累计听歌时长：${formatListenDuration(summary.listeningTotalSeconds)}", style = MaterialTheme.typography.bodySmall)
+            Column(
+                modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                PaceHeader("恢复备份")
+                Text("来源：$sourceLabel${if (summary.appVersion.isNotBlank()) " · v${summary.appVersion}" else ""}")
+                Text("备份时间：${summary.formatExportTime()}")
+                Surface(shape = MaterialTheme.shapes.medium, color = colors.surfaceContainerLow) {
+                    Column(Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text("喜欢 ${summary.favoritesCount} 首 · 最近播放 ${summary.recentCount} 首", style = MaterialTheme.typography.titleSmall)
+                        Text("自建歌单 ${summary.collectionsCount} 个，共 ${summary.collectionSongsCount} 首")
+                        Text("绑定平台歌单 ${summary.boundPlaylistsCount} 个")
+                        Text("累计听歌 ${formatListenDuration(summary.listeningTotalSeconds)}")
                         if (summary.lyricCustomizationsCount > 0) {
-                            Text("• 歌词偏移 / 换词记录：${summary.lyricCustomizationsCount} 条", style = MaterialTheme.typography.bodySmall)
-                        }
-                        if (summary.hasSettings) {
-                            Text("• 含偏好与音效设置", style = MaterialTheme.typography.bodySmall)
+                            Text("歌词偏移与换词记录 ${summary.lyricCustomizationsCount} 条")
                         }
                     }
                 }
-                Text("选择恢复方式", style = MaterialTheme.typography.labelLarge)
-                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text("恢复方式", style = MaterialTheme.typography.titleMedium, color = colors.onSurface)
+                Column(Modifier.selectableGroup()) {
                     RestoreMergeMode.entries.forEach { mode ->
-                        FilterChip(
-                            selected = selectedMode == mode,
-                            onClick = { selectedMode = mode },
-                            label = { Text(mode.label, fontSize = 12.sp) },
-                        )
+                        val selected = selectedMode == mode
+                        Row(
+                            modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).clip(MaterialTheme.shapes.small)
+                                .selectable(selected, role = Role.RadioButton) { selectedMode = mode }
+                                .padding(vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            RadioButton(selected = selected, onClick = null)
+                            Text(mode.label, color = if (selected) colors.primary else colors.onSurface)
+                        }
                     }
+                }
+                if (overwrite) {
+                    Text("本机的收藏、歌单与历史记录将被备份替换。", color = colors.warning)
+                }
+                if (summary.hasSettings) {
+                    Text("两种方式都会应用备份中的偏好与音效设置。")
                 }
                 if (summary.cookiesCount > 0) {
+                    HorizontalDivider()
                     Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable { restoreCookies = !restoreCookies },
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                            .toggleable(restoreCookies, role = Role.Checkbox) { restoreCookies = it },
                         verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
-                        Checkbox(checked = restoreCookies, onCheckedChange = { restoreCookies = it })
-                        Text(
-                            "同时恢复备份中的 ${summary.cookiesCount} 个平台登录 Cookie",
-                            style = MaterialTheme.typography.bodySmall,
-                        )
+                        Checkbox(checked = restoreCookies, onCheckedChange = null)
+                        Text("同时恢复 ${summary.cookiesCount} 个平台的登录 Cookie", color = colors.onSurface)
                     }
                 }
             }
         },
         confirmButton = {
-            Button(onClick = { onConfirm(selectedMode, restoreCookies) }) {
-                Text("立即恢复")
+            Button(onClick = { onConfirm(selectedMode, restoreCookies) }, modifier = Modifier.heightIn(min = 48.dp)) {
+                Text(if (overwrite) "覆盖恢复" else "立即恢复")
             }
         },
-        dismissButton = {
-            TextButton(onClick = onDismiss) { Text("取消") }
-        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } },
     )
-}
-
-@Composable
-private fun SheetSwitchRow(
-    title: String,
-    subtitle: String,
-    checked: Boolean,
-    onCheckedChange: (Boolean) -> Unit,
-) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clickable { onCheckedChange(!checked) }
-            .padding(vertical = 2.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Column(modifier = Modifier.weight(1f)) {
-            Text(title, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
-            Text(subtitle, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        }
-        Spacer(Modifier.width(8.dp))
-        Switch(checked = checked, onCheckedChange = onCheckedChange)
-    }
 }
