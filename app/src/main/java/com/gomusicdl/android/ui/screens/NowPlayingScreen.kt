@@ -8,6 +8,7 @@ import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -58,6 +59,7 @@ import androidx.compose.material.icons.automirrored.filled.PlaylistAdd
 import androidx.compose.material.icons.automirrored.filled.QueueMusic
 import androidx.compose.material.icons.filled.Repeat
 import androidx.compose.material.icons.filled.RepeatOne
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Shuffle
 import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material.icons.filled.SkipPrevious
@@ -106,8 +108,10 @@ import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
@@ -160,11 +164,33 @@ fun NowPlayingFullScreen(
     onToggleWorkout: () -> Unit,
     vm: AppViewModel,
     onClose: () -> Unit,
+    favorites: List<Song> = emptyList(),
+    recentPlayed: List<Song> = emptyList(),
+    onOpenSearch: (() -> Unit)? = null,
+    onGoDiscover: (() -> Unit)? = null,
 ) {
-    val song = state.currentSong ?: return
+    val song = state.currentSong
+    if (song == null) {
+        EmptyPlayerHomeScreen(
+            brandName = settings.effectiveAppName,
+            favorites = favorites,
+            recentPlayed = recentPlayed,
+            onClose = onClose,
+            onPlayFavorites = {
+                if (favorites.isNotEmpty()) vm.playerController.playSong(favorites.first(), favorites)
+            },
+            onPlayRecent = {
+                if (recentPlayed.isNotEmpty()) vm.playerController.playSong(recentPlayed.first(), recentPlayed)
+            },
+            onOpenSearch = onOpenSearch ?: { vm.openSearch(returnToPlayer = true) },
+            onGoDiscover = onGoDiscover ?: onClose,
+        )
+        return
+    }
     val context = LocalContext.current
     val ui by vm.ui.collectAsState()
-    val compactTitle = LocalConfiguration.current.screenWidthDp < 344 * LocalDensity.current.fontScale
+    val compactTitleThreshold = if (onOpenSearch != null) 392 else 344
+    val compactTitle = LocalConfiguration.current.screenWidthDp < compactTitleThreshold * LocalDensity.current.fontScale
     var showLyricsView by rememberSaveable { mutableStateOf(false) }
     var showSpeedDialog by remember { mutableStateOf(false) }
     var showTimerDialog by remember { mutableStateOf(false) }
@@ -467,7 +493,7 @@ fun NowPlayingFullScreen(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     IconButton(onClick = onClose) {
-                        Icon(Icons.Default.KeyboardArrowDown, contentDescription = "收起播放器", modifier = Modifier.size(30.dp))
+                        Icon(Icons.Default.KeyboardArrowDown, contentDescription = "返回发现页", modifier = Modifier.size(30.dp))
                     }
                     Column(Modifier.weight(1f).padding(end = 6.dp)) {
                         Text(
@@ -503,6 +529,11 @@ fun NowPlayingFullScreen(
                     }
                     IconButton(onClick = { vm.openSwitchSource(song) }) {
                         Icon(Icons.Default.SwapHoriz, contentDescription = "换源")
+                    }
+                    if (onOpenSearch != null) {
+                        IconButton(onClick = onOpenSearch) {
+                            Icon(Icons.Default.Search, contentDescription = "搜索音乐", modifier = Modifier.size(26.dp))
+                        }
                     }
                 }
 
@@ -1341,4 +1372,182 @@ private fun formatMs(ms: Long): String {
     val min = totalSec / 60L
     val sec = totalSec % 60L
     return String.format(Locale.ROOT, "%02d:%02d", min, sec)
+}
+
+@Composable
+private fun EmptyPlayerHomeScreen(
+    brandName: String,
+    favorites: List<Song>,
+    recentPlayed: List<Song>,
+    onClose: () -> Unit,
+    onPlayFavorites: () -> Unit,
+    onPlayRecent: () -> Unit,
+    onOpenSearch: () -> Unit,
+    onGoDiscover: () -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
+    val bgBrush = remember(colors.background, colors.primaryContainer) {
+        Brush.verticalGradient(
+            0f to colors.background,
+            .42f to colors.primaryContainer.copy(alpha = .32f),
+            1f to colors.background,
+        )
+    }
+    Surface(modifier = Modifier.fillMaxSize(), color = colors.background) {
+        Box(modifier = Modifier.fillMaxSize().background(bgBrush), contentAlignment = Alignment.TopCenter) {
+            Column(
+                modifier = Modifier
+                    .statusBarsPadding()
+                    .navigationBarsPadding()
+                    .widthIn(max = 560.dp)
+                    .fillMaxSize()
+                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    IconButton(onClick = onClose) {
+                        Icon(Icons.Default.KeyboardArrowDown, contentDescription = "进入发现页", modifier = Modifier.size(30.dp))
+                    }
+                    Row(
+                        modifier = Modifier.weight(1f).padding(horizontal = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        PaceMark()
+                        Text(
+                            text = brandName.trim().ifBlank { "Go Music" },
+                            style = MaterialTheme.typography.titleLarge,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.semantics { heading() },
+                        )
+                    }
+                    IconButton(onClick = onOpenSearch) {
+                        Icon(Icons.Default.Search, contentDescription = "搜索音乐", modifier = Modifier.size(26.dp))
+                    }
+                }
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                        .verticalScroll(rememberScrollState()),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(18.dp, Alignment.CenterVertically),
+                ) {
+                    val primaryClick = when {
+                        favorites.isNotEmpty() -> onPlayFavorites
+                        recentPlayed.isNotEmpty() -> onPlayRecent
+                        else -> onOpenSearch
+                    }
+                    Box(
+                        modifier = Modifier
+                            .size(220.dp)
+                            .clip(RoundedCornerShape(36.dp))
+                            .background(Brush.linearGradient(listOf(Pace.Ink, lerp(Pace.Ink, Pace.Track, .62f))))
+                            .clickable(role = Role.Button, onClickLabel = "开始播放", onClick = primaryClick),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Canvas(Modifier.matchParentSize()) {
+                            val center = Offset(size.width / 2f, size.height / 2f)
+                            val maxR = size.minDimension * 0.44f
+                            for (ratio in listOf(0.56f, 0.78f, 1.0f)) {
+                                drawCircle(
+                                    color = Pace.Ice.copy(alpha = 0.2f),
+                                    radius = maxR * ratio,
+                                    center = center,
+                                    style = Stroke(width = 1.5.dp.toPx()),
+                                )
+                            }
+                            drawCircle(
+                                color = Pace.Volt,
+                                radius = 4.dp.toPx(),
+                                center = Offset(center.x + maxR * 0.78f, center.y),
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .size(76.dp)
+                                .clip(CircleShape)
+                                .background(Pace.Volt),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                imageVector = if (favorites.isNotEmpty() || recentPlayed.isNotEmpty()) {
+                                    Icons.Default.PlayArrow
+                                } else {
+                                    Icons.Default.Search
+                                },
+                                contentDescription = null,
+                                tint = Pace.Ink,
+                                modifier = Modifier.size(40.dp),
+                            )
+                        }
+                    }
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Text(
+                            text = "随时开听",
+                            style = MaterialTheme.typography.headlineSmall,
+                            fontWeight = FontWeight.Bold,
+                            textAlign = TextAlign.Center,
+                        )
+                        Text(
+                            text = "点右上角搜索歌曲或粘贴链接，也可直接从收藏与榜单开播",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = colors.onSurfaceVariant,
+                            textAlign = TextAlign.Center,
+                            modifier = Modifier.padding(horizontal = 16.dp),
+                        )
+                    }
+                    Column(
+                        modifier = Modifier.fillMaxWidth(0.86f),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        if (favorites.isNotEmpty()) {
+                            Button(
+                                onClick = onPlayFavorites,
+                                modifier = Modifier.fillMaxWidth().heightIn(min = 50.dp),
+                                shape = MaterialTheme.shapes.large,
+                            ) {
+                                Icon(Icons.Default.PlayArrow, null, Modifier.size(20.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("播放我喜欢（${favorites.size} 首）")
+                            }
+                        } else if (recentPlayed.isNotEmpty()) {
+                            Button(
+                                onClick = onPlayRecent,
+                                modifier = Modifier.fillMaxWidth().heightIn(min = 50.dp),
+                                shape = MaterialTheme.shapes.large,
+                            ) {
+                                Icon(Icons.Default.PlayArrow, null, Modifier.size(20.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("继续最近播放")
+                            }
+                        }
+                        FilledTonalButton(
+                            onClick = onOpenSearch,
+                            modifier = Modifier.fillMaxWidth().heightIn(min = 50.dp),
+                            shape = MaterialTheme.shapes.large,
+                        ) {
+                            Icon(Icons.Default.Search, null, Modifier.size(20.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("搜索歌曲 / 粘贴链接")
+                        }
+                        OutlinedButton(
+                            onClick = onGoDiscover,
+                            modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                            shape = MaterialTheme.shapes.large,
+                        ) {
+                            Text("去发现榜单")
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

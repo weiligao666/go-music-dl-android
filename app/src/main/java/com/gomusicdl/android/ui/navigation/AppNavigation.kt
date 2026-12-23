@@ -10,6 +10,8 @@ enum class MainTabRoute(val id: String, val label: String) {
     SETTINGS("settings", "设置");
 
     companion object {
+        val bottomBarTabs: List<MainTabRoute> = listOf(DISCOVER, DOWNLOADS, LIBRARY, SETTINGS)
+
         fun fromId(raw: String?): MainTabRoute {
             return entries.firstOrNull { it.id.equals(raw, ignoreCase = true) } ?: SEARCH
         }
@@ -27,6 +29,7 @@ enum class BackNavigationAction {
     EXIT_DETAIL_REORDER,
     EXIT_DETAIL_SEARCH,
     CLOSE_DETAIL_PAGE,
+    CLOSE_SEARCH_PAGE,
     RETURN_TO_SEARCH_TAB,
 }
 
@@ -53,7 +56,9 @@ object AppBackStackResolver {
         detailBatchMode: Boolean = false,
         detailIsReordering: Boolean = false,
         detailSearchVisible: Boolean = false,
+        showSearchPage: Boolean = false,
         activeTab: MainTabRoute = MainTabRoute.SEARCH,
+        homeTab: MainTabRoute = MainTabRoute.SEARCH,
     ): BackNavigationAction {
         return when {
             diagnosticViewerVisible -> BackNavigationAction.CLOSE_DIAGNOSTIC_VIEWER
@@ -65,7 +70,8 @@ object AppBackStackResolver {
             hasDetailPage && detailIsReordering -> BackNavigationAction.EXIT_DETAIL_REORDER
             hasDetailPage && detailSearchVisible -> BackNavigationAction.EXIT_DETAIL_SEARCH
             hasDetailPage -> BackNavigationAction.CLOSE_DETAIL_PAGE
-            activeTab != MainTabRoute.SEARCH -> BackNavigationAction.RETURN_TO_SEARCH_TAB
+            showSearchPage -> BackNavigationAction.CLOSE_SEARCH_PAGE
+            activeTab != homeTab -> BackNavigationAction.RETURN_TO_SEARCH_TAB
             else -> BackNavigationAction.NONE
         }
     }

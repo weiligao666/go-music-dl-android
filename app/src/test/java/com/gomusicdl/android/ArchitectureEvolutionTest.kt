@@ -78,6 +78,47 @@ class ArchitectureEvolutionTest {
             ),
         )
 
+        // Detail closes before standalone search page; search page closes before tab fallback
+        assertEquals(
+            BackNavigationAction.CLOSE_DETAIL_PAGE,
+            AppBackStackResolver.resolveBackAction(
+                hasDetailPage = true,
+                showSearchPage = true,
+                activeTab = MainTabRoute.SEARCH,
+            ),
+        )
+        assertEquals(
+            BackNavigationAction.CLOSE_SEARCH_PAGE,
+            AppBackStackResolver.resolveBackAction(
+                showSearchPage = true,
+                activeTab = MainTabRoute.DISCOVER,
+            ),
+        )
+
+        // 4-tab home mode (DISCOVER as base tab): player closes to DISCOVER, non-DISCOVER tabs return to DISCOVER
+        assertEquals(
+            BackNavigationAction.CLOSE_NOW_PLAYING,
+            AppBackStackResolver.resolveBackAction(
+                showNowPlaying = true,
+                activeTab = MainTabRoute.DISCOVER,
+                homeTab = MainTabRoute.DISCOVER,
+            ),
+        )
+        assertEquals(
+            BackNavigationAction.RETURN_TO_SEARCH_TAB,
+            AppBackStackResolver.resolveBackAction(
+                activeTab = MainTabRoute.LIBRARY,
+                homeTab = MainTabRoute.DISCOVER,
+            ),
+        )
+        assertEquals(
+            BackNavigationAction.NONE,
+            AppBackStackResolver.resolveBackAction(
+                activeTab = MainTabRoute.DISCOVER,
+                homeTab = MainTabRoute.DISCOVER,
+            ),
+        )
+
         // Non-search tab returns to SEARCH before allowing system app exit
         assertEquals(
             BackNavigationAction.RETURN_TO_SEARCH_TAB,

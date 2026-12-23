@@ -74,6 +74,7 @@ fun DiscoverScreen(
     onWebLogin: (MusicSource) -> Unit,
     vm: AppViewModel,
     brandName: String = "Go Music",
+    onOpenSearch: (() -> Unit)? = null,
 ) {
     val colors = MaterialTheme.colorScheme
     val source = ui.discoverSource
@@ -185,7 +186,7 @@ fun DiscoverScreen(
         modifier = Modifier.fillMaxSize(),
     ) {
         item(key = "discover-hero", span = { GridItemSpan(maxLineSpan) }) {
-            DiscoverHero(subtitle = browseSubtitle, brandName = brandName)
+            DiscoverHero(subtitle = browseSubtitle, brandName = brandName, onSearch = onOpenSearch)
         }
         item(key = "discover-sources", span = { GridItemSpan(maxLineSpan) }) {
             LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {

@@ -22,11 +22,14 @@ import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Headphones
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -72,6 +75,7 @@ internal fun PaceMark(modifier: Modifier = Modifier, color: Color = MaterialThem
 internal fun PaceHeader(
     title: String,
     modifier: Modifier = Modifier,
+    onBack: (() -> Unit)? = null,
     trailing: (@Composable () -> Unit)? = null,
 ) {
     // Wrap the action as a unit rather than breaking the last character off a heading.
@@ -82,9 +86,15 @@ internal fun PaceHeader(
         Row(
             Modifier.heightIn(min = 48.dp).align(Alignment.CenterVertically),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            horizontalArrangement = Arrangement.spacedBy(if (onBack != null) 4.dp else 10.dp),
         ) {
-            PaceMark()
+            if (onBack != null) {
+                IconButton(onClick = onBack) {
+                    Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回")
+                }
+            } else {
+                PaceMark()
+            }
             Text(
                 text = title,
                 style = if (trailing != null && LocalDensity.current.fontScale > 1.25f) {
@@ -244,12 +254,16 @@ internal fun DiscoverHero(
     subtitle: String,
     modifier: Modifier = Modifier,
     brandName: String = "Go Music",
+    onSearch: (() -> Unit)? = null,
 ) {
     TrackPanel(
         eyebrow = brandName.trim().ifBlank { "Go Music" },
         title = "发现音乐",
         subtitle = subtitle,
         modifier = modifier,
+        actionIcon = if (onSearch != null) Icons.Default.Search else null,
+        onClickLabel = if (onSearch != null) "搜索音乐" else null,
+        onClick = onSearch,
     )
 }
 

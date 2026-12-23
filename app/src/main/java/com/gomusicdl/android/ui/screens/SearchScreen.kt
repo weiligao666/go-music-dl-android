@@ -94,6 +94,7 @@ fun SearchScreen(
     searchHistory: List<String>,
     favorites: List<Song>,
     vm: AppViewModel,
+    onBack: (() -> Unit)? = null,
 ) {
     val favKeys = remember(favorites) { favorites.map { it.uniqueKey }.toSet() }
     val colors = MaterialTheme.colorScheme
@@ -167,7 +168,7 @@ fun SearchScreen(
             LazyColumn(state = list, modifier = Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 20.dp)) {
                 item(key = "input") {
                     Column(Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
-                        PaceHeader("搜索音乐") {
+                        PaceHeader("搜索音乐", onBack = onBack) {
                             TextButton(
                                 onClick = { expandSources = !expandSources },
                                 modifier = Modifier.semantics { stateDescription = if (expandSources) "已展开" else "已收起" },

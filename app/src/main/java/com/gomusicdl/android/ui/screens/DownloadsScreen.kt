@@ -54,7 +54,6 @@ import com.gomusicdl.android.ui.components.MusicBrowseEmpty
 import com.gomusicdl.android.ui.components.PaceHeader
 import com.gomusicdl.android.ui.components.SourcePill
 import com.gomusicdl.android.ui.components.TagPill
-import com.gomusicdl.android.ui.navigation.MainTabRoute
 import com.gomusicdl.android.ui.theme.positive
 import com.gomusicdl.android.ui.theme.warning
 
@@ -109,7 +108,7 @@ fun DownloadsScreen(tasks: List<DownloadTask>, vm: AppViewModel) {
                     message = "在搜索或歌单里点下载，提前备好离线音乐。支持后台下载、断点续传和内嵌封面与歌词。",
                 ) {
                     Button(
-                        onClick = { vm.selectTab(MainTabRoute.SEARCH, closeDetail = false) },
+                        onClick = vm::openSearch,
                         modifier = Modifier.heightIn(min = 48.dp),
                     ) { Text("去搜索") }
                 }

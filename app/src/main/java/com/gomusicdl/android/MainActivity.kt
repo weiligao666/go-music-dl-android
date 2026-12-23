@@ -348,7 +348,9 @@ private fun GoMusicRoot(
         detailBatchMode = ui.detailPage?.batchMode == true,
         detailIsReordering = ui.detailPage?.isReordering == true,
         detailSearchVisible = ui.detailPage?.searchVisible == true,
+        showSearchPage = ui.showSearchPage,
         activeTab = ui.activeTab,
+        homeTab = MainTabRoute.DISCOVER,
     )
     BackHandler(enabled = backAction != BackNavigationAction.NONE) {
         vm.handleBackNavigation()
@@ -361,21 +363,25 @@ private fun GoMusicRoot(
     var workout by rememberSaveable { mutableStateOf(false) }
 
     val renderActiveTabScreen: @Composable () -> Unit = {
-        when (ui.activeTab) {
-            MainTabRoute.SEARCH -> SearchScreen(
+        if (ui.showSearchPage) {
+            SearchScreen(
                 ui = ui,
                 settings = settings,
                 playback = playback,
                 searchHistory = searchHistory,
                 favorites = favorites,
                 vm = vm,
+                onBack = vm::closeSearch,
             )
+        } else when (ui.activeTab) {
+            MainTabRoute.SEARCH,
             MainTabRoute.DISCOVER -> DiscoverScreen(
                 ui = ui,
                 cookies = cookies,
                 onWebLogin = onWebLogin,
                 vm = vm,
                 brandName = settings.effectiveAppName,
+                onOpenSearch = { vm.openSearch(returnToPlayer = false) },
             )
             MainTabRoute.DOWNLOADS -> DownloadsScreen(tasks = downloadTasks, vm = vm)
             MainTabRoute.LIBRARY -> LibraryScreen(
@@ -452,9 +458,9 @@ private fun GoMusicRoot(
                             verticalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterVertically),
                             horizontalAlignment = Alignment.CenterHorizontally,
                         ) {
-                            MainTabRoute.entries.forEach { route ->
+                            MainTabRoute.bottomBarTabs.forEach { route ->
                                 NavigationRailItem(
-                                    selected = ui.activeTab == route,
+                                    selected = !ui.showSearchPage && ui.activeTab == route,
                                     onClick = { vm.selectTab(route, closeDetail = !adaptive.useMasterDetailSplitPane) },
                                     colors = NavigationRailItemDefaults.colors(
                                         selectedIconColor = colors.onPrimary,
@@ -540,10 +546,11 @@ private fun GoMusicRoot(
                             onOpenQueue = { vm.setShowQueueSheet(true) },
                         )
                         NavigationBar(containerColor = colors.surface, tonalElevation = 0.dp) {
-                            val shortLabels = adaptive.widthDp / MainTabRoute.entries.size < 16 + 36 * LocalDensity.current.fontScale
-                            MainTabRoute.entries.forEach { route ->
+                            val bottomTabs = MainTabRoute.bottomBarTabs
+                            val shortLabels = adaptive.widthDp / bottomTabs.size < 16 + 36 * LocalDensity.current.fontScale
+                            bottomTabs.forEach { route ->
                                 NavigationBarItem(
-                                    selected = ui.activeTab == route,
+                                    selected = !ui.showSearchPage && ui.activeTab == route,
                                     onClick = { vm.selectTab(route, closeDetail = true) },
                                     colors = NavigationBarItemDefaults.colors(
                                         selectedIconColor = colors.onPrimary,
@@ -588,16 +595,20 @@ private fun GoMusicRoot(
             }
         }
 
-        // Full-Screen Now Playing overlay
-        if (ui.showNowPlaying && playback.currentSong != null) {
+        // Full-Screen Now Playing overlay (also serves as the default launch home screen)
+        if (ui.showNowPlaying) {
             NowPlayingFullScreen(
                 state = playback,
                 settings = settings,
-                isFavorite = vm.repository.isFavorite(playback.currentSong),
+                isFavorite = playback.currentSong?.let(vm.repository::isFavorite) == true,
                 workout = workout,
                 onToggleWorkout = { workout = !workout },
                 vm = vm,
                 onClose = { vm.setShowNowPlaying(false) },
+                favorites = favorites,
+                recentPlayed = recentPlayed,
+                onOpenSearch = { vm.openSearch(returnToPlayer = true) },
+                onGoDiscover = { vm.selectTab(MainTabRoute.DISCOVER) },
             )
         }
 

@@ -141,7 +141,9 @@ data class AppUpdateUiState(
 )
 
 data class MainUiState(
-    val activeTab: MainTabRoute = MainTabRoute.SEARCH,
+    val activeTab: MainTabRoute = MainTabRoute.DISCOVER,
+    val showSearchPage: Boolean = false,
+    val searchReturnToPlayer: Boolean = false,
     val query: String = "",
     val searchTab: SearchTab = SearchTab.SONG,
     val isSearching: Boolean = false,
@@ -264,7 +266,11 @@ class AppViewModel(
     }
 
     private fun buildInitialUiState(): MainUiState {
-        val restoredTab = MainTabRoute.fromId(savedStateHandle[AppBackStackResolver.KEY_ACTIVE_TAB])
+        val rawTab = savedStateHandle.get<String>(AppBackStackResolver.KEY_ACTIVE_TAB)
+        val restoredTab = rawTab
+            ?.let { MainTabRoute.fromId(it) }
+            ?.takeIf { it in MainTabRoute.bottomBarTabs }
+            ?: MainTabRoute.DISCOVER
         val restoredQuery = savedStateHandle.get<String>(AppBackStackResolver.KEY_SEARCH_QUERY).orEmpty()
         val restoredSearchTab = savedStateHandle.get<String>(AppBackStackResolver.KEY_SEARCH_TAB)
             ?.let { raw -> SearchTab.entries.firstOrNull { it.name == raw } }
@@ -275,9 +281,12 @@ class AppViewModel(
         val restoredDiscoverSub = savedStateHandle.get<String>(AppBackStackResolver.KEY_DISCOVER_SUBTAB)
             ?.let { raw -> DiscoverSubTab.entries.firstOrNull { it.name == raw } }
             ?: DiscoverSubTab.TOPLISTS
+        val startOnPlayer = rawTab == null &&
+            savedStateHandle.get<String>(AppBackStackResolver.KEY_DETAIL_KIND).isNullOrBlank()
 
         return MainUiState(
             activeTab = restoredTab,
+            showNowPlaying = startOnPlayer,
             query = restoredQuery,
             searchTab = restoredSearchTab,
             discoverSource = restoredDiscoverSrc,
@@ -315,13 +324,49 @@ class AppViewModel(
         }
     }
 
+    fun openSearch(returnToPlayer: Boolean = false) {
+        if (_ui.value.detailPage != null) {
+            closeDetailPage()
+        }
+        _ui.update {
+            it.copy(
+                showSearchPage = true,
+                showNowPlaying = false,
+                searchReturnToPlayer = returnToPlayer,
+            )
+        }
+    }
+
+    fun closeSearch() {
+        _ui.update {
+            val backToPlayer = it.searchReturnToPlayer
+            it.copy(
+                showSearchPage = false,
+                searchReturnToPlayer = false,
+                showNowPlaying = if (backToPlayer) true else it.showNowPlaying,
+                batchMode = false,
+                selectedSongKeys = emptySet(),
+            )
+        }
+    }
+
     fun selectTab(tab: MainTabRoute, closeDetail: Boolean = true) {
+        val targetTab = tab.takeIf { it in MainTabRoute.bottomBarTabs } ?: MainTabRoute.DISCOVER
         if (closeDetail && _ui.value.detailPage != null) {
             closeDetailPage()
         }
-        savedStateHandle[AppBackStackResolver.KEY_ACTIVE_TAB] = tab.id
-        _ui.update { it.copy(activeTab = tab) }
-        when (tab) {
+        savedStateHandle[AppBackStackResolver.KEY_ACTIVE_TAB] = targetTab.id
+        _ui.update {
+            it.copy(
+                activeTab = targetTab,
+                showSearchPage = false,
+                searchReturnToPlayer = false,
+                showNowPlaying = false,
+                batchMode = false,
+                selectedSongKeys = emptySet(),
+            )
+        }
+        when (targetTab) {
             MainTabRoute.DISCOVER -> if (!discoverLoadedOnce) {
                 discoverLoadedOnce = true
                 val latest = _ui.value
@@ -351,7 +396,9 @@ class AppViewModel(
             detailBatchMode = detail?.batchMode == true,
             detailIsReordering = detail?.isReordering == true,
             detailSearchVisible = detail?.searchVisible == true,
+            showSearchPage = st.showSearchPage,
             activeTab = st.activeTab,
+            homeTab = MainTabRoute.DISCOVER,
         )
     }
 
@@ -393,8 +440,12 @@ class AppViewModel(
                 closeDetailPage()
                 true
             }
+            BackNavigationAction.CLOSE_SEARCH_PAGE -> {
+                closeSearch()
+                true
+            }
             BackNavigationAction.RETURN_TO_SEARCH_TAB -> {
-                selectTab(MainTabRoute.SEARCH, closeDetail = false)
+                selectTab(MainTabRoute.DISCOVER, closeDetail = false)
                 true
             }
             BackNavigationAction.NONE -> false
@@ -640,6 +691,7 @@ class AppViewModel(
     fun handleIncomingShareText(sharedText: String) {
         val cleaned = sharedText.trim()
         if (cleaned.isEmpty()) return
+        openSearch()
         _ui.update { it.copy(query = cleaned) }
         performSearch(cleaned)
     }
