@@ -137,6 +137,7 @@ import com.gomusicdl.android.model.AppSettings
 import com.gomusicdl.android.model.AudioQuality
 import com.gomusicdl.android.model.LyricLine
 import com.gomusicdl.android.model.LyricSecondaryMode
+import com.gomusicdl.android.model.MusicSource
 import com.gomusicdl.android.model.PlayMode
 import com.gomusicdl.android.model.Song
 import com.gomusicdl.android.player.PlaybackUiState
@@ -616,9 +617,13 @@ private fun PlayerStage(
 ) {
     val song = state.currentSong ?: return
     val colors = MaterialTheme.colorScheme
+    val isPodcast = song.source == MusicSource.PODCAST.id
     val hasTranslation = remember(state.lyrics) { state.lyrics.lines.any { it.translation.isNotBlank() } }
     val hasRomaji = remember(state.lyrics) { state.lyrics.lines.any { it.romaji.isNotBlank() } }
     val hasWords = remember(state.lyrics) { state.lyrics.lines.any { it.words.isNotEmpty() } }
+    val effectiveSecondaryMode = remember(settings.lyricSecondaryMode, hasTranslation, hasRomaji) {
+        resolveEffectiveSecondaryMode(settings.lyricSecondaryMode, hasTranslation, hasRomaji)
+    }
     val activeIdx = state.lyrics.activeLineIndex(state.effectiveLyricPositionMs)
     Column(modifier, horizontalAlignment = Alignment.CenterHorizontally) {
         Row(
@@ -634,12 +639,12 @@ private fun PlayerStage(
             )
             if (hasTranslation || hasRomaji) {
                 FilterChip(
-                    selected = settings.lyricSecondaryMode != LyricSecondaryMode.OFF,
+                    selected = effectiveSecondaryMode != LyricSecondaryMode.OFF,
                     onClick = {
-                        val mode = settings.lyricSecondaryMode.next(hasTranslation, hasRomaji)
+                        val mode = effectiveSecondaryMode.next(hasTranslation, hasRomaji)
                         vm.updateSettings { it.copy(lyricSecondaryMode = mode) }
                     },
-                    label = { Text(settings.lyricSecondaryMode.shortLabel) },
+                    label = { Text(effectiveSecondaryMode.shortLabel) },
                     shape = CircleShape,
                 )
             }
@@ -669,15 +674,25 @@ private fun PlayerStage(
             ) {
                 if (state.lyrics.isEmpty) {
                     Column(
-                        modifier = Modifier.verticalScroll(rememberScrollState()),
+                        modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()),
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterVertically),
                     ) {
-                        Text("暂无歌词", color = colors.onSurfaceVariant)
-                        OutlinedButton(onClick = onTools) { Text("手动搜词匹配") }
+                        if (state.isLoadingLyrics) {
+                            CircularProgressIndicator(modifier = Modifier.size(26.dp), strokeWidth = 2.5.dp)
+                            Text(
+                                if (isPodcast) "正在加载英文原文与中文翻译…" else "正在加载歌词…",
+                                color = colors.onSurfaceVariant,
+                            )
+                        } else {
+                            Text(if (isPodcast) "暂无本集英文字幕" else "暂无歌词", color = colors.onSurfaceVariant)
+                            if (!isPodcast) {
+                                OutlinedButton(onClick = onTools) { Text("手动搜词匹配") }
+                            }
+                        }
                     }
                 } else {
-                    SyncedLyrics(state, settings, activeIdx, vm.playerController)
+                    SyncedLyrics(state, settings, effectiveSecondaryMode, activeIdx, vm.playerController)
                 }
             }
         } else {
@@ -701,24 +716,48 @@ private fun PlayerStage(
                         cornerRadius = 28,
                     )
                 }
-                val line = state.lyrics.lines.getOrNull(activeIdx)
+                val displayIdx = if (activeIdx >= 0) activeIdx else 0
+                val line = state.lyrics.lines.getOrNull(displayIdx)
                 if (line == null) {
-                    Text("轻触封面查看同步歌词", style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+                    Text(
+                        text = when {
+                            state.isLoadingLyrics && isPodcast -> "正在加载英文原文与中文翻译…"
+                            state.isLoadingLyrics -> "正在加载同步歌词…"
+                            else -> "轻触封面查看同步歌词"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.onSurfaceVariant,
+                    )
                 } else {
                     KaraokeLyricLine(
                         line, state.effectiveLyricPositionMs, true, settings.lyricFontSizeSp,
                         activeColor = colors.primary, inactiveColor = colors.onSurfaceVariant, maxLines = 2,
                     )
-                    val secondary = when (settings.lyricSecondaryMode) {
+                    val secondary = when (effectiveSecondaryMode) {
                         LyricSecondaryMode.OFF -> false
                         LyricSecondaryMode.TRANSLATION -> line.translation.isNotBlank()
                         LyricSecondaryMode.ROMAJI -> line.romaji.isNotBlank()
                         LyricSecondaryMode.BOTH -> line.translation.isNotBlank() || line.romaji.isNotBlank()
                     }
                     if (secondary) {
-                        SecondaryLyricLines(line, settings.lyricSecondaryMode, (settings.lyricFontSizeSp - 5).coerceAtLeast(12), true, true)
+                        SecondaryLyricLines(
+                            line = line,
+                            mode = effectiveSecondaryMode,
+                            fontSizeSp = (settings.lyricFontSizeSp - 4).coerceAtLeast(13),
+                            isActive = true,
+                            compactMaxLines = 2,
+                        )
+                    } else if (state.isLoadingLyrics && effectiveSecondaryMode != LyricSecondaryMode.OFF) {
+                        Spacer(Modifier.height(2.dp))
+                        Text(
+                            "正在生成中文翻译…",
+                            fontSize = (settings.lyricFontSizeSp - 4).coerceAtLeast(12).sp,
+                            color = colors.onSurfaceVariant,
+                            textAlign = TextAlign.Center,
+                            maxLines = 1,
+                        )
                     } else {
-                        state.lyrics.lines.getOrNull(activeIdx + 1)?.text?.takeIf { it.isNotBlank() }?.let {
+                        state.lyrics.lines.getOrNull(displayIdx + 1)?.text?.takeIf { it.isNotBlank() }?.let {
                             Text(
                                 it, fontSize = (settings.lyricFontSizeSp - 4).coerceAtLeast(12).sp,
                                 color = colors.onSurfaceVariant, textAlign = TextAlign.Center,
@@ -733,8 +772,25 @@ private fun PlayerStage(
     }
 }
 
+internal fun resolveEffectiveSecondaryMode(
+    savedMode: LyricSecondaryMode,
+    hasTranslation: Boolean,
+    hasRomaji: Boolean,
+): LyricSecondaryMode = when (savedMode) {
+    LyricSecondaryMode.OFF -> LyricSecondaryMode.OFF
+    LyricSecondaryMode.ROMAJI -> if (!hasRomaji && hasTranslation) LyricSecondaryMode.TRANSLATION else LyricSecondaryMode.ROMAJI
+    LyricSecondaryMode.TRANSLATION -> if (!hasTranslation && hasRomaji) LyricSecondaryMode.ROMAJI else LyricSecondaryMode.TRANSLATION
+    LyricSecondaryMode.BOTH -> LyricSecondaryMode.BOTH
+}
+
 @Composable
-private fun SyncedLyrics(state: PlaybackUiState, settings: AppSettings, activeIdx: Int, player: PlayerController) {
+private fun SyncedLyrics(
+    state: PlaybackUiState,
+    settings: AppSettings,
+    effectiveSecondaryMode: LyricSecondaryMode,
+    activeIdx: Int,
+    player: PlayerController,
+) {
     val songKey = state.currentSong?.uniqueKey ?: return
     val lyricListState = rememberLazyListState()
     val isLyricListDragged by lyricListState.interactionSource.collectIsDraggedAsState()
@@ -812,10 +868,10 @@ private fun SyncedLyrics(state: PlaybackUiState, settings: AppSettings, activeId
                     )
                     SecondaryLyricLines(
                         line = line,
-                        mode = settings.lyricSecondaryMode,
+                        mode = effectiveSecondaryMode,
                         fontSizeSp = (settings.lyricFontSizeSp - 4).coerceAtLeast(12),
                         isActive = active,
-                        singleLineCompact = false,
+                        compactMaxLines = Int.MAX_VALUE,
                     )
                 }
             }
@@ -1137,11 +1193,10 @@ private fun SecondaryLyricLines(
     mode: LyricSecondaryMode,
     fontSizeSp: Int,
     isActive: Boolean,
-    singleLineCompact: Boolean,
+    compactMaxLines: Int = Int.MAX_VALUE,
 ) {
     val showRoma = (mode == LyricSecondaryMode.ROMAJI || mode == LyricSecondaryMode.BOTH) && line.romaji.isNotBlank()
     val showTrans = (mode == LyricSecondaryMode.TRANSLATION || mode == LyricSecondaryMode.BOTH) && line.translation.isNotBlank()
-    // Graceful fallback: if user selected ROMAJI on a song that only has translation, keep clean; only show what's selected
     if (showRoma) {
         Spacer(Modifier.height(2.dp))
         Text(
@@ -1150,7 +1205,7 @@ private fun SecondaryLyricLines(
             lineHeight = (fontSizeSp * 1.35f).sp,
             color = if (isActive) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurfaceVariant,
             textAlign = TextAlign.Center,
-            maxLines = if (singleLineCompact) 1 else Int.MAX_VALUE,
+            maxLines = compactMaxLines,
             overflow = TextOverflow.Ellipsis,
         )
     }
@@ -1162,7 +1217,7 @@ private fun SecondaryLyricLines(
             lineHeight = (fontSizeSp * 1.38f).sp,
             color = if (isActive) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.onSurfaceVariant,
             textAlign = TextAlign.Center,
-            maxLines = if (singleLineCompact) 1 else Int.MAX_VALUE,
+            maxLines = compactMaxLines,
             overflow = TextOverflow.Ellipsis,
         )
     }

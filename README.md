@@ -1,4 +1,4 @@
-# Go Music Android (v1.8.2)
+# Go Music Android (v1.8.3)
 
 基于 Windows 桌面端 `music-dl-desktop.exe`（`go-music-dl v1.0.15` + `music-lib`）核心协议与功能架构，使用 **Kotlin + Jetpack Compose + Material 3 + Media3 (ExoPlayer)** 原生构建的 Android 手机端多平台音乐搜索、试听与下载软件。
 
@@ -7,6 +7,12 @@
 - **Gradle Release 输出路径**：`app/build/outputs/apk/release/app-release.apk`
 - **升级**：延用 v1.1.0 起的 Release 签名，可覆盖安装；v1.0.0 Debug 的签名不同。
 - **图标未刷新**：小米／澎湃 OS 覆盖安装或切换图标后，桌面可能需 2～5 秒刷新；首次从 v1.5.0/v1.5.1 升级到双入口别名架构时，若原桌面图标消失，从应用抽屉/桌尾重新拖出即可。
+
+## v1.8.3 英文播客双语歌词（英译中）与秒开加载优化
+- **歌词区自动显示「英文原文 + 中文翻译」**：新增 `BilingualLyricTranslator`（Google dict-chrome-ex / clients5 多通道并发 + 国内直连 `m.youdao.com` 兜底），对英文播客及无原生译文的英文歌曲自动生成简体中文翻译，支持内存与本地磁盘双层缓存（二次播放 `0ms` 秒出）；离线下载的 `.lrc` 与内嵌歌词标签同步写入中英双语。
+- **两阶段渐进式展示与播放页修复**：冷启动歌词延迟从 `1200ms` 缩短至 `120ms`，首阶段立即上屏英文原文，次阶段无缝补齐中文翻译；修复 `00:00` / 前奏阶段封面下歌词位空白与曾切换「音（罗马音）」后隐藏中文翻译的问题，封面页译文放宽为双行展示。
+- **播客文稿清洗与 CDATA 补全**：修复内嵌 `<![CDATA[...]]>` 被 HTML 标签正则误删的问题，消除慢速 RSS 复查拖死 `getLyrics()` 超时丢弃已有文稿的问题，支持 VOA 网页正文自动提取并按单句切分、过滤推广引导与赞助广告语。
+- **播客列表与音频起播全面提速**：接入 **Apple Podcasts Episodes JSON 直查快路**（`350~650ms` 返回最新 35 期）+ **RSS 流式前缀截断读取**（读满最新单集或 `280KB` 即断开，避免下载 15MB 整包）+ **2 小时磁盘缓存**与进入「发现 → 英文播客」后台预热；剥离 `podtrac.com`、`swap.fm`、`adbarker.com`、`pdst.fm` 等易卡死追踪跳转直连音频 CDN，禁止播客触发无效跨源换源，流媒体起播缓冲降至 `600ms`、连接超时收敛至 `8s`，并将不可达 BBC 源替换为实测秒开的 *Thinking in English*、*Easy Stories in English*、*Spotlight English*、*Simple English News Daily*。
 
 ## v1.8.2 新增英文播客听力模式（预置精选 + Apple Podcasts + RSS 订阅 + 字幕转歌词）
 - **预置 22 个精选英文听力播客**：在 **发现 → 英文播客** 中内置 5 大听力分类（精听入门 / 日常口语 / 演讲与故事 / 国际新闻 / 科技极客），收录 *All Ears English*、*NPR Up First*、*TED Talks Daily*、*BBC 6 Minute English*、*VOA Learning English*、*Luke's English Podcast*、*NPR Planet Money*、*Hidden Brain*、*Hard Fork*、*Syntax*、*Huberman Lab* 等精选节目，免登录即点即听、支持离线下载与倍速续播。

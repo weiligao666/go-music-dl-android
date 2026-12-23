@@ -1,8 +1,14 @@
 package com.gomusicdl.android
 
+import com.gomusicdl.android.engine.BilingualLyricTranslator
 import com.gomusicdl.android.engine.LyricParser
 import com.gomusicdl.android.engine.PodcastProvider
+import com.gomusicdl.android.model.LyricLine
+import com.gomusicdl.android.model.LyricSecondaryMode
 import com.gomusicdl.android.model.MusicSource
+import com.gomusicdl.android.model.ParsedLyrics
+import com.gomusicdl.android.ui.screens.resolveEffectiveSecondaryMode
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -168,5 +174,114 @@ class PodcastFeaturesTest {
         assertTrue(PodcastProvider.looksLikePodcastUrl("https://podcasts.files.bbci.co.uk/p02pc9tn.rss"))
         assertTrue(PodcastProvider.looksLikePodcastUrl("https://podcasts.apple.com/gb/podcast/ted-talks-daily/id160904630"))
         assertFalse(PodcastProvider.looksLikePodcastUrl("https://music.163.com/#/song?id=123456"))
+    }
+
+    @Test
+    fun unwrapPodcastTrackingUrl_stripsNestedTrackersToDirectCdn() {
+        assertEquals(
+            "https://api.spreaker.com/download/episode/77201470/23_12_2026greenmp3.mp3",
+            PodcastProvider.unwrapPodcastTrackingUrl(
+                "https://dts.podtrac.com/redirect.mp3/op3.dev/e/adbarker.com/stream/K1GF85x8/api.spreaker.com/download/episode/77201470/23_12_2026greenmp3.mp3"
+            ),
+        )
+        assertEquals(
+            "https://npr.simplecastaudio.com/d52bee4a/episodes/default.mp3",
+            PodcastProvider.unwrapPodcastTrackingUrl(
+                "https://prfx.byspotify.com/e/play.podtrac.com/npr-510318/npr.simplecastaudio.com/d52bee4a/episodes/default.mp3"
+            ),
+        )
+        assertEquals(
+            "https://nyt.simplecastaudio.com/3e43d072/audio/128/default.mp3",
+            PodcastProvider.unwrapPodcastTrackingUrl(
+                "https://dts.podtrac.com/redirect.mp3/pdst.fm/e/pfx.vpixl.com/6qj4J/pscrb.fm/rss/p/nyt.simplecastaudio.com/3e43d072/audio/128/default.mp3"
+            ),
+        )
+        assertEquals(
+            "https://traffic.megaphone.fm/ALLE6519748774.mp3",
+            PodcastProvider.unwrapPodcastTrackingUrl("https://traffic.megaphone.fm/ALLE6519748774.mp3"),
+        )
+    }
+
+    @Test
+    fun bilingualLyricTranslator_detectsEnglishAndPopulatesChineseTranslations() = runBlocking {
+        val englishLyrics = ParsedLyrics(
+            lines = listOf(
+                LyricLine(0L, 4_000L, "Welcome to today's English listening episode."),
+                LyricLine(4_000L, 9_000L, "Running while listening helps build natural fluency."),
+            )
+        )
+        assertTrue(BilingualLyricTranslator.needsChineseTranslation(englishLyrics.lines))
+
+        val chineseLyrics = ParsedLyrics(
+            lines = listOf(
+                LyricLine(0L, 4_000L, "其实我的执着依然执着"),
+                LyricLine(4_000L, 8_000L, "与你无关泪自行吸收"),
+            )
+        )
+        assertFalse(BilingualLyricTranslator.needsChineseTranslation(chineseLyrics.lines))
+
+        val translated = BilingualLyricTranslator.ensureChineseTranslation(
+            lyrics = englishLyrics,
+            cacheId = "unit_test_bilingual_1",
+            translator = { list ->
+                listOf("欢迎收听今天的英语听力节目。", "边跑步边听有助于培养自然语感。").take(list.size)
+            },
+        )
+        assertEquals("欢迎收听今天的英语听力节目。", translated.lines[0].translation)
+        assertEquals("边跑步边听有助于培养自然语感。", translated.lines[1].translation)
+        assertFalse(BilingualLyricTranslator.needsChineseTranslation(translated.lines))
+        assertTrue(translated.rawLrc.contains("[00:00.00]Welcome to today's English listening episode."))
+        assertTrue(translated.rawLrc.contains("[00:00.00]欢迎收听今天的英语听力节目。"))
+
+        // Verify Google & Youdao response parsers preserve exact 1-to-1 line alignment
+        val googleJson = """[[["欢迎收听播客。\n","Welcome.\n",null,null,3],["开始练习吧。","Let's practice.",null,null,3]],null,"en"]"""
+        assertEquals(
+            listOf("欢迎收听播客。", "开始练习吧。"),
+            BilingualLyricTranslator.parseGoogleSingleResponse(googleJson, 2),
+        )
+        val youdaoHtml = """<html><body><ul id="translateResult"><li>[1] 欢迎收听播客。 【2】 开始练习吧。</li></ul></body></html>"""
+        assertEquals(
+            listOf("欢迎收听播客。", "开始练习吧。"),
+            BilingualLyricTranslator.parseYoudaoMarkedHtml(youdaoHtml, 2),
+        )
+    }
+
+    @Test
+    fun cdataAndBoilerplateCleaning_preservesEnglishScriptAndSplitsSentences() {
+        val rawNotes = """
+            <![CDATA[<p>Today we explore why consistency beats intensity when learning English. You only need fifteen minutes a day during your morning run!</p>
+            <p>Learn more about your ad choices. Visit megaphone.fm/adchoices</p>
+            <p>https://example.com/sponsor-link</p>]]>
+        """.trimIndent()
+        val parsed = LyricParser.parsePlainTextAsLyrics(rawNotes, durationSec = 40)
+        assertEquals(2, parsed.lines.size)
+        assertEquals("Today we explore why consistency beats intensity when learning English.", parsed.lines[0].text)
+        assertEquals("You only need fifteen minutes a day during your morning run!", parsed.lines[1].text)
+        assertEquals(0L, parsed.lines[0].startMs)
+    }
+
+    @Test
+    fun voaArticleExtractorAndSecondaryModeFallback_workAsExpected() {
+        val html = """
+            <div class="wsw">
+              <p>The Brooklyn Bridge connects Manhattan and Brooklyn across the East River in New York City.</p>
+              <p>Millions of commuters and runners cross the historic bridge every single year.</p>
+              <p>Words in This Story</p>
+              <p>commuter - n. a person who travels some distance to work on a regular basis</p>
+            </div>
+        """.trimIndent()
+        val extracted = PodcastProvider.extractVoaArticleParagraphs(html)
+        assertTrue(extracted.contains("Brooklyn Bridge connects Manhattan"))
+        assertTrue(extracted.contains("Millions of commuters and runners"))
+        assertFalse(extracted.contains("Words in This Story"))
+
+        assertEquals(
+            LyricSecondaryMode.TRANSLATION,
+            resolveEffectiveSecondaryMode(LyricSecondaryMode.ROMAJI, hasTranslation = true, hasRomaji = false),
+        )
+        assertEquals(
+            LyricSecondaryMode.OFF,
+            resolveEffectiveSecondaryMode(LyricSecondaryMode.OFF, hasTranslation = true, hasRomaji = false),
+        )
     }
 }

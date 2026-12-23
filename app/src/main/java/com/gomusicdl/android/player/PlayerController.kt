@@ -21,6 +21,7 @@ import com.gomusicdl.android.data.AppRepository
 import com.gomusicdl.android.data.LocalAudioMatch
 import com.gomusicdl.android.data.LocalMusicScanner
 import com.gomusicdl.android.data.OfflinePlaybackMatcher
+import com.gomusicdl.android.engine.BilingualLyricTranslator
 import com.gomusicdl.android.engine.CryptoUtils
 import com.gomusicdl.android.engine.HeartRecommendations
 import com.gomusicdl.android.engine.HttpClientFactory
@@ -29,6 +30,7 @@ import com.gomusicdl.android.engine.heartTrackKey
 import com.gomusicdl.android.model.AudioQuality
 import com.gomusicdl.android.model.DownloadTask
 import com.gomusicdl.android.model.ListeningSessionClock
+import com.gomusicdl.android.model.MusicSource
 import com.gomusicdl.android.model.ParsedLyrics
 import com.gomusicdl.android.model.PlayMode
 import com.gomusicdl.android.model.ResolvedStream
@@ -74,6 +76,7 @@ data class PlaybackUiState(
     val playMode: PlayMode = PlayMode.ORDER,
     val playbackSpeed: Float = 1.0f,
     val lyrics: ParsedLyrics = ParsedLyrics(),
+    val isLoadingLyrics: Boolean = false,
     val lyricOffsetMs: Long = 0L,
     val hasCustomLyricOverride: Boolean = false,
     val isPlayingOfflineLocal: Boolean = false,
@@ -246,16 +249,17 @@ class PlayerController(
                 durationMs = current.duration * 1000L,
                 playMode = savedMode,
                 playbackSpeed = saved.playbackSpeed,
+                isLoadingLyrics = true,
                 lyricOffsetMs = repository.getLyricOffsetMs(current.uniqueKey),
                 hasCustomLyricOverride = repository.getLyricOverride(current.uniqueKey) != null,
                 isPlayingOfflineLocal = current.isLocal,
             )
-            // Defer cold-start online lyric fetch slightly so launch UI & MediaController bind finish first.
+            // Start lyric + bilingual translation loading right away so the home player shows lyrics immediately.
             if (current.isLocal) {
                 loadLyrics(current)
             } else {
                 lyricJob = scope.launch {
-                    delay(1_200L)
+                    delay(120L)
                     if (_state.value.currentSong?.uniqueKey == current.uniqueKey && _state.value.lyrics.isEmpty) {
                         loadLyrics(current)
                     }
@@ -369,6 +373,7 @@ class PlayerController(
                             positionMs = mc.currentPosition.coerceAtLeast(0L),
                             durationMs = mc.duration.takeIf { it > 0L } ?: (next.song.duration * 1000L),
                             lyrics = ParsedLyrics(),
+                            isLoadingLyrics = true,
                             lyricOffsetMs = nextOffset,
                             hasCustomLyricOverride = nextHasOverride,
                             isPlayingOfflineLocal = next.localMatch != null || next.song.isLocal,
@@ -792,7 +797,7 @@ class PlayerController(
                     aggregator.resolveStream(
                         song = candidate,
                         quality = quality,
-                        allowCrossSourceFallback = settings.autoSwitchSource,
+                        allowCrossSourceFallback = settings.autoSwitchSource && candidate.source != MusicSource.PODCAST.id,
                     )
                 }.getOrNull()
             }
@@ -924,6 +929,7 @@ class PlayerController(
                 positionMs = startPositionMs.coerceAtLeast(0L),
                 durationMs = song.duration * 1000L,
                 lyrics = if (it.currentSong?.uniqueKey == song.uniqueKey) it.lyrics else ParsedLyrics(),
+                isLoadingLyrics = !(it.currentSong?.uniqueKey == song.uniqueKey && !it.lyrics.isEmpty),
                 lyricOffsetMs = savedOffset,
                 hasCustomLyricOverride = hasOverride,
                 isPlayingOfflineLocal = song.isLocal,
@@ -1023,6 +1029,7 @@ class PlayerController(
                 positionMs = 0L,
                 durationMs = 0L,
                 lyrics = ParsedLyrics(),
+                isLoadingLyrics = false,
             )
         }
         persistPlaybackStateAsync()
@@ -1095,7 +1102,7 @@ class PlayerController(
                 aggregator.resolveStream(
                     song = song,
                     quality = quality,
-                    allowCrossSourceFallback = settings.autoSwitchSource,
+                    allowCrossSourceFallback = settings.autoSwitchSource && song.source != MusicSource.PODCAST.id,
                     forceRefresh = refresh,
                 )
             }
@@ -1313,6 +1320,11 @@ class PlayerController(
     private fun loadLyrics(song: Song, localMatch: LocalAudioMatch? = activeLocalMatch) {
         lyricJob?.cancel()
         lyricJob = scope.launch {
+            _state.update {
+                if (it.currentSong?.uniqueKey == song.uniqueKey && it.lyrics.isEmpty) {
+                    it.copy(isLoadingLyrics = true)
+                } else it
+            }
             val override = repository.getLyricOverride(song.uniqueKey)
             val transport = NetworkQualityPolicy.detectTransport(context)
             val parsed = when {
@@ -1322,12 +1334,33 @@ class PlayerController(
                 }
                 else -> readLocalOrOnlineLyrics(song, localMatch, transport)
             }
+            val shouldTranslate = transport != NetworkTransport.OFFLINE &&
+                BilingualLyricTranslator.needsChineseTranslation(parsed.lines)
+
+            // Stage 1: publish original lyrics immediately so English sentences appear with zero wait
             if (_state.value.currentSong?.uniqueKey == song.uniqueKey) {
                 _state.update {
                     it.copy(
                         lyrics = parsed,
+                        isLoadingLyrics = shouldTranslate,
                         hasCustomLyricOverride = override != null,
                     )
+                }
+            }
+
+            // Stage 2: populate Chinese translations asynchronously for English podcasts & single-language English songs
+            if (shouldTranslate) {
+                val bilingual = BilingualLyricTranslator.ensureChineseTranslation(
+                    lyrics = parsed,
+                    cacheId = song.uniqueKey,
+                )
+                if (_state.value.currentSong?.uniqueKey == song.uniqueKey) {
+                    _state.update {
+                        it.copy(
+                            lyrics = bilingual,
+                            isLoadingLyrics = false,
+                        )
+                    }
                 }
             }
         }
@@ -1389,13 +1422,19 @@ class PlayerController(
 
     suspend fun applyManualLyricCandidate(candidate: Song): Boolean {
         val current = _state.value.currentSong ?: return false
-        val fetched = aggregator.getLyricsExact(candidate)
-        if (fetched.isEmpty) return false
+        val rawFetched = aggregator.getLyricsExact(candidate)
+        if (rawFetched.isEmpty) return false
+        val fetched = if (BilingualLyricTranslator.needsChineseTranslation(rawFetched.lines)) {
+            BilingualLyricTranslator.ensureChineseTranslation(rawFetched, cacheId = candidate.uniqueKey)
+        } else {
+            rawFetched
+        }
         repository.setLyricOverride(current.uniqueKey, candidate)
         if (_state.value.currentSong?.uniqueKey == current.uniqueKey) {
             _state.update {
                 it.copy(
                     lyrics = fetched,
+                    isLoadingLyrics = false,
                     hasCustomLyricOverride = true,
                     statusNotice = "已更换歌词：${candidate.name} (${candidate.sourceEnum().shortName})",
                 )

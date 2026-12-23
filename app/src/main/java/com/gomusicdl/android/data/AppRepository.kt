@@ -874,8 +874,17 @@ class AppRepository(private val context: Context) {
     @Synchronized
     fun savePlaybackState(state: SavedPlaybackState) {
         val safePos = state.positionMs.coerceAtLeast(0L)
+        val compactQueue = state.queue.take(300).mapIndexed { idx, s ->
+            val notes = s.extra["shownotes"]
+            val limit = if (idx == state.currentIndex) 2_400 else 480
+            if (notes != null && notes.length > limit) {
+                s.copy(extra = s.extra + ("shownotes" to notes.take(limit)))
+            } else {
+                s
+            }
+        }
         val normalized = state.copy(
-            queue = state.queue.take(300),
+            queue = compactQueue,
             positionMs = safePos,
         )
         cachedPlaybackState = normalized

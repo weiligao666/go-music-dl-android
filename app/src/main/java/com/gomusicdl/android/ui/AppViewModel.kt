@@ -754,6 +754,9 @@ class AppViewModel(
             )
         }
         viewModelScope.launch {
+            if (source == MusicSource.PODCAST) {
+                launch(Dispatchers.IO) { aggregator.prewarmPodcasts(4) }
+            }
             when (subTab) {
                 DiscoverSubTab.TOPLISTS -> {
                     val lists = aggregator.getTopLists(source.id)
@@ -1121,6 +1124,11 @@ class AppViewModel(
 
     fun openPlaylistOrAlbum(playlist: Playlist) {
         val reqId = ++detailRequestSeq
+        if (playlist.source == MusicSource.PODCAST.id) {
+            val itunesId = playlist.extra[com.gomusicdl.android.engine.PodcastProvider.EXTRA_ITUNES_ID].orEmpty()
+            val feedUrl = playlist.extra[com.gomusicdl.android.engine.PodcastProvider.EXTRA_FEED_URL].orEmpty().ifBlank { playlist.id }
+            com.gomusicdl.android.engine.PodcastProvider.rememberItunesFeedMapping(itunesId, feedUrl)
+        }
         _ui.update {
             it.copy(
                 detailPage = DetailPageState(

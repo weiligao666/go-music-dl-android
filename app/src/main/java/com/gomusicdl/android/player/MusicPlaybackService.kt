@@ -607,8 +607,10 @@ class MusicPlaybackService : MediaLibraryService() {
     override fun onCreate() {
         super.onCreate()
 
-        // Per-URL isolated header injection (eliminates cross-platform header leakage on fast skips)
-        val headerClient = HttpClientFactory.downloadClient.newBuilder()
+        // Per-URL isolated header injection + responsive streaming timeouts (avoids 20s+ hangs on stalled CDNs)
+        val headerClient = HttpClientFactory.client.newBuilder()
+            .connectTimeout(8, java.util.concurrent.TimeUnit.SECONDS)
+            .readTimeout(16, java.util.concurrent.TimeUnit.SECONDS)
             .addInterceptor(Interceptor { chain ->
                 val orig = chain.request()
                 val b = orig.newBuilder()
@@ -641,10 +643,10 @@ class MusicPlaybackService : MediaLibraryService() {
 
         val loadControl = DefaultLoadControl.Builder()
             .setBufferDurationsMs(
-                /* minBufferMs = */ 20_000,
+                /* minBufferMs = */ 18_000,
                 /* maxBufferMs = */ 55_000,
-                /* bufferForPlaybackMs = */ 1_000,
-                /* bufferForPlaybackAfterRebufferMs = */ 2_000,
+                /* bufferForPlaybackMs = */ 600,
+                /* bufferForPlaybackAfterRebufferMs = */ 1_500,
             )
             .setPrioritizeTimeOverSizeThresholds(true)
             .build()

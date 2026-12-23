@@ -308,13 +308,14 @@ class MusicAggregator(
         if (song.isLocal && song.localUri.isNotBlank()) {
             return@withContext song to ResolvedStream(url = song.localUri, ext = song.ext.ifBlank { "mp3" }, bitrate = song.bitrate)
         }
-        val cacheKey = "${song.uniqueKey}|${quality.value}|$allowCrossSourceFallback"
+        val primarySrc = MusicSource.fromId(song.source)
+        val effectiveFallback = allowCrossSourceFallback && primarySrc != MusicSource.PODCAST
+        val cacheKey = "${song.uniqueKey}|${quality.value}|$effectiveFallback"
         if (forceRefresh) {
             streamResolveCache.invalidate(cacheKey)
         } else {
             streamResolveCache.get(cacheKey)?.let { return@withContext it }
         }
-        val primarySrc = MusicSource.fromId(song.source)
         val primaryStream = if (primarySrc != null) {
             callGuarded(
                 source = primarySrc,
@@ -333,7 +334,7 @@ class MusicAggregator(
             cacheResolvedStreamIfEligible(cacheKey, pair)
             return@withContext pair
         }
-        if (allowCrossSourceFallback) {
+        if (effectiveFallback) {
             val alt = findCrossSourceMatch(song, quality)
             if (alt != null) {
                 cacheResolvedStreamIfEligible(cacheKey, alt)
@@ -585,6 +586,10 @@ class MusicAggregator(
                 prov.getAlbumDetail(albumId)
             }
         }
+
+    suspend fun prewarmPodcasts(count: Int = 4) = withContext(Dispatchers.IO) {
+        (providers[MusicSource.PODCAST] as? PodcastProvider)?.prewarmTopCurated(count)
+    }
 
     suspend fun getTopLists(sourceId: String): List<TopList> = withContext(Dispatchers.IO) {
         val src = MusicSource.fromId(sourceId) ?: return@withContext emptyList()
@@ -1007,9 +1012,9 @@ class MusicAggregator(
 
     companion object {
         const val SEARCH_PROVIDER_TIMEOUT_MS = 4_800L
-        const val FALLBACK_SEARCH_TIMEOUT_MS = 4_000L
-        const val RESOLVE_PROVIDER_TIMEOUT_MS = 8_000L
-        const val DETAIL_PROVIDER_TIMEOUT_MS = 10_000L
+        const val FALLBACK_SEARCH_TIMEOUT_MS = 3_400L
+        const val RESOLVE_PROVIDER_TIMEOUT_MS = 6_000L
+        const val DETAIL_PROVIDER_TIMEOUT_MS = 12_000L
         const val SEARCH_CACHE_TTL_MS = 45_000L
         const val STREAM_CACHE_TTL_MS = 120_000L
         private const val PROGRESSIVE_EMIT_INTERVAL_MS = 120L

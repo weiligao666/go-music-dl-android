@@ -25,9 +25,17 @@ object LyricParser {
         "(?m)^\\s*[\\[\\(]?(?:(\\d{1,2}):)?(\\d{1,2}):(\\d{2})[\\]\\)]?\\s*[-–—:|]?\\s*(.+)$"
     )
     private val VTT_VOICE_TAG_RE = Regex("<v\\s+([^>]+)>", RegexOption.IGNORE_CASE)
+    private val CDATA_BLOCK_RE = Regex("(?s)<!\\[CDATA\\[(.*?)]]>")
     private val HTML_TAG_RE = Regex("<[^>]+>")
     private val HTML_BREAK_RE = Regex("(?i)<(?:br\\s*/?|/p|/div|/li|/h[1-6]|tr)>")
     private val HTML_NUMERIC_ENTITY_RE = Regex("&#(x?[0-9a-fA-F]+);")
+    private val BARE_URL_RE = Regex("https?://\\S+", RegexOption.IGNORE_CASE)
+    private val PODCAST_BOILERPLATE_RE = Regex(
+        "(?i)(learn more about your ad choices|learn more about sponsor message|hosted on acast|hosted by simplecast|" +
+            "megaphone\\.fm/adchoices|podcastchoices\\.com|privacy policy at|visit our website|follow us on|" +
+            "subscribe to our|support the show|patreon\\.com|buymeacoffee\\.com|for transcript and|check out our sponsor|" +
+            "take our free [a-z -]*quiz|try our other podcasts|sign up for our newsletter|leave us a review|click here to)"
+    )
 
     private fun parseLrcTimeMs(minStr: String, secStr: String, fracStr: String): Long {
         val m = minStr.toLongOrNull() ?: 0L
@@ -419,7 +427,10 @@ object LyricParser {
 
     internal fun cleanTranscriptHtml(raw: String): String {
         if (raw.isBlank()) return ""
-        val withSpeaker = VTT_VOICE_TAG_RE.replace(raw) { m ->
+        val unwrappedCdata = CDATA_BLOCK_RE.replace(raw) { it.groupValues[1] }
+            .replace("<![CDATA[", "")
+            .replace("]]>", "")
+        val withSpeaker = VTT_VOICE_TAG_RE.replace(unwrappedCdata) { m ->
             val speaker = m.groupValues[1].trim()
             if (speaker.isNotEmpty()) "$speaker: " else ""
         }
@@ -433,6 +444,7 @@ object LyricParser {
             .replace("&quot;", "\"")
             .replace("&apos;", "'")
             .replace("&#39;", "'")
+            .replace("&#x27;", "'")
         return HTML_NUMERIC_ENTITY_RE.replace(decoded) { m ->
             val token = m.groupValues[1]
             val cp = if (token.startsWith("x", ignoreCase = true)) {
@@ -531,8 +543,9 @@ object LyricParser {
     }
 
     /**
-     * Turns episode show notes / plain transcript into readable [ParsedLyrics].
-     * Uses embedded timestamps (e.g. `01:25 Topic`) when present, otherwise evenly spaces sentences/paragraphs.
+     * Turns episode show notes / plain transcript into readable sentence-level [ParsedLyrics].
+     * Uses embedded timestamps (e.g. `01:25 Topic`) when the notes are primarily a chapter outline,
+     * otherwise splits English paragraphs into natural single-sentence lines weighted by length.
      */
     fun parsePlainTextAsLyrics(raw: String, durationSec: Int = 0): ParsedLyrics {
         val cleaned = cleanTranscriptHtml(raw)
@@ -548,39 +561,77 @@ object LyricParser {
             val sec = m.groupValues[3].toLongOrNull() ?: continue
             if (min > 59 && h == 0L) continue
             if (sec > 59) continue
-            val body = m.groupValues[4].trim()
+            val body = BARE_URL_RE.replace(m.groupValues[4], "").replace(Regex("\\s+"), " ").trim()
             if (body.isEmpty()) continue
             val ms = (h * 3600L + min * 60L + sec) * 1000L
             timed.add(LyricLine(startMs = ms, endMs = 0L, text = body))
         }
-        if (timed.size >= 2) {
+        val nonTimestampChars = SHOWNOTE_TIME_RE.replace(cleaned, "").trim().length
+        if (timed.size >= 5 || (timed.size >= 2 && nonTimestampChars < 240)) {
             val finalized = inferLineEnds(timed)
             return ParsedLyrics(lines = finalized, rawLrc = exportStandardLrc(finalized))
         }
 
         val chunks = mutableListOf<String>()
         for (rawLine in cleaned.lines()) {
-            val line = rawLine.replace(Regex("\\s+"), " ").trim()
-            if (line.isEmpty()) continue
-            if (line.length <= 120) {
-                chunks.add(line)
-            } else {
-                // Split long English paragraphs into readable sentence chunks
-                val sentences = line.split(Regex("(?<=[.!?。！？])\\s+"))
-                for (sentence in sentences) {
-                    val s = sentence.trim()
-                    if (s.isNotEmpty()) chunks.add(s)
-                }
-            }
-            if (chunks.size >= 200) break
-        }
-        if (chunks.isEmpty()) return ParsedLyrics()
+            val withoutUrls = BARE_URL_RE.replace(rawLine, "")
+                .replace(Regex("\\(\\s*\\)|\\[\\s*]"), "")
+                .replace(Regex("\\s+"), " ")
+                .trim()
+            if (withoutUrls.length < 3) continue
+            if (PODCAST_BOILERPLATE_RE.containsMatchIn(withoutUrls)) continue
 
-        val totalMs = if (durationSec > 0) durationSec * 1000L else chunks.size * 5_000L
-        val stepMs = (totalMs / chunks.size).coerceIn(2_500L, 12_000L)
+            val sentences = withoutUrls.split(Regex("(?<=[.!?。！？])\\s+"))
+            for (sentence in sentences) {
+                val s = sentence.trim()
+                if (s.isEmpty() || PODCAST_BOILERPLATE_RE.containsMatchIn(s)) continue
+                if (s.length <= 115) {
+                    chunks.add(s)
+                } else {
+                    val clauses = s.split(Regex("(?<=[,;—–:])\\s+"))
+                    val buf = StringBuilder()
+                    for (clause in clauses) {
+                        val c = clause.trim()
+                        if (c.isEmpty()) continue
+                        if (buf.isNotEmpty() && buf.length + 1 + c.length > 105) {
+                            chunks.add(buf.toString())
+                            buf.setLength(0)
+                        }
+                        if (buf.isNotEmpty()) buf.append(' ')
+                        buf.append(c)
+                    }
+                    if (buf.isNotEmpty()) chunks.add(buf.toString())
+                }
+                if (chunks.size >= 160) break
+            }
+            if (chunks.size >= 160) break
+        }
+        if (chunks.isEmpty()) {
+            if (timed.isNotEmpty()) {
+                val finalized = inferLineEnds(timed)
+                return ParsedLyrics(lines = finalized, rawLrc = exportStandardLrc(finalized))
+            }
+            return ParsedLyrics()
+        }
+
+        val weights = chunks.map { it.length.coerceIn(14, 140).toLong() }
+        val totalWeight = weights.sum().coerceAtLeast(1L)
+        val totalMs = if (durationSec > 0) {
+            (durationSec * 1000L).coerceAtLeast(chunks.size * 2_200L)
+        } else {
+            chunks.sumOf { (it.length * 75L).coerceIn(2_800L, 9_000L) }
+        }
+        val maxSpanMs = maxOf(18_000L, (totalMs / chunks.size.coerceAtLeast(1)) + 8_000L)
+        var cursorMs = 0L
         val lines = chunks.mapIndexed { idx, chunk ->
-            val start = idx * stepMs
-            LyricLine(startMs = start, endMs = start + stepMs, text = chunk)
+            val start = cursorMs
+            val span = if (idx == chunks.lastIndex) {
+                (totalMs - cursorMs).coerceAtLeast(2_000L)
+            } else {
+                ((totalMs * weights[idx]) / totalWeight).coerceIn(2_000L, maxSpanMs)
+            }
+            cursorMs += span
+            LyricLine(startMs = start, endMs = start + span, text = chunk)
         }
         return ParsedLyrics(lines = lines, rawLrc = exportStandardLrc(lines))
     }

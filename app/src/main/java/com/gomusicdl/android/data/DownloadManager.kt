@@ -658,7 +658,15 @@ class DownloadManager(
             var lrcText = ""
             if (settings.exportLyricsLrc || settings.embedMetadata) {
                 runCatching {
-                    val lyrics = aggregator.getLyrics(actualSong)
+                    val rawLyrics = aggregator.getLyrics(actualSong)
+                    val lyrics = if (com.gomusicdl.android.engine.BilingualLyricTranslator.needsChineseTranslation(rawLyrics.lines)) {
+                        com.gomusicdl.android.engine.BilingualLyricTranslator.ensureChineseTranslation(
+                            lyrics = rawLyrics,
+                            cacheId = actualSong.uniqueKey,
+                        )
+                    } else {
+                        rawLyrics
+                    }
                     if (!lyrics.isEmpty) {
                         lrcText = LyricParser.exportStandardLrc(lyrics.lines, song.name, song.artist, song.album)
                     }

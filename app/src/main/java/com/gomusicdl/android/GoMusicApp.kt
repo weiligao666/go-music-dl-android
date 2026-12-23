@@ -6,7 +6,9 @@ import com.gomusicdl.android.data.DiagnosticLogger
 import com.gomusicdl.android.data.DownloadManager
 import com.gomusicdl.android.di.AppContainer
 import com.gomusicdl.android.di.DefaultAppContainer
+import com.gomusicdl.android.engine.BilingualLyricTranslator
 import com.gomusicdl.android.engine.MusicAggregator
+import com.gomusicdl.android.engine.PodcastProvider
 import com.gomusicdl.android.player.PlayerController
 
 class GoMusicApp : Application() {
@@ -23,6 +25,8 @@ class GoMusicApp : Application() {
         super.onCreate()
         instance = this
         DiagnosticLogger.init(this)
+        BilingualLyricTranslator.initDiskCache(cacheDir)
+        PodcastProvider.initDiskCache(cacheDir)
         container = DefaultAppContainer(this)
     }
 
