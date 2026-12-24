@@ -326,8 +326,17 @@ fun SettingsScreen(
                     Text("一键套系（图标 + 启动动图）", style = MaterialTheme.typography.labelLarge)
                     SettingsActions {
                         AppearancePresetBundleCard(
-                            title = "猫耳少女",
+                            title = "电蓝声波",
                             subtitle = "默认套系",
+                            previewRes = R.drawable.ic_preview_wave,
+                            selected = settings.appIconPreset == AppIconPreset.WAVE &&
+                                settings.splashCoverMode == SplashCoverMode.WAVE,
+                            onClick = { vm.selectAppearanceBundle(AppIconPreset.WAVE) },
+                            modifier = Modifier.weight(1f),
+                        )
+                        AppearancePresetBundleCard(
+                            title = "猫耳少女",
+                            subtitle = "经典二次元",
                             previewRes = R.drawable.ic_preview_girl,
                             selected = settings.appIconPreset == AppIconPreset.GIRL &&
                                 settings.splashCoverMode == SplashCoverMode.GIRL,
@@ -356,6 +365,7 @@ fun SettingsScreen(
                             AppIconPreset.entries.forEach { preset ->
                                 val selected = settings.appIconPreset == preset
                                 val previewRes = when (preset) {
+                                    AppIconPreset.WAVE -> R.drawable.ic_preview_wave
                                     AppIconPreset.GIRL -> R.drawable.ic_preview_girl
                                     AppIconPreset.BOY -> R.drawable.ic_preview_boy
                                     AppIconPreset.CLASSIC -> R.drawable.ic_preview_classic

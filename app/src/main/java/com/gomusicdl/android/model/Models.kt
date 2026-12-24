@@ -489,22 +489,24 @@ enum class ThemeMode(val value: String, val label: String) {
 }
 
 enum class AppIconPreset(val value: String, val label: String, val aliasClassName: String) {
+    WAVE("wave", "电蓝声波", "com.gomusicdl.android.LauncherWave"),
     GIRL("girl", "猫耳少女", "com.gomusicdl.android.LauncherGirl"),
     BOY("boy", "猫耳少年", "com.gomusicdl.android.LauncherBoy"),
     CLASSIC("classic", "经典耳机", "com.gomusicdl.android.LauncherClassic");
 
     companion object {
-        fun fromValue(v: String?): AppIconPreset = entries.firstOrNull { it.value == v } ?: GIRL
+        fun fromValue(v: String?): AppIconPreset = entries.firstOrNull { it.value == v } ?: WAVE
     }
 }
 
 enum class SplashCoverMode(val value: String, val label: String) {
+    WAVE("wave", "电蓝声波"),
     GIRL("girl", "猫耳少女"),
     BOY("boy", "猫耳少年"),
     CUSTOM("custom", "相册自选");
 
     companion object {
-        fun fromValue(v: String?): SplashCoverMode = entries.firstOrNull { it.value == v } ?: GIRL
+        fun fromValue(v: String?): SplashCoverMode = entries.firstOrNull { it.value == v } ?: WAVE
     }
 }
 
@@ -689,8 +691,8 @@ data class AppSettings(
     val smoothFadeEnabled: Boolean = true,
     val crossfadeDurationSec: Int = 0,
     val themeMode: ThemeMode = ThemeMode.SYSTEM,
-    val appIconPreset: AppIconPreset = AppIconPreset.GIRL,
-    val splashCoverMode: SplashCoverMode = SplashCoverMode.GIRL,
+    val appIconPreset: AppIconPreset = AppIconPreset.WAVE,
+    val splashCoverMode: SplashCoverMode = SplashCoverMode.WAVE,
     val customSplashPath: String = "",
     val customAppName: String = "",
     val webDav: WebDavConfig = WebDavConfig(),

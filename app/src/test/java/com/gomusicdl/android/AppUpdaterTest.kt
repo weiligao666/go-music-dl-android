@@ -98,7 +98,7 @@ class AppUpdaterTest {
         assertNotNull(abs)
         assertEquals("1.6.6", abs?.versionName)
         assertEquals(
-            "https://github.com/weiligao666/go-music-dl-android/releases/download/v1.6.6/go-music-dl-android.apk",
+            "https://github.com/weiligao666/go-music-dl-android/releases/download/v1.6.6/go-music-android.apk",
             abs?.apkDownloadUrl,
         )
 

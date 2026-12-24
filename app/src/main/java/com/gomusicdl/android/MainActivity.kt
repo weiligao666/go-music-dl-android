@@ -213,6 +213,7 @@ class MainActivity : ComponentActivity() {
                                 onFinished = { splashVisible = false },
                                 coverMode = settings.splashCoverMode,
                                 customSplashPath = settings.customSplashPath,
+                                appName = settings.effectiveAppName,
                             )
                         }
                     }

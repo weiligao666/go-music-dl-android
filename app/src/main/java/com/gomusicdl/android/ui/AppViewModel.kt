@@ -203,7 +203,7 @@ data class MainUiState(
     val overlayAllowed: Boolean = false,
     val notificationsAllowed: Boolean = false,
     val ignoringBatteryOptimizations: Boolean = false,
-    val activeLauncherIcon: AppIconPreset = AppIconPreset.GIRL,
+    val activeLauncherIcon: AppIconPreset = AppIconPreset.WAVE,
     val updateState: AppUpdateUiState = AppUpdateUiState(),
     val diagnosticSummary: DiagnosticSummary = DiagnosticSummary(),
     val diagnosticViewerVisible: Boolean = false,
@@ -2204,6 +2204,7 @@ class AppViewModel(
 
     fun selectAppearanceBundle(preset: AppIconPreset) {
         val splashMode = when (preset) {
+            AppIconPreset.WAVE -> SplashCoverMode.WAVE
             AppIconPreset.GIRL -> SplashCoverMode.GIRL
             AppIconPreset.BOY -> SplashCoverMode.BOY
             AppIconPreset.CLASSIC -> repository.settings.value.splashCoverMode
@@ -2273,7 +2274,8 @@ class AppViewModel(
                 AppAppearanceManager.clearCustomSplash(app)
             }
             val fallback = when (repository.settings.value.appIconPreset) {
-                AppIconPreset.GIRL, AppIconPreset.CLASSIC -> SplashCoverMode.GIRL
+                AppIconPreset.WAVE, AppIconPreset.CLASSIC -> SplashCoverMode.WAVE
+                AppIconPreset.GIRL -> SplashCoverMode.GIRL
                 AppIconPreset.BOY -> SplashCoverMode.BOY
             }
             repository.updateSettings {

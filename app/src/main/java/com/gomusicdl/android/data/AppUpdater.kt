@@ -77,7 +77,7 @@ object AppUpdater {
 
     const val REPO_OWNER = "weiligao666"
     const val REPO_NAME = "go-music-dl-android"
-    const val DEFAULT_APK_ASSET_NAME = "go-music-dl-android.apk"
+    const val DEFAULT_APK_ASSET_NAME = "go-music-android.apk"
     const val RELEASES_PAGE_URL = "https://github.com/$REPO_OWNER/$REPO_NAME/releases"
     const val LATEST_API_URL = "https://api.github.com/repos/$REPO_OWNER/$REPO_NAME/releases/latest"
     const val LATEST_WEB_URL = "https://github.com/$REPO_OWNER/$REPO_NAME/releases/latest"
@@ -341,7 +341,7 @@ object AppUpdater {
 
     fun targetApkFile(context: Context, release: ReleaseUpdateInfo): File {
         val safeTag = release.versionName.replace(Regex("[^0-9A-Za-z._-]"), "_").ifBlank { "latest" }
-        return File(updateDir(context), "go-music-dl-android-v$safeTag.apk")
+        return File(updateDir(context), "go-music-android-v$safeTag.apk")
     }
 
     /**

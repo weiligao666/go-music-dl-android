@@ -54,7 +54,8 @@ object AppAppearanceManager {
     }
 
     fun iconResForPreset(preset: AppIconPreset): Int = when (preset) {
-        AppIconPreset.GIRL -> R.mipmap.ic_launcher
+        AppIconPreset.WAVE -> R.mipmap.ic_launcher
+        AppIconPreset.GIRL -> R.mipmap.ic_launcher_girl
         AppIconPreset.BOY -> R.mipmap.ic_launcher_boy
         AppIconPreset.CLASSIC -> R.mipmap.ic_launcher_classic
     }
@@ -121,12 +122,12 @@ object AppAppearanceManager {
         return when (pm.getComponentEnabledSetting(component)) {
             PackageManager.COMPONENT_ENABLED_STATE_ENABLED -> true
             PackageManager.COMPONENT_ENABLED_STATE_DISABLED -> false
-            else -> preset == AppIconPreset.GIRL
+            else -> preset == AppIconPreset.WAVE
         }
     }
 
     fun activeLauncherIcon(context: Context): AppIconPreset {
-        return AppIconPreset.entries.firstOrNull { isAliasEnabled(context, it) } ?: AppIconPreset.GIRL
+        return AppIconPreset.entries.firstOrNull { isAliasEnabled(context, it) } ?: AppIconPreset.WAVE
     }
 
     /**
@@ -165,7 +166,7 @@ object AppAppearanceManager {
             if (customSplashPath.isNotBlank() && File(customSplashPath).let { it.exists() && it.length() > 0L }) {
                 return SplashCoverMode.CUSTOM
             }
-            return SplashCoverMode.GIRL
+            return SplashCoverMode.WAVE
         }
         return mode
     }

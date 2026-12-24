@@ -23,5 +23,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "GoMusicDL"
+rootProject.name = "go-music-android"
 include(":app")

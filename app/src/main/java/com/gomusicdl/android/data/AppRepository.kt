@@ -220,8 +220,8 @@ class AppRepository(private val context: Context) {
             smoothFadeEnabled = prefs.getBoolean("smooth_fade_enabled", true),
             crossfadeDurationSec = prefs.getInt("crossfade_duration_sec", 0).coerceIn(0, 10),
             themeMode = ThemeMode.fromValue(prefs.getString("theme_mode", "system")),
-            appIconPreset = AppIconPreset.fromValue(prefs.getString("app_icon_preset", "girl")),
-            splashCoverMode = SplashCoverMode.fromValue(prefs.getString("splash_cover_mode", "girl")),
+            appIconPreset = AppIconPreset.fromValue(prefs.getString("app_icon_preset", AppIconPreset.WAVE.value)),
+            splashCoverMode = SplashCoverMode.fromValue(prefs.getString("splash_cover_mode", SplashCoverMode.WAVE.value)),
             customSplashPath = prefs.getString("custom_splash_path", "").orEmpty(),
             customAppName = prefs.getString("custom_app_name", "").orEmpty(),
             webDav = WebDavConfig(
@@ -1093,7 +1093,7 @@ class AppRepository(private val context: Context) {
             put("crossfadeDurationSec", s.crossfadeDurationSec)
             put("themeMode", s.themeMode.value)
             put("appIconPreset", s.appIconPreset.value)
-            put("splashCoverMode", if (s.splashCoverMode == SplashCoverMode.CUSTOM) SplashCoverMode.GIRL.value else s.splashCoverMode.value)
+            put("splashCoverMode", if (s.splashCoverMode == SplashCoverMode.CUSTOM) SplashCoverMode.WAVE.value else s.splashCoverMode.value)
             put("customAppName", s.customAppName)
             put("selectedSearchSources", JSONArray(s.selectedSearchSources.toList()))
             val davObj = JSONObject()

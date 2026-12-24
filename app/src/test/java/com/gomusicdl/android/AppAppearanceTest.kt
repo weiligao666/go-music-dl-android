@@ -12,24 +12,27 @@ class AppAppearanceTest {
 
     @Test
     fun parsesPresetsAndFallsBackSafely() {
+        assertEquals(AppIconPreset.WAVE, AppIconPreset.fromValue("wave"))
         assertEquals(AppIconPreset.GIRL, AppIconPreset.fromValue("girl"))
         assertEquals(AppIconPreset.BOY, AppIconPreset.fromValue("boy"))
         assertEquals(AppIconPreset.CLASSIC, AppIconPreset.fromValue("classic"))
-        assertEquals(AppIconPreset.GIRL, AppIconPreset.fromValue("unknown"))
-        assertEquals(AppIconPreset.GIRL, AppIconPreset.fromValue(null))
+        assertEquals(AppIconPreset.WAVE, AppIconPreset.fromValue("unknown"))
+        assertEquals(AppIconPreset.WAVE, AppIconPreset.fromValue(null))
 
+        assertEquals(SplashCoverMode.WAVE, SplashCoverMode.fromValue("wave"))
         assertEquals(SplashCoverMode.GIRL, SplashCoverMode.fromValue("girl"))
         assertEquals(SplashCoverMode.BOY, SplashCoverMode.fromValue("boy"))
         assertEquals(SplashCoverMode.CUSTOM, SplashCoverMode.fromValue("custom"))
-        assertEquals(SplashCoverMode.GIRL, SplashCoverMode.fromValue(""))
+        assertEquals(SplashCoverMode.WAVE, SplashCoverMode.fromValue(""))
     }
 
     @Test
     fun resolvesEffectiveSplashModeWhenCustomFileMissingOrPresent() {
+        assertEquals(SplashCoverMode.WAVE, AppAppearanceManager.resolveEffectiveSplashMode(SplashCoverMode.WAVE, ""))
         assertEquals(SplashCoverMode.GIRL, AppAppearanceManager.resolveEffectiveSplashMode(SplashCoverMode.GIRL, ""))
         assertEquals(SplashCoverMode.BOY, AppAppearanceManager.resolveEffectiveSplashMode(SplashCoverMode.BOY, ""))
         assertEquals(
-            SplashCoverMode.GIRL,
+            SplashCoverMode.WAVE,
             AppAppearanceManager.resolveEffectiveSplashMode(SplashCoverMode.CUSTOM, "/nonexistent/custom.webp"),
         )
 
