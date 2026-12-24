@@ -212,8 +212,13 @@ class SodaProvider(initialCookie: String = "") : MusicProvider {
                     ?: piObj?.optJSONArray("play_info_list")
                 var best: ResolvedStream? = null
                 playList?.forEachObject { item ->
-                    val u = item.firstStr("MainPlayUrl", "main_play_url", "BackupPlayUrl", "backup_play_url")
-                    if (u.isEmpty()) return@forEachObject
+                    val mainU = item.firstStr("MainPlayUrl", "main_play_url")
+                    val backupU = item.firstStr("BackupPlayUrl", "backup_play_url")
+                    val u = mainU.ifEmpty { backupU }
+                    if (!u.startsWith("http")) return@forEachObject
+                    val backups = if (mainU.startsWith("http") && backupU.startsWith("http") && backupU != mainU) {
+                        listOf(backupU)
+                    } else emptyList()
                     val br = item.optInt("Bitrate").takeIf { it > 0 } ?: item.optInt("bitrate")
                     val auth = item.firstStr("PlayAuth", "play_auth")
                     val fmt = item.firstStr("Format", "format").lowercase().ifEmpty { inferExtFromUrl(u, "m4a") }
@@ -223,6 +228,7 @@ class SodaProvider(initialCookie: String = "") : MusicProvider {
                         bitrate = if (br > 10000) br / 1000 else br,
                         size = item.optLong("Size").takeIf { it > 0 } ?: item.optLong("size"),
                         headers = mapOf("User-Agent" to HttpClientFactory.UA_CHROME),
+                        backupUrls = backups,
                         encryptedMode = if (auth.isNotEmpty()) "soda_cenc" else "",
                         decryptKey = auth,
                     )
@@ -297,10 +303,10 @@ class SodaProvider(initialCookie: String = "") : MusicProvider {
             for (k in list.keys()) {
                 val item = list.optJSONObject(k) ?: continue
                 val mainB64 = item.str("main_url")
-                val u = if (mainB64.startsWith("http")) mainB64 else runCatching {
-                    String(CryptoUtils.base64Decode(mainB64), Charsets.UTF_8)
-                }.getOrDefault("")
+                val u = decodeSodaUrl(mainB64)
                 if (!u.startsWith("http")) continue
+                val backupU = decodeSodaUrl(item.str("backup_url_1"))
+                val backups = if (backupU.startsWith("http") && backupU != u) listOf(backupU) else emptyList()
                 val br = item.optInt("bitrate")
                 val auth = item.str("spade_a")
                 val cand = ResolvedStream(
@@ -309,6 +315,7 @@ class SodaProvider(initialCookie: String = "") : MusicProvider {
                     bitrate = if (br > 10000) br / 1000 else br,
                     size = item.optLong("size"),
                     headers = mapOf("User-Agent" to HttpClientFactory.UA_CHROME),
+                    backupUrls = backups,
                     encryptedMode = if (auth.isNotEmpty()) "soda_cenc" else "",
                     decryptKey = auth,
                 )
@@ -318,6 +325,14 @@ class SodaProvider(initialCookie: String = "") : MusicProvider {
         } catch (_: Exception) {
             null
         }
+    }
+
+    private fun decodeSodaUrl(raw: String): String {
+        val t = raw.trim()
+        if (t.isEmpty()) return ""
+        return if (t.startsWith("http")) t else runCatching {
+            String(CryptoUtils.base64Decode(t), Charsets.UTF_8)
+        }.getOrDefault("")
     }
 
     override fun getLyrics(song: Song): ParsedLyrics {
@@ -571,20 +586,41 @@ class FivesingProvider(initialCookie: String = "") : MusicProvider {
         val url = "http://mobileapi.5sing.kugou.com/song/getSongUrl?songid=$songId&songtype=$songType"
         val data = parseJsonObjectOrNull(HttpClientFactory.getString(url, headers = headers()))
             ?.optJSONObject("data") ?: return null
-        val sq = data.firstStr("squrl", "squrl_backup")
-        val hq = data.firstStr("hqurl", "hqurl_backup")
-        val lq = data.firstStr("lqurl", "lqurl_backup")
-        val (picked, br) = when (quality) {
-            AudioQuality.LOW, AudioQuality.STANDARD -> (lq.ifEmpty { hq }.ifEmpty { sq }) to 128
-            AudioQuality.HIGHER -> (hq.ifEmpty { lq }.ifEmpty { sq }) to 192
+        return buildFivesingStream(data, quality)
+    }
+
+    internal fun buildFivesingStream(data: JSONObject, quality: AudioQuality): ResolvedStream? {
+        val sqUrls = listOf(data.str("squrl"), data.str("squrl_backup")).filter { it.startsWith("http") }.distinct()
+        val hqUrls = listOf(data.str("hqurl"), data.str("hqurl_backup")).filter { it.startsWith("http") }.distinct()
+        val lqUrls = listOf(data.str("lqurl"), data.str("lqurl_backup")).filter { it.startsWith("http") }.distinct()
+        val (tierUrls, defaultBr) = when (quality) {
+            AudioQuality.LOW, AudioQuality.STANDARD -> when {
+                lqUrls.isNotEmpty() -> lqUrls to 128
+                hqUrls.isNotEmpty() -> hqUrls to 192
+                else -> sqUrls to 320
+            }
+            AudioQuality.HIGHER -> when {
+                hqUrls.isNotEmpty() -> hqUrls to 192
+                lqUrls.isNotEmpty() -> lqUrls to 128
+                else -> sqUrls to 320
+            }
             else -> when {
-                sq.isNotEmpty() -> sq to 320
-                hq.isNotEmpty() -> hq to 192
-                else -> lq to 128
+                sqUrls.isNotEmpty() -> sqUrls to 320
+                hqUrls.isNotEmpty() -> hqUrls to 192
+                else -> lqUrls to 128
             }
         }
-        if (picked.isEmpty()) return null
-        return ResolvedStream(url = picked, ext = inferExtFromUrl(picked, "mp3"), bitrate = br)
+        val primary = tierUrls.firstOrNull() ?: return null
+        val ext = inferExtFromUrl(primary, "mp3")
+        val realBr = if (ext in setOf("flac", "wav", "ape")) 900 else defaultBr
+        val backups = (tierUrls.drop(1) + hqUrls + lqUrls).filter { it != primary }.distinct()
+        return ResolvedStream(
+            url = primary,
+            ext = ext,
+            bitrate = realBr,
+            headers = headers(),
+            backupUrls = backups,
+        )
     }
 
     override fun getLyrics(song: Song): ParsedLyrics {
@@ -719,6 +755,7 @@ class QianqianProvider(initialCookie: String = "") : MusicProvider {
             AudioQuality.STANDARD -> listOf("128", "64")
             else -> listOf("3000", "320", "128", "64")
         }
+        var previewFallback: ResolvedStream? = null
         for (rate in rates) {
             try {
                 val resp = signedGet("/v1/song/tracklink", linkedMapOf("TSID" to tsid, "rate" to rate))
@@ -726,21 +763,26 @@ class QianqianProvider(initialCookie: String = "") : MusicProvider {
                 val mainPath = data.str("path")
                 val trailPath = data.optJSONObject("trail_audio_info")?.str("path").orEmpty()
                 val path = mainPath.ifEmpty { trailPath }
-                if (path.startsWith("http")) {
-                    val fmt = data.str("format").lowercase().ifEmpty { inferExtFromUrl(path, "mp3") }
-                    return ResolvedStream(
-                        url = path,
-                        ext = fmt,
-                        bitrate = rate.toIntOrNull()?.coerceAtMost(1500) ?: 128,
-                        size = data.optLong("size"),
-                        headers = headers(),
-                        isPreview = mainPath.isEmpty() && trailPath.isNotEmpty(),
-                    )
-                }
+                if (!path.startsWith("http")) continue
+                val isTrail = mainPath.isEmpty() && trailPath.isNotEmpty()
+                val fmt = data.str("format").lowercase().ifEmpty { inferExtFromUrl(path, "mp3") }
+                val actualRate = data.optInt("rate").takeIf { it > 0 }
+                    ?: rate.toIntOrNull()?.coerceAtMost(1500)
+                    ?: 128
+                val candidate = ResolvedStream(
+                    url = path,
+                    ext = fmt,
+                    bitrate = if (fmt == "flac" && actualRate < 700) 900 else actualRate.coerceAtMost(2000),
+                    size = data.optLong("size"),
+                    headers = headers(),
+                    isPreview = isTrail,
+                )
+                if (!isTrail) return candidate
+                if (previewFallback == null) previewFallback = candidate
             } catch (_: Exception) {
             }
         }
-        return null
+        return previewFallback
     }
 
     override fun getLyrics(song: Song): ParsedLyrics {
@@ -1075,20 +1117,32 @@ class JamendoProvider(initialCookie: String = "") : MusicProvider {
         resolveStream(song, quality, forceRefresh = false)
 
     override fun resolveStream(song: Song, quality: AudioQuality, forceRefresh: Boolean): ResolvedStream? {
+        val jamHeaders = mapOf("User-Agent" to HttpClientFactory.UA_CHROME, "Referer" to "https://www.jamendo.com/")
         if (!forceRefresh && song.url.startsWith("http")) {
             val ext = inferExtFromUrl(song.url, "mp3")
-            return ResolvedStream(url = song.url, ext = ext, bitrate = 192)
+            val br = if (ext == "flac") 900 else if (song.bitrate > 0) song.bitrate else 192
+            return ResolvedStream(url = song.url, ext = ext, bitrate = br, headers = jamHeaders)
         }
         val item = jamGetArray("/api/tracks", "id[]=${HttpClientFactory.urlEncode(song.id)}&identities=www")
             ?.optJSONObject(0) ?: return null
-        val audio = extractJamendoAudioUrl(item, quality)
-        if (!audio.startsWith("http")) return null
-        val isOgg = audio.contains("ogg", ignoreCase = true)
+        val urls = extractJamendoAudioUrls(item, quality)
+        val audio = urls.firstOrNull() ?: return null
+        val ext = when {
+            audio.contains("flac", ignoreCase = true) -> "flac"
+            audio.contains("ogg", ignoreCase = true) -> "ogg"
+            else -> inferExtFromUrl(audio, "mp3")
+        }
+        val br = when {
+            ext == "flac" -> 900
+            audio.contains("mp32", ignoreCase = true) || audio.contains("mp33", ignoreCase = true) -> 320
+            else -> 192
+        }
         return ResolvedStream(
             url = audio,
-            ext = if (isOgg) "ogg" else "mp3",
-            bitrate = 192,
-            headers = mapOf("User-Agent" to HttpClientFactory.UA_CHROME, "Referer" to "https://www.jamendo.com/"),
+            ext = ext,
+            bitrate = br,
+            headers = jamHeaders,
+            backupUrls = urls.drop(1),
         )
     }
 
@@ -1161,16 +1215,32 @@ class JamendoProvider(initialCookie: String = "") : MusicProvider {
         return songs
     }
 
-    private fun extractJamendoAudioUrl(item: JSONObject, quality: AudioQuality): String {
+    private fun extractJamendoAudioUrl(item: JSONObject, quality: AudioQuality): String =
+        extractJamendoAudioUrls(item, quality).firstOrNull().orEmpty()
+
+    internal fun extractJamendoAudioUrls(item: JSONObject, quality: AudioQuality): List<String> {
         val stream = item.optJSONObject("stream")
         val dl = item.optJSONObject("download")
-        return if (quality == AudioQuality.LOW || quality == AudioQuality.STANDARD) {
-            stream?.firstStr("mp3", "mp31", "mp32").orEmpty()
-                .ifBlank { dl?.firstStr("mp3", "mp32", "mp31").orEmpty() }
+        val raw = if (quality == AudioQuality.LOW || quality == AudioQuality.STANDARD) {
+            listOfNotNull(
+                stream?.str("mp3"),
+                stream?.str("mp31"),
+                stream?.str("mp32"),
+                dl?.str("mp3"),
+            )
         } else {
-            stream?.firstStr("mp32", "mp33", "mp3", "ogg").orEmpty()
-                .ifBlank { dl?.firstStr("mp3", "mp32", "ogg", "mp31").orEmpty() }
+            listOfNotNull(
+                dl?.str("flac"),
+                dl?.str("mp32"),
+                dl?.str("mp3"),
+                stream?.str("mp32"),
+                stream?.str("mp33"),
+                stream?.str("mp3"),
+                stream?.str("ogg"),
+                dl?.str("ogg"),
+            )
         }
+        return raw.filter { it.startsWith("http") }.distinct()
     }
 
     private fun extractJamendoCover(coverObj: JSONObject?): String {
@@ -1275,19 +1345,8 @@ class JooxProvider(initialCookie: String = "") : MusicProvider {
         val songId = song.extra["songid"]?.ifBlank { null } ?: song.id
         // Try openjoox2 signed track endpoint first
         val track = fetchOpenJooxTrack(songId)
-        val playList = track?.optJSONArray("play_url_list")
-        if (playList != null && playList.length() > 0) {
-            val idx = when (quality) {
-                AudioQuality.LOW, AudioQuality.PREVIEW -> playList.length() - 1
-                AudioQuality.STANDARD, AudioQuality.HIGHER -> minOf(2, playList.length() - 1)
-                AudioQuality.HIGH, AudioQuality.ULTRA -> minOf(1, playList.length() - 1)
-                else -> 0
-            }
-            val u = HttpClientFactory.htmlUnescape(playList.optString(idx))
-            if (u.startsWith("http")) {
-                val br = when (idx) { 0 -> 320; 1 -> 192; 2 -> 128; else -> 64 }
-                return ResolvedStream(url = u, ext = inferExtFromUrl(u, "mp3"), bitrate = br, headers = headers())
-            }
+        if (track != null) {
+            pickJooxStreamFromTrack(track, quality)?.let { return it }
         }
         // Fallback legacy web_get_songinfo
         return try {
@@ -1296,13 +1355,64 @@ class JooxProvider(initialCookie: String = "") : MusicProvider {
                 headers = headers(),
             )
             val obj = parseJsonObjectOrNull(HttpClientFactory.unwrapJsonp(raw.trimEnd(';'))) ?: return null
-            val u = obj.firstStr("r320Url", "r192Url", "mp3Url", "m4aUrl")
-            if (u.startsWith("http")) {
-                ResolvedStream(url = u, ext = inferExtFromUrl(u, "mp3"), bitrate = 192, headers = headers())
-            } else null
+            val r320 = obj.str("r320Url")
+            val r192 = obj.str("r192Url")
+            val mp3 = obj.str("mp3Url")
+            val m4a = obj.str("m4aUrl")
+            val ordered = listOf(r320 to 320, r192 to 192, mp3 to 128, m4a to 96)
+                .filter { it.first.startsWith("http") }
+            val picked = ordered.firstOrNull() ?: return null
+            val isTrial = (obj.optInt("pay_track") != 0 && r320.isEmpty() && r192.isEmpty()) ||
+                picked.first.contains("preview", ignoreCase = true) ||
+                picked.first.contains("trial", ignoreCase = true)
+            ResolvedStream(
+                url = picked.first,
+                ext = inferExtFromUrl(picked.first, "mp3"),
+                bitrate = picked.second,
+                headers = headers(),
+                backupUrls = ordered.drop(1).map { it.first }.distinct(),
+                isPreview = isTrial,
+            )
         } catch (_: Exception) {
             null
         }
+    }
+
+    internal fun pickJooxStreamFromTrack(track: JSONObject, quality: AudioQuality): ResolvedStream? {
+        val playList = track.optJSONArray("play_url_list") ?: return null
+        if (playList.length() == 0) return null
+        val preferredStart = when (quality) {
+            AudioQuality.LOW, AudioQuality.PREVIEW -> playList.length() - 1
+            AudioQuality.STANDARD, AudioQuality.HIGHER -> minOf(2, playList.length() - 1)
+            AudioQuality.HIGH, AudioQuality.ULTRA -> minOf(1, playList.length() - 1)
+            else -> 0
+        }
+        val order = buildList {
+            for (i in preferredStart until playList.length()) add(i)
+            for (i in preferredStart - 1 downTo 0) add(i)
+        }
+        val valid = order.mapNotNull { idx ->
+            val u = HttpClientFactory.htmlUnescape(playList.optString(idx)).trim()
+            if (u.startsWith("http")) idx to u else null
+        }
+        val (pickedIdx, primaryUrl) = valid.firstOrNull() ?: return null
+        val br = when (pickedIdx) {
+            0 -> 320
+            1 -> 192
+            2 -> 128
+            else -> 64
+        }
+        val isTrial = track.optInt("is_preview", 0) == 1 ||
+            primaryUrl.contains("preview", ignoreCase = true) ||
+            primaryUrl.contains("trial", ignoreCase = true)
+        return ResolvedStream(
+            url = primaryUrl,
+            ext = inferExtFromUrl(primaryUrl, "mp3"),
+            bitrate = br,
+            headers = headers(),
+            backupUrls = valid.drop(1).map { it.second }.distinct(),
+            isPreview = isTrial,
+        )
     }
 
     /** openjoox2 的 lrc_content 是 base64 编码的 LRC 文本；非 base64 时按原文解析。 */

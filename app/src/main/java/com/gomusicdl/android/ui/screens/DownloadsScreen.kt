@@ -219,8 +219,26 @@ private fun DownloadTaskCard(task: DownloadTask, vm: AppViewModel) {
                 )
             }
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                SourcePill(task.song.source)
-                TagPill(task.ext.uppercase(), colors.secondary)
+                val switched = task.resolvedSource.isNotBlank() && task.resolvedSource != task.song.source
+                if (switched) {
+                    val fromLabel = task.song.sourceEnum().shortName
+                    val toLabel = com.gomusicdl.android.model.MusicSource.fromId(task.resolvedSource)?.shortName
+                        ?: task.resolvedSource
+                    TagPill("$fromLabel → $toLabel", colors.primary)
+                } else {
+                    SourcePill(task.song.source)
+                }
+                val qualityBadge = formatDownloadQualityBadge(task.ext, task.resolvedBitrate)
+                if (qualityBadge.isNotBlank()) {
+                    val isLossless = task.ext.lowercase() in setOf("flac", "wav") || task.resolvedBitrate >= 700
+                    val isHigh = task.resolvedBitrate >= 280
+                    val badgeColor = when {
+                        isLossless -> colors.positive
+                        isHigh -> colors.primary
+                        else -> colors.secondary
+                    }
+                    TagPill(qualityBadge, badgeColor)
+                }
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                     when {
                         status == DownloadStatus.FAILED || status == DownloadStatus.COMPLETED_WITH_WARNING ->
@@ -237,5 +255,21 @@ private fun DownloadTaskCard(task: DownloadTask, vm: AppViewModel) {
                 Text("提示：${task.warning}", style = MaterialTheme.typography.bodySmall, color = colors.warning)
             }
         }
+    }
+}
+
+internal fun formatDownloadQualityBadge(ext: String, bitrateKbps: Int): String {
+    val cleanExt = ext.trim().uppercase()
+    if (cleanExt.isEmpty() && bitrateKbps <= 0) return ""
+    val isLossless = cleanExt in setOf("FLAC", "WAV", "ALAC", "APE") || bitrateKbps >= 700
+    val isHigh = bitrateKbps >= 280
+    val brText = if (bitrateKbps > 0) "${bitrateKbps}k" else ""
+    return when {
+        isLossless && brText.isNotEmpty() -> "无损 ${cleanExt.ifEmpty { "FLAC" }} · $brText"
+        isLossless -> "无损 ${cleanExt.ifEmpty { "FLAC" }}"
+        isHigh && brText.isNotEmpty() -> "高品 ${cleanExt.ifEmpty { "MP3" }} · $brText"
+        cleanExt.isNotEmpty() && brText.isNotEmpty() -> "$cleanExt · $brText"
+        cleanExt.isNotEmpty() -> cleanExt
+        else -> brText
     }
 }

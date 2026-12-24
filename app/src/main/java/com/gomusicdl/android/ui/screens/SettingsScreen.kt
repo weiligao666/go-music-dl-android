@@ -685,6 +685,12 @@ fun SettingsScreen(
                         onCheckedChange = { c -> vm.updateSettings { it.copy(embedMetadata = c) } },
                     )
                     SettingSwitchRow(
+                        title = "允许下载试听片段",
+                        subtitle = "关闭时若全网均无完整版，将自动拦截 30 秒试听片段避免混入本地曲库。",
+                        checked = settings.allowPreviewDownload,
+                        onCheckedChange = { c -> vm.updateSettings { it.copy(allowPreviewDownload = c) } },
+                    )
+                    SettingSwitchRow(
                         title = "同名音频已存在时自动跳过",
                         subtitle = "批量下载歌单时避免重复下载本地已有文件",
                         checked = settings.skipExistingFiles,

@@ -199,6 +199,7 @@ class AppRepository(private val context: Context) {
             exportLyricsLrc = prefs.getBoolean("export_lyrics_lrc", true),
             embedMetadata = prefs.getBoolean("embed_metadata", true),
             skipExistingFiles = prefs.getBoolean("skip_existing_files", true),
+            allowPreviewDownload = prefs.getBoolean("allow_preview_download", false),
             downloadDirMode = DownloadDirMode.fromValue(prefs.getString("download_dir_mode", "music")),
             autoSwitchSource = prefs.getBoolean("auto_switch_source", true),
             filterVersionKeywords = prefs.getBoolean("filter_version_keywords", false),
@@ -264,6 +265,7 @@ class AppRepository(private val context: Context) {
             .putBoolean("export_lyrics_lrc", s.exportLyricsLrc)
             .putBoolean("embed_metadata", s.embedMetadata)
             .putBoolean("skip_existing_files", s.skipExistingFiles)
+            .putBoolean("allow_preview_download", s.allowPreviewDownload)
             .putString("download_dir_mode", s.downloadDirMode.value)
             .putBoolean("auto_switch_source", s.autoSwitchSource)
             .putBoolean("filter_version_keywords", s.filterVersionKeywords)
@@ -1077,6 +1079,7 @@ class AppRepository(private val context: Context) {
             put("exportLyricsLrc", s.exportLyricsLrc)
             put("embedMetadata", s.embedMetadata)
             put("skipExistingFiles", s.skipExistingFiles)
+            put("allowPreviewDownload", s.allowPreviewDownload)
             put("downloadDirMode", s.downloadDirMode.value)
             put("autoSwitchSource", s.autoSwitchSource)
             put("filterVersionKeywords", s.filterVersionKeywords)
@@ -1164,6 +1167,7 @@ class AppRepository(private val context: Context) {
                 exportLyricsLrc = obj.optBoolean("exportLyricsLrc", fallback.exportLyricsLrc),
                 embedMetadata = obj.optBoolean("embedMetadata", fallback.embedMetadata),
                 skipExistingFiles = obj.optBoolean("skipExistingFiles", fallback.skipExistingFiles),
+                allowPreviewDownload = obj.optBoolean("allowPreviewDownload", fallback.allowPreviewDownload),
                 downloadDirMode = if (obj.has("downloadDirMode")) DownloadDirMode.fromValue(obj.optString("downloadDirMode")) else fallback.downloadDirMode,
                 autoSwitchSource = obj.optBoolean("autoSwitchSource", fallback.autoSwitchSource),
                 filterVersionKeywords = obj.optBoolean("filterVersionKeywords", fallback.filterVersionKeywords),

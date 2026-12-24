@@ -201,12 +201,23 @@ class NeteaseProvider(initialCookie: String = "") : MusicProvider {
         val songId = song.extra["song_id"]?.ifBlank { null } ?: song.id
         val idNum = songId.toLongOrNull() ?: return null
         val levels = levelsForQuality(quality)
+        var previewFallback: ResolvedStream? = null
         for (level in levels) {
-            val stream = tryEApiUrl(idNum, level)
-            if (stream != null) return stream
+            val stream = tryEApiUrl(idNum, level) ?: continue
+            if (!stream.isPreview) return stream
+            if (previewFallback == null) previewFallback = stream
+            // If a high tier returns a trial clip (e.g. VIP lossless), check standard once for a
+            // free full version before handing off quickly to cross-source fallback.
+            if (level != "standard") {
+                val std = tryEApiUrl(idNum, "standard")
+                if (std != null && !std.isPreview) return std
+            }
+            break
         }
         // Fallback to WEAPI
-        return tryWeApiUrl(songId, quality)
+        val weApi = tryWeApiUrl(songId, quality)
+        if (weApi != null && !weApi.isPreview) return weApi
+        return previewFallback ?: weApi
     }
 
     private fun levelsForQuality(quality: AudioQuality): List<String> = when (quality) {

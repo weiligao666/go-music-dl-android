@@ -366,6 +366,7 @@ class DownloadManager(
 
             // 2. Network-aware resolution + HTTP Range resumable download with bounded transient retry
             var resolvedPair: Pair<Song, com.gomusicdl.android.model.ResolvedStream>? = null
+            var activeUrlIndex = 0
             var forceRefreshUrl = false
             var reusedFromCache = false
             var warningParts = mutableListOf<String>()
@@ -436,13 +437,33 @@ class DownloadManager(
                             return
                         }
                         resolvedPair = fresh
+                        activeUrlIndex = 0
                         forceRefreshUrl = false
                     }
 
                     val (actualSong, stream) = resolvedPair!!
+                    if (stream.isPreview && !curSettings.allowPreviewDownload) {
+                        updateTask(taskId, persist = true) {
+                            it.copy(
+                                status = DownloadStatus.FAILED,
+                                ext = stream.ext,
+                                resolvedBitrate = stream.bitrate,
+                                resolvedSource = actualSong.source,
+                                message = "全网仅找到试听片段，已拦截未保存（可登录 VIP 账号或在设置开启「允许下载试听片段」）",
+                            )
+                        }
+                        return
+                    }
                     warningParts = mutableListOf<String>().apply {
                         if (actualSong.source != song.source) add("已自动换源至 ${actualSong.sourceEnum().shortName}")
                         if (stream.isPreview) add("当前为试听片段")
+                    }
+                    updateTask(taskId) {
+                        it.copy(
+                            ext = stream.ext.ifBlank { it.ext },
+                            resolvedBitrate = stream.bitrate,
+                            resolvedSource = actualSong.source,
+                        )
                     }
 
                     // 3. Try reusing ExoPlayer disk cache when starting fresh (play-and-save zero re-download)
@@ -484,17 +505,33 @@ class DownloadManager(
                         )
                     }
 
+                    val candidateUrls = buildList {
+                        add(stream.url)
+                        addAll(stream.backupUrls)
+                    }
+                    val currentUrl = candidateUrls.getOrElse(activeUrlIndex) { stream.url }
                     var shouldRetryNext = false
                     HttpClientFactory.getResponse(
-                        url = stream.url,
+                        url = currentUrl,
                         headers = reqHeaders,
                         okHttp = HttpClientFactory.downloadClient,
                     ).use { resp ->
                         if (resp.code !in 200..299) {
-                            val action = DownloadRetryPolicy.classifyHttpStatus(resp.code, hasPartialFile = existingBytes > 0L)
                             if (resp.code == 416) {
                                 runCatching { tempPart.delete() }
                             }
+                            if (activeUrlIndex + 1 < candidateUrls.size && resp.code in listOf(403, 404, 410, 429, 500, 502, 503, 504)) {
+                                activeUrlIndex++
+                                updateTask(taskId) {
+                                    it.copy(
+                                        status = DownloadStatus.DOWNLOADING,
+                                        message = "节点返回 HTTP ${resp.code}，切换备用 CDN（${activeUrlIndex + 1}/${candidateUrls.size}）...",
+                                    )
+                                }
+                                shouldRetryNext = true
+                                return@use
+                            }
+                            val action = DownloadRetryPolicy.classifyHttpStatus(resp.code, hasPartialFile = existingBytes > 0L)
                             if (action == DownloadFailureAction.RETRY_WITH_REFRESH || action == DownloadFailureAction.RETRY_SAME_URL) {
                                 if (attempt < DownloadRetryPolicy.MAX_TRANSIENT_RETRIES) {
                                     attempt++
@@ -581,6 +618,35 @@ class DownloadManager(
                         if (!DownloadRetryPolicy.isDownloadComplete(bytesOnDisk, expectedTotal)) {
                             throw EOFException("连接提前断开，已保存 ${bytesOnDisk / 1024}KB 断点")
                         }
+                        if (stream.encryptedMode.isEmpty() &&
+                            isSuspiciouslySmallFile(bytesOnDisk, stream.ext, song.duration, stream.isPreview)
+                        ) {
+                            runCatching { tempPart.delete() }
+                            if (attempt < DownloadRetryPolicy.MAX_TRANSIENT_RETRIES) {
+                                attempt++
+                                forceRefreshUrl = true
+                                val waitMs = DownloadRetryPolicy.retryDelayMs(attempt - 1)
+                                updateTask(taskId) {
+                                    it.copy(
+                                        status = DownloadStatus.RESOLVING,
+                                        message = "检测到音频体积异常（${bytesOnDisk / 1024}KB），正在重新寻源（第 $attempt/${DownloadRetryPolicy.MAX_TRANSIENT_RETRIES} 次）...",
+                                    )
+                                }
+                                delay(waitMs)
+                                shouldRetryNext = true
+                                return@use
+                            }
+                            if (!curSettings.allowPreviewDownload) {
+                                updateTask(taskId, persist = true) {
+                                    it.copy(
+                                        status = DownloadStatus.FAILED,
+                                        message = "音频体积异常偏小（${bytesOnDisk / 1024}KB），疑似试听或残缺片段，已拦截未保存",
+                                    )
+                                }
+                                return
+                            }
+                            warningParts.add("文件体积偏小（${bytesOnDisk / 1024}KB）")
+                        }
                     }
 
                     if (!shouldRetryNext) {
@@ -589,6 +655,19 @@ class DownloadManager(
                 } catch (ce: CancellationException) {
                     throw ce
                 } catch (e: Exception) {
+                    val curStream = resolvedPair?.second
+                    val totalCandidates = if (curStream != null) 1 + curStream.backupUrls.size else 1
+                    if (activeUrlIndex + 1 < totalCandidates) {
+                        activeUrlIndex++
+                        updateTask(taskId) {
+                            it.copy(
+                                status = DownloadStatus.DOWNLOADING,
+                                bytesDownloaded = tempPart.length(),
+                                message = "节点连接异常，切换备用 CDN（${activeUrlIndex + 1}/$totalCandidates）...",
+                            )
+                        }
+                        continue
+                    }
                     val curTransport = NetworkQualityPolicy.detectTransport(context)
                     val action = DownloadRetryPolicy.classifyException(e, curTransport, curSettings.wifiOnlyDownload)
                     if (action == DownloadFailureAction.WAIT_NETWORK) {
@@ -752,6 +831,8 @@ class DownloadManager(
                     savedUri = savedUri,
                     lyricPath = lyricPath,
                     ext = ext,
+                    resolvedBitrate = stream.bitrate,
+                    resolvedSource = actualSong.source,
                     warning = finalWarning,
                     message = finalMsg,
                 )
@@ -1036,6 +1117,27 @@ class DownloadManager(
         val snapshot = _tasks.value
         scope.launch {
             repository.saveDownloadHistory(snapshot)
+        }
+    }
+
+    companion object {
+        private val LOSSLESS_EXTS = setOf("flac", "wav", "alac", "ape")
+
+        /**
+         * Flags corrupt error payloads (< 16KB) and truncated / disguised preview files whose
+         * size is implausibly small for the claimed format and track duration.
+         */
+        internal fun isSuspiciouslySmallFile(
+            fileBytes: Long,
+            ext: String,
+            expectedDurationSec: Int,
+            isPreview: Boolean,
+        ): Boolean {
+            if (fileBytes < 16 * 1024L) return true
+            if (isPreview || expectedDurationSec < 60) return false
+            val normExt = ext.trim().lowercase(java.util.Locale.ROOT)
+            val minBytesPerSec = if (normExt in LOSSLESS_EXTS) 25_000L else 5_000L
+            return fileBytes < expectedDurationSec.toLong() * minBytesPerSec
         }
     }
 }

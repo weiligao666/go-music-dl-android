@@ -119,19 +119,20 @@ class BilibiliProvider(initialCookie: String = "") : MusicProvider {
             ?: (if (hasSess) fetchPlayUrlData(bvid, cid, useLoginCookie = false) else null)
             ?: return null
         val dash = data.optJSONObject("dash")
-        val candidates = mutableListOf<Triple<Int, String, String>>() // (bitrateKbps, ext, url)
+        val candidates = mutableListOf<Triple<Int, String, List<String>>>() // (bitrateKbps, ext, urls)
         if (dash != null) {
-            val flacAudio = dash.optJSONObject("flac")?.optJSONObject("audio")
-            val flacUrl = flacAudio?.firstStr("baseUrl", "base_url").orEmpty()
-            if (flacUrl.isNotEmpty()) candidates.add(Triple(1500, "flac", flacUrl))
+            dash.optJSONObject("flac")?.optJSONObject("audio")?.let { flacAudio ->
+                val urls = extractCandidateUrls(flacAudio)
+                if (urls.isNotEmpty()) candidates.add(Triple(1500, "flac", urls))
+            }
 
             dash.optJSONObject("dolby")?.optJSONArray("audio")?.forEachObject { a ->
-                val u = a.firstStr("baseUrl", "base_url")
-                if (u.isNotEmpty()) candidates.add(Triple(640, "m4a", u))
+                val urls = extractCandidateUrls(a)
+                if (urls.isNotEmpty()) candidates.add(Triple(640, "m4a", urls))
             }
             dash.optJSONArray("audio")?.forEachObject { a ->
-                val u = a.firstStr("baseUrl", "base_url")
-                if (u.isEmpty()) return@forEachObject
+                val urls = extractCandidateUrls(a)
+                if (urls.isEmpty()) return@forEachObject
                 val id = a.optInt("id")
                 val br = when (id) {
                     30280 -> 192
@@ -139,7 +140,7 @@ class BilibiliProvider(initialCookie: String = "") : MusicProvider {
                     30216 -> 64
                     else -> (a.optInt("bandwidth") / 1000).coerceAtLeast(64)
                 }
-                candidates.add(Triple(br, "m4a", u))
+                candidates.add(Triple(br, "m4a", urls))
             }
         }
         val picked = when (quality) {
@@ -149,22 +150,49 @@ class BilibiliProvider(initialCookie: String = "") : MusicProvider {
         }
         if (picked != null) {
             return ResolvedStream(
-                url = picked.third,
+                url = picked.third.first(),
                 ext = picked.second,
                 bitrate = picked.first,
                 headers = mapOf("Referer" to "https://www.bilibili.com/", "User-Agent" to HttpClientFactory.UA_CHROME),
+                backupUrls = picked.third.drop(1),
             )
         }
-        val durl = data.optJSONArray("durl")?.optJSONObject(0)?.str("url").orEmpty()
-        if (durl.isNotEmpty()) {
+        val durlObj = data.optJSONArray("durl")?.optJSONObject(0)
+        val durlList = durlObj?.let { extractDurlUrls(it) }.orEmpty()
+        if (durlList.isNotEmpty()) {
             return ResolvedStream(
-                url = durl,
+                url = durlList.first(),
                 ext = "mp4",
                 bitrate = 128,
                 headers = mapOf("Referer" to "https://www.bilibili.com/", "User-Agent" to HttpClientFactory.UA_CHROME),
+                backupUrls = durlList.drop(1),
             )
         }
         return null
+    }
+
+    internal fun extractCandidateUrls(obj: JSONObject): List<String> = buildList {
+        val base = obj.firstStr("baseUrl", "base_url")
+        if (base.startsWith("http")) add(base)
+        for (key in listOf("backupUrl", "backup_url")) {
+            val arr = obj.optJSONArray(key) ?: continue
+            for (i in 0 until arr.length()) {
+                val u = arr.optString(i).trim()
+                if (u.startsWith("http") && u !in this) add(u)
+            }
+        }
+    }
+
+    private fun extractDurlUrls(obj: JSONObject): List<String> = buildList {
+        val primary = obj.str("url")
+        if (primary.startsWith("http")) add(primary)
+        val backups = obj.optJSONArray("backup_url")
+        if (backups != null) {
+            for (i in 0 until backups.length()) {
+                val u = backups.optString(i).trim()
+                if (u.startsWith("http") && u !in this) add(u)
+            }
+        }
     }
 
     override fun getSongById(songId: String): Song? {
@@ -317,8 +345,7 @@ class BilibiliProvider(initialCookie: String = "") : MusicProvider {
 
     private fun fetchPlayUrlData(bvid: String, cid: String, useLoginCookie: Boolean): JSONObject? {
         return try {
-            val fnval = if (useLoginCookie) 4048 else 80
-            val playUrl = "https://api.bilibili.com/x/player/playurl?fnval=$fnval&qn=127&bvid=$bvid&cid=$cid"
+            val playUrl = "https://api.bilibili.com/x/player/playurl?fnval=4048&qn=127&fourk=1&bvid=$bvid&cid=$cid"
             JSONObject(HttpClientFactory.getString(playUrl, headers = playHeaders(includeCookie = useLoginCookie)))
                 .optJSONObject("data")
         } catch (_: Exception) {

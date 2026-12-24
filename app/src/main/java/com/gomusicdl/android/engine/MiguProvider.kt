@@ -102,9 +102,12 @@ class MiguProvider(initialCookie: String = "") : MusicProvider {
         val songId = song.extra["song_id"].orEmpty()
         val albumId = song.extra["album_id"]?.ifBlank { null } ?: song.albumId
 
+        val hasCookie = cookie.isNotBlank()
         val tones = when (quality) {
-            AudioQuality.AUTO, AudioQuality.MASTER -> listOf("ZQ32", "ZQ24", "SQ", "HQ", "PQ")
-            AudioQuality.HIRES -> listOf("ZQ24", "SQ", "HQ", "PQ")
+            AudioQuality.AUTO, AudioQuality.MASTER ->
+                if (hasCookie) listOf("ZQ32", "ZQ24", "SQ", "HQ", "PQ") else listOf("SQ", "HQ", "PQ")
+            AudioQuality.HIRES ->
+                if (hasCookie) listOf("ZQ24", "SQ", "HQ", "PQ") else listOf("SQ", "HQ", "PQ")
             AudioQuality.LOSSLESS -> listOf("SQ", "HQ", "PQ")
             AudioQuality.HIGH -> listOf("HQ", "PQ")
             else -> listOf("PQ", "LQ")

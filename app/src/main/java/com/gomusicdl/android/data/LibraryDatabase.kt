@@ -1014,6 +1014,8 @@ class LibraryDatabase(context: Context) :
             .put("savedUri", t.savedUri)
             .put("lyricPath", t.lyricPath)
             .put("ext", t.ext)
+            .put("resolvedBitrate", t.resolvedBitrate)
+            .put("resolvedSource", t.resolvedSource)
             .put("message", t.message)
             .put("warning", t.warning)
             .put("createdAt", t.createdAt)
@@ -1040,6 +1042,8 @@ class LibraryDatabase(context: Context) :
                 savedUri = obj.optString("savedUri"),
                 lyricPath = obj.optString("lyricPath"),
                 ext = obj.optString("ext"),
+                resolvedBitrate = obj.optInt("resolvedBitrate", 0),
+                resolvedSource = obj.optString("resolvedSource", ""),
                 message = restoredMsg,
                 warning = obj.optString("warning"),
                 createdAt = obj.optLong("createdAt"),

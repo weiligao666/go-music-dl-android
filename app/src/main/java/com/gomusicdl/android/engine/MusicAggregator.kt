@@ -330,9 +330,20 @@ class MusicAggregator(
             null
         }
         if (primaryStream != null && !primaryStream.isPreview) {
-            val pair = song to primaryStream
-            cacheResolvedStreamIfEligible(cacheKey, pair)
-            return@withContext pair
+            val primaryPair = song to primaryStream
+            if (!effectiveFallback || !shouldSeekHigherQualityCrossSource(primarySrc, primaryStream, quality)) {
+                cacheResolvedStreamIfEligible(cacheKey, primaryPair)
+                return@withContext primaryPair
+            }
+            val primaryScore = streamQualityScore(primaryStream)
+            val upgraded = findCrossSourceMatch(song, quality, minimumScoreToBeat = primaryScore)
+            val best = if (upgraded != null && streamQualityScore(upgraded.second) > primaryScore) {
+                upgraded
+            } else {
+                primaryPair
+            }
+            cacheResolvedStreamIfEligible(cacheKey, best)
+            return@withContext best
         }
         if (effectiveFallback) {
             val alt = findCrossSourceMatch(song, quality)
@@ -358,73 +369,107 @@ class MusicAggregator(
     }
 
     /**
-     * Parallel wave-based cross-source fallback: probes up to 3 healthy platforms concurrently
-     * and returns immediately on the first full non-preview stream while cancelling slower siblings.
+     * Parallel wave-based cross-source fallback: probes up to 3 healthy platforms concurrently,
+     * short-circuiting as soon as a stream meets the requested quality tier (e.g. lossless FLAC
+     * for AUTO/LOSSLESS) and otherwise selecting the highest-bitrate full stream across the wave.
      */
     private suspend fun findCrossSourceMatch(
         target: Song,
         quality: AudioQuality,
+        minimumScoreToBeat: Int = 0,
     ): Pair<Song, ResolvedStream>? {
         val baseFallbackOrder = CROSS_SOURCE_FALLBACK_POOL.filter { it.id != target.source }
         val rankedOrder = circuitBreaker.rankSources(baseFallbackOrder)
-        val query = "${target.name} ${target.artist}".trim()
-        if (query.isBlank()) return null
+        val queries = buildFallbackQueries(target)
+        if (queries.isEmpty()) return null
+
+        val desiredScore = minimumDesiredBitrateKbps(quality)
+        var bestOverall: Pair<Song, ResolvedStream>? = null
+        var bestOverallScore = minimumScoreToBeat
 
         for (wave in rankedOrder.chunked(3)) {
-            val waveWinner = raceCrossSourceWave(wave, target, query, quality)
-            if (waveWinner != null) return waveWinner
+            val waveBest = raceCrossSourceWave(wave, target, queries, quality, desiredScore)
+            if (waveBest != null) {
+                val score = streamQualityScore(waveBest.second)
+                if (score > bestOverallScore) {
+                    bestOverall = waveBest
+                    bestOverallScore = score
+                }
+                if (desiredScore <= 0 || bestOverallScore >= desiredScore) {
+                    return bestOverall
+                }
+                // Once we already have a solid full stream (>= 128k), stop after wave 1 if
+                // primary had nothing, or after checking top lossless-capable sources.
+                if (minimumScoreToBeat == 0 && bestOverallScore >= 300) {
+                    return bestOverall
+                }
+            }
         }
-        return null
+        return bestOverall
     }
 
     private suspend fun raceCrossSourceWave(
         sources: List<MusicSource>,
         target: Song,
-        query: String,
+        queries: List<String>,
         quality: AudioQuality,
+        desiredScore: Int,
     ): Pair<Song, ResolvedStream>? = coroutineScope {
         val results = Channel<Pair<Song, ResolvedStream>?>(Channel.UNLIMITED)
         val jobs = sources.map { src ->
             launch {
-                val match = resolveFallbackCandidate(src, target, query, quality)
+                val match = resolveFallbackCandidate(src, target, queries, quality)
                 results.trySend(match)
             }
         }
-        var winner: Pair<Song, ResolvedStream>? = null
+        var best: Pair<Song, ResolvedStream>? = null
+        var bestScore = -1
         try {
             var remaining = sources.size
             while (remaining > 0) {
                 val candidate = results.receive()
                 remaining--
                 if (candidate != null) {
-                    winner = candidate
-                    break
+                    val score = streamQualityScore(candidate.second)
+                    if (score > bestScore) {
+                        best = candidate
+                        bestScore = score
+                    }
+                    if (desiredScore <= 0 || bestScore >= desiredScore) {
+                        break
+                    }
                 }
             }
         } finally {
             jobs.forEach { it.cancel() }
             results.close()
         }
-        winner
+        best
     }
 
     private suspend fun resolveFallbackCandidate(
         src: MusicSource,
         target: Song,
-        query: String,
+        queries: List<String>,
         quality: AudioQuality,
     ): Pair<Song, ResolvedStream>? {
-        val candidates = callGuarded(
-            source = src,
-            opName = "fallbackSearch",
-            timeoutMs = FALLBACK_SEARCH_TIMEOUT_MS,
-            isExplicitSingleSource = false,
-            fallback = emptyList(),
-        ) { prov ->
-            prov.searchSongs(query, limit = 6)
+        var best: Song? = null
+        for (query in queries) {
+            val candidates = callGuarded(
+                source = src,
+                opName = "fallbackSearch",
+                timeoutMs = FALLBACK_SEARCH_TIMEOUT_MS,
+                isExplicitSingleSource = false,
+                fallback = emptyList(),
+            ) { prov ->
+                prov.searchSongs(query, limit = 8)
+            }
+            if (candidates.isNotEmpty()) {
+                best = selectFallbackCandidate(target, candidates)
+                if (best != null) break
+            }
         }
-        if (candidates.isEmpty()) return null
-        val best = selectFallbackCandidate(target, candidates) ?: return null
+        val picked = best ?: return null
 
         val stream = callGuarded(
             source = src,
@@ -433,9 +478,9 @@ class MusicAggregator(
             isExplicitSingleSource = false,
             fallback = null,
         ) { prov ->
-            prov.resolveStream(best, quality)
+            prov.resolveStream(picked, quality)
         }
-        return if (stream != null && !stream.isPreview) best to stream else null
+        return if (stream != null && !stream.isPreview) picked to stream else null
     }
 
     suspend fun findAlternativeSources(target: Song): List<Song> = withContext(Dispatchers.IO) {
@@ -1021,6 +1066,49 @@ class MusicAggregator(
         const val STREAM_CACHE_TTL_MS = 120_000L
         private const val PROGRESSIVE_EMIT_INTERVAL_MS = 120L
 
+        private val LOSSLESS_EXTS = setOf("flac", "wav", "alac", "ape")
+
+        internal fun minimumDesiredBitrateKbps(quality: AudioQuality): Int = when (quality) {
+            AudioQuality.AUTO,
+            AudioQuality.MASTER,
+            AudioQuality.HIRES,
+            AudioQuality.LOSSLESS,
+            AudioQuality.ATMOS,
+            AudioQuality.ATMOS_51,
+            AudioQuality.SPATIAL,
+            AudioQuality.VIVID -> 700
+            AudioQuality.ULTRA -> 500
+            AudioQuality.HIGH -> 300
+            AudioQuality.HIGHER -> 180
+            AudioQuality.STANDARD,
+            AudioQuality.LOW,
+            AudioQuality.PREVIEW -> 0
+        }
+
+        internal fun streamQualityScore(stream: ResolvedStream): Int {
+            if (stream.isPreview) return -1
+            val ext = stream.ext.trim().lowercase(Locale.ROOT)
+            val br = stream.bitrate.coerceAtLeast(0)
+            return if (ext in LOSSLESS_EXTS) maxOf(br, 900) + 100 else br
+        }
+
+        internal fun shouldSeekHigherQualityCrossSource(
+            primarySource: MusicSource?,
+            primaryStream: ResolvedStream,
+            quality: AudioQuality,
+        ): Boolean {
+            if (primarySource == MusicSource.PODCAST ||
+                primarySource == MusicSource.BILIBILI ||
+                primarySource == MusicSource.FIVESING ||
+                primarySource == MusicSource.JAMENDO
+            ) {
+                return false
+            }
+            if (primaryStream.isPreview) return true
+            val desired = minimumDesiredBitrateKbps(quality)
+            return desired > 0 && streamQualityScore(primaryStream) < desired
+        }
+
         /**
          * 跨源换源候选池：覆盖除预览源（Apple 公开接口仅 30s）以外的全部 11 个在线平台。
          * 熔断器会选择健康源优先探测。
@@ -1039,6 +1127,56 @@ class MusicAggregator(
             MusicSource.SODA,
         )
 
+        private val SOFT_VARIANT_TAGS: Set<String> = setOf("live", "cover")
+
+        private val VARIANT_TAG_PATTERNS: List<Pair<String, Regex>> = listOf(
+            "live" to Regex("""(?<![a-z])live(?![a-z])|现场版|演唱会""", RegexOption.IGNORE_CASE),
+            "dj" to Regex("""(?<![a-z])dj(?![a-z])""", RegexOption.IGNORE_CASE),
+            "remix" to Regex("""(?<![a-z])remix(?![a-z])|混音""", RegexOption.IGNORE_CASE),
+            "instrumental" to Regex("""伴奏|纯音乐|消音|(?<![a-z])(instrumental|karaoke|ktv|off\s*vocal)(?![a-z])""", RegexOption.IGNORE_CASE),
+            "cover" to Regex("""翻唱|(?<![a-z])cover(?![a-z])""", RegexOption.IGNORE_CASE),
+            "ringtone" to Regex("""铃声|片段|高潮版|剪辑版|试听版"""),
+            "speed" to Regex("""加速版|降调版|升调版|变速|(?<![a-z])(sped\s*up|slowed|nightcore)(?![a-z])""", RegexOption.IGNORE_CASE),
+            "medley" to Regex("""串烧|合集|联唱"""),
+        )
+
+        internal fun detectedVariantTags(rawTitle: String): Set<String> {
+            if (rawTitle.isBlank()) return emptySet()
+            return buildSet {
+                for ((tag, regex) in VARIANT_TAG_PATTERNS) {
+                    if (regex.containsMatchIn(rawTitle)) add(tag)
+                }
+            }
+        }
+
+        internal fun extractArtistTokens(rawArtist: String): List<String> =
+            rawArtist.split('/', '、', ',', '，', ';', '；', '&', '+')
+                .map { normalizeMatchTitle(it) }
+                .filter { it.isNotBlank() }
+                .distinct()
+
+        internal fun buildFallbackQueries(target: Song): List<String> {
+            val full = "${target.name} ${target.artist}".trim()
+            if (full.isBlank()) return emptyList()
+            val cleanTitle = target.name
+                .replace(Regex("""\([^)]*\)|（[^）]*）|\[[^]]*]"""), " ")
+                .replace(Regex("""(?i)\b(feat\.?|ft\.?)\b.*$"""), " ")
+                .replace(Regex("""\s+"""), " ")
+                .trim()
+            val primaryArtist = target.artist
+                .split('/', '、', ',', '，', ';', '；', '&', '+')
+                .firstOrNull { it.isNotBlank() }
+                ?.trim()
+                .orEmpty()
+            val simplified = "$cleanTitle $primaryArtist".trim()
+            return buildList {
+                add(full)
+                if (simplified.isNotBlank() && !simplified.equals(full, ignoreCase = true)) {
+                    add(simplified)
+                }
+            }
+        }
+
         internal fun normalizeMatchTitle(raw: String): String =
             raw.lowercase(Locale.ROOT)
                 .replace(Regex("\\([^)]*\\)|（[^）]*）|\\[[^]]*]"), "")
@@ -1055,25 +1193,65 @@ class MusicAggregator(
         }
 
         /**
-         * 从候选搜索结果中选取最匹配目标曲目的条目：
-         * 1) 规范化标题互相包含；2) 时长兼容（硬性淘汰已知且严重不符的候选）；3) 艺人互相包含优先。
+         * 从候选搜索结果中按综合得分选取最匹配目标曲目的条目：
+         * 1) 规范化标题互相包含；2) 时长兼容；3) 目标非 Live/DJ/伴奏/翻唱等变体时严厉拦截变体错配；
+         * 4) 综合精确标题、主唱/多歌手重合度与时长接近度打分择优。
          */
         internal fun selectFallbackCandidate(target: Song, candidates: List<Song>): Song? {
             val tName = normalizeMatchTitle(target.name)
             if (tName.isBlank()) return null
-            val tArtist = normalizeMatchTitle(target.artist)
-            val nameMatches = candidates.filter { c ->
+            val targetVariants = detectedVariantTags(target.name)
+            val targetArtists = extractArtistTokens(target.artist)
+            val primaryArtist = targetArtists.firstOrNull().orEmpty()
+
+            var bestSong: Song? = null
+            var bestScore = Int.MIN_VALUE
+
+            for (c in candidates) {
                 val cn = normalizeMatchTitle(c.name)
-                cn.isNotBlank() && (cn.contains(tName) || tName.contains(cn))
+                if (cn.isBlank() || !(cn.contains(tName) || tName.contains(cn))) continue
+                if (!durationCompatible(target.duration, c.duration)) continue
+
+                val candVariants = detectedVariantTags(c.name)
+                val extraUnwantedVariants = candVariants - targetVariants
+                // Hard-reject DJ / Remix / Instrumental / Ringtone / Speed / Medley mismatches;
+                // softly penalize Live / Cover so studio always wins when available while
+                // preserving last-resort fallback if only a Live version exists.
+                if (extraUnwantedVariants.any { it !in SOFT_VARIANT_TAGS }) continue
+
+                var score = if (cn == tName) 100 else 40
+                if (extraUnwantedVariants.isNotEmpty()) {
+                    score -= 90 * extraUnwantedVariants.size
+                } else if (targetVariants.isNotEmpty() && candVariants == targetVariants) {
+                    score += 25
+                }
+
+                val candArtists = extractArtistTokens(c.artist)
+                if (targetArtists.isNotEmpty() && candArtists.isNotEmpty()) {
+                    val primaryMatched = primaryArtist.isNotEmpty() && candArtists.any { ca ->
+                        ca == primaryArtist || ca.contains(primaryArtist) || primaryArtist.contains(ca)
+                    }
+                    val anyOverlap = candArtists.any { ca ->
+                        targetArtists.any { ta -> ca == ta || ca.contains(ta) || ta.contains(ca) }
+                    }
+                    score += when {
+                        primaryMatched -> 80
+                        anyOverlap -> 50
+                        else -> -25
+                    }
+                }
+
+                if (target.duration > 0 && c.duration > 0) {
+                    val diff = kotlin.math.abs(target.duration - c.duration)
+                    score += (30 - diff.coerceAtMost(30))
+                }
+
+                if (score > bestScore) {
+                    bestScore = score
+                    bestSong = c
+                }
             }
-            if (nameMatches.isEmpty()) return null
-            val eligible = nameMatches.filter { durationCompatible(target.duration, it.duration) }
-            if (eligible.isEmpty()) return null
-            if (tArtist.isBlank()) return eligible.firstOrNull()
-            return eligible.firstOrNull { c ->
-                val ca = normalizeMatchTitle(c.artist)
-                ca.contains(tArtist) || tArtist.contains(ca)
-            } ?: eligible.firstOrNull()
+            return bestSong
         }
 
         internal fun <T> interleaveResults(lists: List<List<T>>): List<T> {
