@@ -19,7 +19,13 @@ import java.net.URLDecoder
 import java.net.URLEncoder
 import java.security.MessageDigest
 import java.util.Locale
+import java.util.concurrent.Callable
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 
 data class CuratedPodcast(
     val id: String,
@@ -31,6 +37,7 @@ data class CuratedPodcast(
     val levelTag: String,
     val description: String,
     val itunesId: String = "",
+    val hasNativeSubtitles: Boolean = false,
 )
 
 /**
@@ -55,6 +62,8 @@ class PodcastProvider : MusicProvider {
         maxEntries = 24,
         ttlMs = TRANSCRIPT_CACHE_TTL_MS,
     )
+
+    private val inFlightFeeds = ConcurrentHashMap<String, CompletableFuture<Pair<Playlist, List<Song>>?>>()
 
     override fun searchSongs(keyword: String, limit: Int, page: Int): List<Song> {
         val q = keyword.trim()
@@ -154,23 +163,27 @@ class PodcastProvider : MusicProvider {
 
     override fun getPlaylistCategories(): List<PlaylistCategory> {
         return CATEGORIES.map { (id, label) ->
-            val count = if (id == CAT_ALL) CURATED_PODCASTS.size else CURATED_PODCASTS.count { it.categoryId == id }
+            val count = when (id) {
+                CAT_ALL -> CURATED_PODCASTS.size
+                CAT_SYNCED -> CURATED_PODCASTS.count { it.hasNativeSubtitles }
+                else -> CURATED_PODCASTS.count { it.categoryId == id }
+            }
             PlaylistCategory(
                 id = id,
                 name = label,
                 source = source.id,
                 count = count,
-                hot = id == CAT_BEGINNER || id == CAT_DAILY,
+                hot = id == CAT_SYNCED || id == CAT_BEGINNER || id == CAT_DAILY,
             )
         }
     }
 
     override fun getCategoryPlaylists(categoryId: String, page: Int, limit: Int): List<Playlist> {
         if (page > 1) return emptyList()
-        val list = if (categoryId.isBlank() || categoryId == CAT_ALL) {
-            CURATED_PODCASTS
-        } else {
-            CURATED_PODCASTS.filter { it.categoryId == categoryId }
+        val list = when {
+            categoryId.isBlank() || categoryId == CAT_ALL -> CURATED_PODCASTS
+            categoryId == CAT_SYNCED -> CURATED_PODCASTS.filter { it.hasNativeSubtitles }
+            else -> CURATED_PODCASTS.filter { it.categoryId == categoryId }
         }
         return list.take(limit).map { item ->
             if (item.itunesId.isNotBlank()) {
@@ -214,11 +227,136 @@ class PodcastProvider : MusicProvider {
             return cached
         }
 
-        // Fast-path 1 (~400ms): Apple Podcasts Episode Lookup JSON API via global/domestic Akamai CDN
+        // Single-Flight deduplication: concurrent callers (e.g. background prewarm + user tap)
+        // share ONE network race instead of saturating the same upstream host.
+        val existingFuture = inFlightFeeds[canonicalKey]
+        if (existingFuture != null) {
+            return runCatching { existingFuture.get(14_000L, TimeUnit.MILLISECONDS) }.getOrNull()
+                ?: readDiskFeedCache(canonicalKey, allowStale = true)
+        }
+        val ownFuture = CompletableFuture<Pair<Playlist, List<Song>>?>()
+        val racedFuture = inFlightFeeds.putIfAbsent(canonicalKey, ownFuture)
+        if (racedFuture != null) {
+            return runCatching { racedFuture.get(14_000L, TimeUnit.MILLISECONDS) }.getOrNull()
+                ?: readDiskFeedCache(canonicalKey, allowStale = true)
+        }
+
+        return try {
+            val result = fetchPlaylistDetailRace(
+                raw = raw,
+                canonicalKey = canonicalKey,
+                preset = preset,
+                directAppleId = directAppleId,
+            )
+            val effective = result ?: readDiskFeedCache(canonicalKey, allowStale = true)
+            ownFuture.complete(effective)
+            effective
+        } catch (t: Throwable) {
+            ownFuture.complete(null)
+            readDiskFeedCache(canonicalKey, allowStale = true)
+        } finally {
+            inFlightFeeds.remove(canonicalKey, ownFuture)
+        }
+    }
+
+    private fun fetchPlaylistDetailRace(
+        raw: String,
+        canonicalKey: String,
+        preset: CuratedPodcast?,
+        directAppleId: String?,
+    ): Pair<Playlist, List<Song>>? {
+        val knownFeedUrl = preset?.feedUrl
+            ?: raw.takeIf { it.startsWith("http://", true) || it.startsWith("https://", true) }
+                ?.takeUnless { extractApplePodcastId(it) != null }
+            ?: directAppleId?.let { itunesToFeedMap[it] }
+
+        val preferRss = preset?.hasNativeSubtitles == true
+
+        // Concurrent Race when both Apple Lookup ID and RSS Feed URL are available:
+        // cuts worst-case 12s serial waits down to 1~3s on mobile/VPN networks.
+        if (!directAppleId.isNullOrBlank() && !knownFeedUrl.isNullOrBlank()) {
+            val appleResult = AtomicReference<Pair<Playlist, List<Song>>?>(null)
+            val rssResult = AtomicReference<Pair<Playlist, List<Song>>?>(null)
+            val firstSuccess = CountDownLatch(1)
+            val bothDone = CountDownLatch(2)
+
+            val appleTask = racePool.submit(Callable {
+                try {
+                    val res = fetchEpisodesViaAppleLookup(
+                        collectionId = directAppleId,
+                        fallbackFeedUrl = knownFeedUrl,
+                        preset = preset,
+                    )
+                    if (res != null && res.second.isNotEmpty()) {
+                        appleResult.set(res)
+                        firstSuccess.countDown()
+                    }
+                    res
+                } finally {
+                    bothDone.countDown()
+                }
+            })
+
+            val rssTask = racePool.submit(Callable {
+                try {
+                    val res = fetchAndParseRssFeed(knownFeedUrl, preset)
+                    if (res != null && res.second.isNotEmpty()) {
+                        rssResult.set(res)
+                        cacheFeedResult(canonicalKey, res)
+                        cacheFeedResult(knownFeedUrl.lowercase(Locale.ROOT), res)
+                        firstSuccess.countDown()
+                    }
+                    res
+                } finally {
+                    bothDone.countDown()
+                }
+            })
+
+            // Wait until either succeeds or both finish (max 11s)
+            val deadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(11_000L)
+            while (firstSuccess.count > 0 && bothDone.count > 0) {
+                val remainMs = TimeUnit.NANOSECONDS.toMillis(deadlineNs - System.nanoTime())
+                if (remainMs <= 0L) break
+                firstSuccess.await(minOf(remainMs, 150L), TimeUnit.MILLISECONDS)
+            }
+
+            // For native-subtitle feeds (TED / Podcasting 2.0), if Apple won first give RSS a short
+            // 1200ms grace window so we return episodes with <podcast:transcript> / go.ted.com links directly.
+            if (preferRss && rssResult.get() == null && appleResult.get() != null && bothDone.count > 0) {
+                bothDone.await(1_200L, TimeUnit.MILLISECONDS)
+            }
+
+            val rssWinner = rssResult.get()
+            if (rssWinner != null && rssWinner.second.isNotEmpty()) {
+                appleTask.cancel(true)
+                cacheFeedResult(canonicalKey, rssWinner)
+                cacheFeedResult(knownFeedUrl.lowercase(Locale.ROOT), rssWinner)
+                return rssWinner
+            }
+
+            val appleWinner = appleResult.get()
+            if (appleWinner != null && appleWinner.second.isNotEmpty()) {
+                // Keep RSS running in background for native-subtitle shows so feedCache upgrades silently
+                if (!preferRss) {
+                    rssTask.cancel(true)
+                }
+                cacheFeedResult(canonicalKey, appleWinner)
+                if (!appleWinner.first.id.equals(canonicalKey, ignoreCase = true)) {
+                    cacheFeedResult(appleWinner.first.id.lowercase(Locale.ROOT), appleWinner)
+                }
+                return appleWinner
+            }
+
+            appleTask.cancel(true)
+            rssTask.cancel(true)
+            return null
+        }
+
+        // Only Apple ID available (no known RSS URL yet)
         if (!directAppleId.isNullOrBlank()) {
             val fromApple = fetchEpisodesViaAppleLookup(
                 collectionId = directAppleId,
-                fallbackFeedUrl = preset?.feedUrl ?: raw.takeIf { it.startsWith("http", true) }.orEmpty(),
+                fallbackFeedUrl = "",
                 preset = preset,
             )
             if (fromApple != null && fromApple.second.isNotEmpty()) {
@@ -230,32 +368,75 @@ class PodcastProvider : MusicProvider {
             }
         }
 
-        // Fast-path 2 (~1.5s): Streaming RSS prefix download (reads only first ~35 <item> blocks, never 15MB!)
-        val feedUrl = preset?.feedUrl ?: resolveFeedUrl(raw)
+        // Direct or resolved RSS feed streaming prefix
+        val feedUrl = knownFeedUrl ?: resolveFeedUrl(raw)
         if (!feedUrl.isNullOrBlank()) {
-            val xmlPrefix = runCatching {
-                fetchRssPrefix(feedUrl, maxItems = MAX_EPISODES, maxBytes = MAX_RSS_PREFIX_BYTES)
-            }.getOrNull().orEmpty()
-            val parsed = parseRssFeed(
-                xml = xmlPrefix,
-                feedUrl = feedUrl,
-                fallbackTitle = preset?.name.orEmpty(),
-                fallbackAuthor = preset?.author.orEmpty(),
-                fallbackCover = preset?.cover.orEmpty(),
-                maxEpisodes = MAX_EPISODES,
-            )
+            val parsed = fetchAndParseRssFeed(feedUrl, preset)
             if (parsed != null && parsed.second.isNotEmpty()) {
                 cacheFeedResult(canonicalKey, parsed)
                 cacheFeedResult(feedUrl.lowercase(Locale.ROOT), parsed)
                 return parsed
             }
         }
+        return null
+    }
 
-        // Offline / transient network fallback: serve stale disk cache if available
-        return readDiskFeedCache(canonicalKey, allowStale = true)
+    private fun fetchAndParseRssFeed(
+        feedUrl: String,
+        preset: CuratedPodcast?,
+    ): Pair<Playlist, List<Song>>? {
+        val xmlPrefix = runCatching {
+            fetchRssPrefix(feedUrl, maxItems = INITIAL_RSS_EPISODES, maxBytes = INITIAL_RSS_PREFIX_BYTES)
+        }.getOrNull().orEmpty()
+        return parseRssFeed(
+            xml = xmlPrefix,
+            feedUrl = feedUrl,
+            fallbackTitle = preset?.name.orEmpty(),
+            fallbackAuthor = preset?.author.orEmpty(),
+            fallbackCover = preset?.cover.orEmpty(),
+            maxEpisodes = MAX_EPISODES,
+        )
+    }
+
+    private fun lookupRssEpisodeMatch(song: Song): Song? {
+        val feedUrl = song.extra[EXTRA_FEED_URL].orEmpty()
+        if (feedUrl.isBlank()) return null
+        val cachedEpisodes = feedCache.get(feedUrl.lowercase(Locale.ROOT))?.second
+        val episodes = cachedEpisodes?.takeIf { list ->
+            list.any {
+                it.extra[EXTRA_TRANSCRIPT_URL].orEmpty().isNotBlank() ||
+                    it.link.contains("go.ted.com/", true) ||
+                    it.link.contains("ted.com/talks/", true)
+            }
+        } ?: runCatching {
+            val xml = fetchRssPrefix(feedUrl, maxItems = 16, maxBytes = 120_000, client = quickProbeClient)
+            parseRssFeed(xml, feedUrl, maxEpisodes = 16)?.second
+        }.getOrNull().orEmpty()
+        return episodes.firstOrNull {
+            it.id == song.id ||
+                it.name.equals(song.name, ignoreCase = true) ||
+                unwrapPodcastTrackingUrl(it.url).equals(unwrapPodcastTrackingUrl(song.url), ignoreCase = true)
+        }
     }
 
     override fun resolveStream(song: Song, quality: AudioQuality, forceRefresh: Boolean): ResolvedStream? {
+        // Direct official ad-free TED HLS audio stream (0ms drift with official EN+ZH VTT subtitles).
+        // On forceRefresh (e.g. HLS failure or DownloadManager MP3 fallback), fall through to direct MP3.
+        if (!forceRefresh && TedPodcastResolver.isTedEpisode(song)) {
+            val tedMedia = TedPodcastResolver.resolveTalkMedia(song) {
+                lookupRssEpisodeMatch(song)?.link
+            }
+            if (tedMedia != null && tedMedia.hlsAudioUrl.startsWith("http")) {
+                return ResolvedStream(
+                    url = tedMedia.hlsAudioUrl,
+                    ext = "m3u8",
+                    bitrate = 128,
+                    size = 0L,
+                    headers = mapOf("User-Agent" to HttpClientFactory.UA_CHROME),
+                )
+            }
+        }
+
         val rawOriginalUrl = song.extra[EXTRA_RAW_AUDIO_URL].orEmpty().trim().ensureHttps()
         val primaryUrl = song.url.trim().ensureHttps()
         // On forceRefresh (triggered automatically by PlayerController if direct CDN returns 403/404),
@@ -294,31 +475,44 @@ class PodcastProvider : MusicProvider {
     override fun getLyrics(song: Song): ParsedLyrics {
         transcriptCache.get(song.uniqueKey)?.let { return it }
 
+        // Path 1: Official TED human-translated EN + ZH-CN/ZH-TW WebVTT (0ms drift with TED HLS audio)
+        if (TedPodcastResolver.isTedEpisode(song)) {
+            val tedMedia = TedPodcastResolver.resolveTalkMedia(song) {
+                lookupRssEpisodeMatch(song)?.link
+            }
+            if (tedMedia != null) {
+                val tedLyrics = TedPodcastResolver.fetchBilingualLyrics(tedMedia)
+                if (tedLyrics != null && !tedLyrics.isEmpty) {
+                    transcriptCache.put(song.uniqueKey, tedLyrics)
+                    return tedLyrics
+                }
+            }
+        }
+
         var transcriptUrl = song.extra[EXTRA_TRANSCRIPT_URL].orEmpty().ensureHttps()
         var transcriptType = song.extra[EXTRA_TRANSCRIPT_TYPE].orEmpty()
+        var transcriptZhUrl = song.extra[EXTRA_TRANSCRIPT_ZH_URL].orEmpty().ensureHttps()
+        var transcriptZhType = song.extra[EXTRA_TRANSCRIPT_ZH_TYPE].orEmpty()
         var shownotes = episodeNotesCache.get(song.uniqueKey)
             ?.takeIf { it.length >= song.extra[EXTRA_SHOWNOTES].orEmpty().length }
             ?: song.extra[EXTRA_SHOWNOTES].orEmpty()
         var durationSec = song.duration
 
-        // Only probe RSS prefix for <podcast:transcript> when notes are missing/short, with a tight 3s client
-        // so a slow overseas RSS server can NEVER cause getLyrics() to time out and drop existing notes.
-        if (transcriptUrl.isBlank() && shownotes.length < 160) {
+        // Enrich Podcasting 2.0 <podcast:transcript> from RSS when episode arrived via Apple Lookup fast-path
+        if (transcriptUrl.isBlank()) {
             val feedUrl = song.extra[EXTRA_FEED_URL].orEmpty()
-            if (feedUrl.isNotBlank()) {
-                val cachedEpisodes = feedCache.get(feedUrl.lowercase(Locale.ROOT))?.second
-                val episodes = cachedEpisodes ?: runCatching {
-                    val xml = fetchRssPrefix(feedUrl, maxItems = 18, maxBytes = 140_000, client = quickProbeClient)
-                    parseRssFeed(xml, feedUrl, maxEpisodes = 18)?.second
-                }.getOrNull().orEmpty()
-                val matched = episodes.firstOrNull {
-                    it.id == song.id ||
-                        it.name.equals(song.name, ignoreCase = true) ||
-                        unwrapPodcastTrackingUrl(it.url).equals(unwrapPodcastTrackingUrl(song.url), ignoreCase = true)
-                }
+            val shouldProbeRss = feedUrl.isNotBlank() && (
+                shownotes.length < 160 ||
+                    CURATED_PODCASTS.any { it.hasNativeSubtitles && it.feedUrl.equals(feedUrl, ignoreCase = true) } ||
+                    feedCache.get(feedUrl.lowercase(Locale.ROOT)) != null
+                )
+            if (shouldProbeRss) {
+                val matched = lookupRssEpisodeMatch(song)
                 if (matched != null) {
                     transcriptUrl = matched.extra[EXTRA_TRANSCRIPT_URL].orEmpty().ensureHttps()
                     transcriptType = matched.extra[EXTRA_TRANSCRIPT_TYPE].orEmpty()
+                    transcriptZhUrl = matched.extra[EXTRA_TRANSCRIPT_ZH_URL].orEmpty().ensureHttps()
+                    transcriptZhType = matched.extra[EXTRA_TRANSCRIPT_ZH_TYPE].orEmpty()
                     val candidateNotes = episodeNotesCache.get(matched.uniqueKey)
                         .orEmpty()
                         .ifBlank { matched.extra[EXTRA_SHOWNOTES].orEmpty() }
@@ -330,18 +524,32 @@ class PodcastProvider : MusicProvider {
             }
         }
 
+        // Path 2: Native Podcasting 2.0 <podcast:transcript> (SRT / WebVTT / JSON)
         if (transcriptUrl.isNotBlank()) {
+            val zhFuture = if (transcriptZhUrl.isNotBlank()) {
+                CompletableFuture.supplyAsync({ runCatching { fastGetString(transcriptZhUrl) }.getOrNull().orEmpty() }, racePool)
+            } else null
             val rawTranscript = runCatching { fastGetString(transcriptUrl) }.getOrNull().orEmpty()
             if (rawTranscript.isNotBlank()) {
                 val parsed = LyricParser.parsePodcastTranscript(rawTranscript, transcriptType, durationSec)
                 if (!parsed.isEmpty) {
-                    transcriptCache.put(song.uniqueKey, parsed)
-                    return parsed
+                    val finalLyrics = if (parsed.isTimed && zhFuture != null) {
+                        val rawZh = runCatching { zhFuture.get(4_500L, TimeUnit.MILLISECONDS) }.getOrDefault("")
+                        val zhParsed = if (rawZh.isNotBlank()) {
+                            LyricParser.parsePodcastTranscript(rawZh, transcriptZhType, durationSec)
+                        } else ParsedLyrics()
+                        if (zhParsed.isTimed && !zhParsed.isEmpty) {
+                            val merged = LyricParser.mergeBilingualTimedLines(parsed.lines, zhParsed.lines)
+                            ParsedLyrics(lines = merged, rawLrc = LyricParser.exportStandardLrc(merged), isTimed = true)
+                        } else parsed
+                    } else parsed
+                    transcriptCache.put(song.uniqueKey, finalLyrics)
+                    return finalLyrics
                 }
             }
         }
 
-        // VOA Learning English RSS omits <description>, while the episode <link> HTML contains the full script
+        // Path 3: VOA Learning English article text (static reading script, untimed)
         if (shownotes.length < 80 && song.link.contains("voanews.com/a/", ignoreCase = true)) {
             val voaScript = fetchVoaArticleTranscript(song.link)
             if (voaScript.isNotBlank()) {
@@ -350,36 +558,30 @@ class PodcastProvider : MusicProvider {
             }
         }
 
+        // Path 4: Static show notes / chapter outline (NEVER fabricates fake timestamps)
         if (shownotes.isNotBlank()) {
-            val fallback = LyricParser.parsePlainTextAsLyrics(shownotes, durationSec)
-            if (!fallback.isEmpty) {
-                transcriptCache.put(song.uniqueKey, fallback)
-                return fallback
+            val notes = LyricParser.parsePlainTextAsLyrics(shownotes, durationSec)
+            if (!notes.isEmpty) {
+                transcriptCache.put(song.uniqueKey, notes)
+                return notes
             }
-        }
-
-        // Last-resort English title cue so the lyrics slot never stays completely blank on minimal feeds
-        val titleFallback = buildList {
-            if (song.name.isNotBlank()) add(song.name.trim())
-            if (song.album.isNotBlank() && !song.album.equals(song.name, ignoreCase = true)) {
-                add("From ${song.album.trim()} · ${song.artist.trim()}".trimEnd(' ', '·'))
-            }
-        }.joinToString("\n")
-        if (titleFallback.isNotBlank()) {
-            val minimal = LyricParser.parsePlainTextAsLyrics(titleFallback, durationSec)
-            if (!minimal.isEmpty) return minimal
         }
         return ParsedLyrics()
     }
 
     /**
-     * Pre-warms the top curated shows silently in background so tapping them on Discover opens in 0ms.
+     * Gently pre-warms at most [count] curated shows serially in low priority without colliding with user taps.
      */
-    fun prewarmTopCurated(count: Int = 4) {
-        CURATED_PODCASTS.take(count).forEach { item ->
+    fun prewarmTopCurated(count: Int = 2) {
+        var warmed = 0
+        for (item in CURATED_PODCASTS) {
+            if (warmed >= count) break
             val key = item.feedUrl.lowercase(Locale.ROOT)
-            if (feedCache.get(key) == null) {
-                runCatching { getPlaylistDetail(item.feedUrl) }
+            if (feedCache.get(key) != null || readDiskFeedCache(key, allowStale = false) != null) continue
+            runCatching { getPlaylistDetail(item.feedUrl) }
+            warmed++
+            if (warmed < count) {
+                runCatching { Thread.sleep(500L) }
             }
         }
     }
@@ -557,10 +759,13 @@ class PodcastProvider : MusicProvider {
         const val EXTRA_RAW_AUDIO_URL = "rawAudioUrl"
         const val EXTRA_TRANSCRIPT_URL = "transcriptUrl"
         const val EXTRA_TRANSCRIPT_TYPE = "transcriptType"
+        const val EXTRA_TRANSCRIPT_ZH_URL = "transcriptZhUrl"
+        const val EXTRA_TRANSCRIPT_ZH_TYPE = "transcriptZhType"
         const val EXTRA_SHOWNOTES = "shownotes"
         const val EXTRA_PUB_DATE = "pubDate"
 
         private const val CAT_ALL = "all"
+        private const val CAT_SYNCED = "synced"
         private const val CAT_BEGINNER = "beginner"
         private const val CAT_DAILY = "daily"
         private const val CAT_TALKS = "talks"
@@ -568,13 +773,19 @@ class PodcastProvider : MusicProvider {
         private const val CAT_TECH = "tech"
 
         private const val MAX_EPISODES = 40
-        private const val APPLE_LOOKUP_EPISODE_LIMIT = 35
+        private const val INITIAL_RSS_EPISODES = 14
+        private const val APPLE_LOOKUP_EPISODE_LIMIT = 24
+        private const val INITIAL_RSS_PREFIX_BYTES = 110 * 1024
         private const val MAX_RSS_PREFIX_BYTES = 280 * 1024
         private const val MAX_SHOWNOTES_CHARS = 12_000
         private const val INLINE_SHOWNOTES_CHARS = 2_400
         private const val FEED_CACHE_TTL_MS = 30 * 60_000L
         private const val DISK_FEED_FRESH_TTL_MS = 2 * 60 * 60_000L
         private const val TRANSCRIPT_CACHE_TTL_MS = 30 * 60_000L
+
+        private val racePool = Executors.newCachedThreadPool { r ->
+            Thread(r, "podcast-race").apply { isDaemon = true }
+        }
 
         private val PODCAST_HEADERS = mapOf(
             "User-Agent" to HttpClientFactory.UA_ANDROID_SEARCH,
@@ -663,6 +874,7 @@ class PodcastProvider : MusicProvider {
 
         val CATEGORIES: List<Pair<String, String>> = listOf(
             CAT_ALL to "全部精选",
+            CAT_SYNCED to "原生逐句字幕",
             CAT_BEGINNER to "精听入门",
             CAT_DAILY to "日常口语",
             CAT_TALKS to "演讲与故事",
@@ -672,14 +884,86 @@ class PodcastProvider : MusicProvider {
 
         val CURATED_PODCASTS: List<CuratedPodcast> = listOf(
             CuratedPodcast(
+                id = "ted_talks_daily",
+                name = "TED Talks Daily",
+                author = "TED",
+                feedUrl = "https://feeds.acast.com/public/shows/67587e77c705e441797aff96",
+                cover = "https://is1-ssl.mzstatic.com/image/thumb/Podcasts116/v4/2e/cf/99/2ecf996f-71f7-604f-b0a0-43116b9d6619/mza_10257768296573848480.png/600x600bb.jpg",
+                categoryId = CAT_TALKS,
+                levelTag = "官方纯净源 · 中英人工逐句字幕",
+                description = "直连 TED 官方无广告音频流与人工校对中英双语逐句 VTT 字幕，毫秒级精准同步。",
+                itunesId = "160904630",
+                hasNativeSubtitles = true,
+            ),
+            CuratedPodcast(
+                id = "stuff_you_should_know",
+                name = "Stuff You Should Know",
+                author = "iHeartPodcasts",
+                feedUrl = "https://www.omnycontent.com/d/playlist/e73c998e-6e60-432f-8610-ae210140c5b1/a91018a4-ea4f-4130-bf55-ae270180c327/44710ecc-10bb-48d1-93c7-ae270180c33e/podcast.rss",
+                cover = "https://is1-ssl.mzstatic.com/image/thumb/Podcasts221/v4/aa/82/91/aa82912f-23ee-6f6a-583c-a4e993164d0e/mza_12111158076643383507.jpg/600x600bb.jpg",
+                categoryId = CAT_TALKS,
+                levelTag = "原生字幕 · 百科趣味精听",
+                description = "全球最受欢迎的科普叙事播客之一，原生提供 Podcasting 2.0 逐句 SRT/VTT 时间轴字幕并自动配中文译文。",
+                itunesId = "278981407",
+                hasNativeSubtitles = true,
+            ),
+            CuratedPodcast(
+                id = "podnews_daily",
+                name = "Podnews Daily",
+                author = "Podnews",
+                feedUrl = "https://podnews.net/rss",
+                cover = "https://is1-ssl.mzstatic.com/image/thumb/Podcasts211/v4/75/67/f4/7567f44f-d7b7-05a6-5954-7bca55cb670c/mza_17183189248787065716.png/600x600bb.jpg",
+                categoryId = CAT_NEWS,
+                levelTag = "原生字幕 · 4分钟每日速听",
+                description = "每天 4 分钟清晰英文资讯简报，原生内置逐句 WebVTT 字幕，通勤晨跑零负担。",
+                itunesId = "1375125990",
+                hasNativeSubtitles = true,
+            ),
+            CuratedPodcast(
+                id = "darknet_diaries",
+                name = "Darknet Diaries",
+                author = "Jack Rhysider",
+                feedUrl = "https://feeds.megaphone.fm/darknetdiaries",
+                cover = "https://is1-ssl.mzstatic.com/image/thumb/Podcasts122/v4/3a/80/a7/3a80a7db-5620-f77b-9935-016e61cc2fbc/mza_9399859904175514567.jpg/600x600bb.jpg",
+                categoryId = CAT_TECH,
+                levelTag = "原生字幕 · 网络安全故事",
+                description = "真实黑客与网络安全纪实故事，语速清晰有代入感，原生提供 WebVTT 逐句字幕。",
+                itunesId = "1296350485",
+                hasNativeSubtitles = true,
+            ),
+            CuratedPodcast(
+                id = "python_bytes",
+                name = "Python Bytes",
+                author = "Michael Kennedy & Brian Okken",
+                feedUrl = "https://pythonbytes.fm/episodes/rss",
+                cover = "https://is1-ssl.mzstatic.com/image/thumb/Podcasts211/v4/30/f9/a7/30f9a7ca-3868-720d-0de8-c2fdeead9ae5/mza_3229621282139207112.jpg/600x600bb.jpg",
+                categoryId = CAT_TECH,
+                levelTag = "原生字幕 · 科技开发快讯",
+                description = "每周精选编程与 AI 热点头条，原生附带 WebVTT 逐句时间轴字幕与自动中文译文。",
+                itunesId = "1173690032",
+                hasNativeSubtitles = true,
+            ),
+            CuratedPodcast(
+                id = "talk_python",
+                name = "Talk Python To Me",
+                author = "Michael Kennedy",
+                feedUrl = "https://talkpython.fm/episodes/rss",
+                cover = "https://is1-ssl.mzstatic.com/image/thumb/Podcasts221/v4/7f/ee/d3/7feed322-e0d8-0868-a6f2-afcd25832018/mza_14034932616368773461.jpg/600x600bb.jpg",
+                categoryId = CAT_TECH,
+                levelTag = "原生字幕 · 开发者深度访谈",
+                description = "高质量英文开发者与 AI 工程访谈，每期原生提供 WebVTT 逐句字幕。",
+                itunesId = "979020229",
+                hasNativeSubtitles = true,
+            ),
+            CuratedPodcast(
                 id = "thinking_in_english",
                 name = "Thinking in English",
                 author = "Tom Wilkinson",
                 feedUrl = "https://feeds.megaphone.fm/ARML8307714981",
                 cover = "https://is1-ssl.mzstatic.com/image/thumb/Podcasts211/v4/9b/63/9b/9b639b69-413b-6c40-2b08-6d71ca0d1d4f/mza_14691032682552505509.jpg/600x600bb.jpg",
                 categoryId = CAT_BEGINNER,
-                levelTag = "双语友好 · 附完整英文讲义",
-                description = "专为英语学习者打造的慢中速话题精讲，每期自带详尽英文讲义与核心词汇。",
+                levelTag = "英音慢中速 · 附英文导读",
+                description = "专为英语学习者打造的慢中速话题精讲，每期自带详尽英文导读与核心词汇。",
                 itunesId = "1535401964",
             ),
             CuratedPodcast(
@@ -703,17 +987,6 @@ class PodcastProvider : MusicProvider {
                 levelTag = "美音 · 每日12分钟",
                 description = "每天 12 分钟速览全球头条，晨跑通勤必听。",
                 itunesId = "1222114325",
-            ),
-            CuratedPodcast(
-                id = "ted_talks_daily",
-                name = "TED Talks Daily",
-                author = "TED",
-                feedUrl = "https://feeds.acast.com/public/shows/67587e77c705e441797aff96",
-                cover = "https://is1-ssl.mzstatic.com/image/thumb/Podcasts116/v4/2e/cf/99/2ecf996f-71f7-604f-b0a0-43116b9d6619/mza_10257768296573848480.png/600x600bb.jpg",
-                categoryId = CAT_TALKS,
-                levelTag = "演讲 · 10~15分钟",
-                description = "每日精选 TED 英文演讲，拓展视野与学术/职场听力。",
-                itunesId = "160904630",
             ),
             CuratedPodcast(
                 id = "easy_stories_english",
@@ -963,12 +1236,13 @@ class PodcastProvider : MusicProvider {
 
         /**
          * Streams an RSS XML response and terminates the socket immediately once [maxItems] `</item>` blocks
-         * or [maxBytes] have been read, cutting 10–20MB mega-feed fetches from >12s down to ~1.5s.
+         * or [maxBytes] have been read. Tolerates mid-stream socket timeouts by returning any complete
+         * `<item>` blocks already buffered instead of discarding the whole response.
          */
         internal fun fetchRssPrefix(
             url: String,
-            maxItems: Int = MAX_EPISODES,
-            maxBytes: Int = MAX_RSS_PREFIX_BYTES,
+            maxItems: Int = INITIAL_RSS_EPISODES,
+            maxBytes: Int = INITIAL_RSS_PREFIX_BYTES,
             client: OkHttpClient = podcastFastClient,
         ): String {
             val reqBuilder = Request.Builder().url(url).get()
@@ -980,19 +1254,30 @@ class PodcastProvider : MusicProvider {
                 val out = ByteArrayOutputStream(minOf(maxBytes, 64 * 1024))
                 val buf = ByteArray(16 * 1024)
                 var checkEvery = 0
-                while (out.size() < maxBytes) {
-                    val n = stream.read(buf)
-                    if (n <= 0) break
-                    out.write(buf, 0, n)
-                    checkEvery += n
-                    if (checkEvery >= 32 * 1024) {
-                        checkEvery = 0
+                try {
+                    while (out.size() < maxBytes) {
+                        val n = stream.read(buf)
+                        if (n <= 0) break
+                        out.write(buf, 0, n)
+                        checkEvery += n
+                        if (checkEvery >= 16 * 1024) {
+                            checkEvery = 0
+                            val partial = String(out.toByteArray(), Charsets.UTF_8)
+                            if (ITEM_CLOSE_RE.findAll(partial).count() >= maxItems) {
+                                runCatching { call.cancel() }
+                                return partial
+                            }
+                        }
+                    }
+                } catch (io: java.io.IOException) {
+                    if (out.size() > 0) {
                         val partial = String(out.toByteArray(), Charsets.UTF_8)
-                        if (ITEM_CLOSE_RE.findAll(partial).count() >= maxItems) {
+                        if (ITEM_CLOSE_RE.containsMatchIn(partial)) {
                             runCatching { call.cancel() }
                             return partial
                         }
                     }
+                    throw io
                 }
                 if (out.size() >= maxBytes) {
                     runCatching { call.cancel() }
@@ -1097,16 +1382,20 @@ class PodcastProvider : MusicProvider {
                     .ifBlank { extractTagText(block, "description") }
                     .ifBlank { extractTagText(block, "itunes:summary") }
                     .take(MAX_SHOWNOTES_CHARS)
-                val transcript = pickBestTranscript(block)
+                val (primaryTranscript, zhTranscript) = extractBestTranscripts(block)
                 val ext = inferExtFromUrl(cleanAudioUrl, extFromMime(encType))
                 val epId = stableEpisodeId(guid.ifBlank { rawAudioUrl }, title)
 
                 val extra = buildMap {
                     put(EXTRA_FEED_URL, feedUrl)
                     if (rawAudioUrl != cleanAudioUrl) put(EXTRA_RAW_AUDIO_URL, rawAudioUrl)
-                    if (transcript != null) {
-                        put(EXTRA_TRANSCRIPT_URL, transcript.first)
-                        put(EXTRA_TRANSCRIPT_TYPE, transcript.second)
+                    if (primaryTranscript != null) {
+                        put(EXTRA_TRANSCRIPT_URL, primaryTranscript.first)
+                        put(EXTRA_TRANSCRIPT_TYPE, primaryTranscript.second)
+                    }
+                    if (zhTranscript != null) {
+                        put(EXTRA_TRANSCRIPT_ZH_URL, zhTranscript.first)
+                        put(EXTRA_TRANSCRIPT_ZH_TYPE, zhTranscript.second)
                     }
                     if (shownotes.isNotBlank()) put(EXTRA_SHOWNOTES, shownotes.take(INLINE_SHOWNOTES_CHARS))
                     if (pubDate.isNotBlank()) put(EXTRA_PUB_DATE, pubDate)
@@ -1160,12 +1449,20 @@ class PodcastProvider : MusicProvider {
             }
         }
 
-        private fun pickBestTranscript(itemBlock: String): Pair<String, String>? {
+        private data class TranscriptCandidate(
+            val rank: Int,
+            val url: String,
+            val type: String,
+            val language: String,
+        )
+
+        private fun extractBestTranscripts(itemBlock: String): Pair<Pair<String, String>?, Pair<String, String>?> {
             val candidates = TRANSCRIPT_TAG_RE.findAll(itemBlock).mapNotNull { m ->
                 val attrs = parseAttributes(m.groupValues[1])
                 val url = decodeXmlEntities(attrs["url"].orEmpty()).trim().ensureHttps()
                 if (!url.startsWith("http")) return@mapNotNull null
                 val type = attrs["type"].orEmpty().lowercase(Locale.ROOT)
+                val lang = attrs["language"].orEmpty().lowercase(Locale.ROOT).trim()
                 val rank = when {
                     type.contains("srt") || type.contains("subrip") || url.endsWith(".srt", true) -> 1
                     type.contains("vtt") || url.endsWith(".vtt", true) -> 2
@@ -1173,10 +1470,25 @@ class PodcastProvider : MusicProvider {
                     type.contains("plain") || url.endsWith(".txt", true) -> 4
                     else -> 5
                 }
-                Triple(rank, url, type)
+                TranscriptCandidate(rank, url, type, lang)
             }.toList()
-            val best = candidates.minByOrNull { it.first } ?: return null
-            return best.second to best.third
+            if (candidates.isEmpty()) return null to null
+
+            val zhCandidates = candidates.filter { it.language.startsWith("zh") }
+            val nonZhCandidates = candidates.filterNot { it.language.startsWith("zh") }
+            val bestPrimary = (nonZhCandidates.ifEmpty { candidates }).minByOrNull { it.rank }
+            val bestZh = zhCandidates
+                .filter { it.rank <= 3 && it.url != bestPrimary?.url }
+                .minByOrNull {
+                    // Prefer zh-cn / zh-hans over zh-tw / generic zh, then format rank
+                    val langBias = when {
+                        it.language.contains("cn") || it.language.contains("hans") -> 0
+                        it.language == "zh" -> 1
+                        else -> 2
+                    }
+                    langBias * 10 + it.rank
+                }
+            return bestPrimary?.let { it.url to it.type } to bestZh?.let { it.url to it.type }
         }
 
         private fun extractTagText(xml: String, tagName: String): String {

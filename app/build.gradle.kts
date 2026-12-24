@@ -18,8 +18,8 @@ android {
         applicationId = "com.gomusicdl.android"
         minSdk = 26
         targetSdk = 34
-        versionCode = 35
-        versionName = "1.8.3"
+        versionCode = 36
+        versionName = "1.8.4"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
@@ -104,8 +104,9 @@ dependencies {
     implementation("androidx.compose.material3:material3")
     implementation("androidx.compose.material:material-icons-extended")
 
-    // Media3 ExoPlayer + Background MediaSession + Disk Cache
+    // Media3 ExoPlayer + HLS (TED ad-free audio) + Background MediaSession + Disk Cache
     implementation("androidx.media3:media3-exoplayer:1.5.1")
+    implementation("androidx.media3:media3-exoplayer-hls:1.5.1")
     implementation("androidx.media3:media3-session:1.5.1")
     implementation("androidx.media3:media3-datasource-okhttp:1.5.1")
     implementation("androidx.media3:media3-database:1.5.1")

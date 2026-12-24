@@ -12,6 +12,7 @@ import android.util.Log
 import androidx.core.content.ContextCompat
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
+import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
@@ -1051,14 +1052,21 @@ class PlayerController(
             }
             .build()
 
+        val isHls = stream.ext.equals("m3u8", ignoreCase = true) ||
+            playUri.contains(".m3u8", ignoreCase = true)
+
         val mediaItemBuilder = MediaItem.Builder()
             .setUri(playUri)
             .setMediaId(song.uniqueKey)
             .setMediaMetadata(metadata)
 
-        // Attach deterministic cache key only for full non-encrypted HTTP streams so a preview clip
-        // never pollutes the full-track cache entry shared with DownloadManager.
-        if (!isEncrypted && !stream.isPreview && playUri.startsWith("http")) {
+        if (isHls) {
+            mediaItemBuilder.setMimeType(MimeTypes.APPLICATION_M3U8)
+        }
+
+        // Attach deterministic cache key only for single-file non-encrypted HTTP streams.
+        // HLS (.m3u8) fetches a manifest plus multiple media segments, so a shared customCacheKey would collide.
+        if (!isHls && !isEncrypted && !stream.isPreview && playUri.startsWith("http")) {
             mediaItemBuilder.setCustomCacheKey(
                 AudioCacheManager.buildCacheKey(actualSong, stream.ext, stream.bitrate)
             )

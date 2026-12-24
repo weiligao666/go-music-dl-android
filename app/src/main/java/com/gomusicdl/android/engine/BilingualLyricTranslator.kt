@@ -29,7 +29,7 @@ object BilingualLyricTranslator {
 
     private const val BATCH_MAX_LINES = 18
     private const val BATCH_MAX_CHARS = 1_500
-    private const val MAX_TRANSLATED_LINES = 160
+    private const val MAX_TRANSLATED_LINES = 450
     private const val CONCURRENT_BATCHES = 3
 
     private val memoryCache = TimedLruCache<String, List<String>>(
@@ -116,7 +116,8 @@ object BilingualLyricTranslator {
         }
         ParsedLyrics(
             lines = updatedLines,
-            rawLrc = LyricParser.exportStandardLrc(updatedLines),
+            rawLrc = if (lyrics.isTimed) LyricParser.exportStandardLrc(updatedLines) else "",
+            isTimed = lyrics.isTimed,
         )
     }
 

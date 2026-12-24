@@ -389,12 +389,27 @@ class DownloadManager(
                                 message = if (forceRefreshUrl) "链接已过期，正在刷新音质链接..." else "正在解析音质链接...",
                             )
                         }
-                        val fresh = aggregator.resolveStream(
+                        var fresh = aggregator.resolveStream(
                             song = song,
                             quality = quality,
-                            allowCrossSourceFallback = curSettings.autoSwitchSource,
+                            allowCrossSourceFallback = curSettings.autoSwitchSource && song.source != com.gomusicdl.android.model.MusicSource.PODCAST.id,
                             forceRefresh = forceRefreshUrl,
                         )
+                        // Single-file download cannot save an HLS (.m3u8) playlist directly:
+                        // re-resolve with forceRefresh=true so TED / HLS podcasts return their direct MP3 URL.
+                        if (fresh != null && (fresh.second.ext.equals("m3u8", ignoreCase = true) ||
+                                fresh.second.url.contains(".m3u8", ignoreCase = true))
+                        ) {
+                            val directFallback = aggregator.resolveStream(
+                                song = song,
+                                quality = quality,
+                                allowCrossSourceFallback = false,
+                                forceRefresh = true,
+                            )
+                            if (directFallback != null && !directFallback.second.ext.equals("m3u8", ignoreCase = true)) {
+                                fresh = directFallback
+                            }
+                        }
                         if (fresh == null) {
                             val postTransport = NetworkQualityPolicy.detectTransport(context)
                             if (!DownloadRetryPolicy.canDownloadOnTransport(postTransport, curSettings.wifiOnlyDownload)) {

@@ -3,10 +3,13 @@ package com.gomusicdl.android
 import com.gomusicdl.android.engine.BilingualLyricTranslator
 import com.gomusicdl.android.engine.LyricParser
 import com.gomusicdl.android.engine.PodcastProvider
+import com.gomusicdl.android.engine.SourceCircuitBreaker
+import com.gomusicdl.android.engine.TedPodcastResolver
 import com.gomusicdl.android.model.LyricLine
 import com.gomusicdl.android.model.LyricSecondaryMode
 import com.gomusicdl.android.model.MusicSource
 import com.gomusicdl.android.model.ParsedLyrics
+import com.gomusicdl.android.model.Song
 import com.gomusicdl.android.ui.screens.resolveEffectiveSecondaryMode
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
@@ -98,9 +101,13 @@ class PodcastFeaturesTest {
         assertEquals(615_000L, chapterLyrics.lines[2].startMs)
 
         val plainOnly = "<p>First sentence for listening practice. Second sentence with useful idioms!</p>"
-        val distributed = LyricParser.parsePlainTextAsLyrics(plainOnly, durationSec = 60)
-        assertTrue(distributed.lines.isNotEmpty())
-        assertTrue(distributed.lines.first().text.contains("First sentence"))
+        val untimed = LyricParser.parsePlainTextAsLyrics(plainOnly, durationSec = 60)
+        assertTrue(untimed.lines.isNotEmpty())
+        assertTrue(untimed.lines.first().text.contains("First sentence"))
+        assertFalse(untimed.isTimed)
+        assertEquals(-1, untimed.activeLineIndex(15_000L))
+        assertEquals("", untimed.rawLrc)
+        assertTrue(chapterLyrics.isTimed)
     }
 
     @Test
@@ -283,5 +290,100 @@ class PodcastFeaturesTest {
             LyricSecondaryMode.OFF,
             resolveEffectiveSecondaryMode(LyricSecondaryMode.OFF, hasTranslation = true, hasRomaji = false),
         )
+    }
+
+    @Test
+    fun tedOfficialResolverAndBilingualVttMerge_workAccurately() {
+        val sampleHtml = """
+            <html><head></head><body>
+            <script id="__NEXT_DATA__" type="application/json">
+            {"props":{"pageProps":{"videoData":{"id":"178768","duration":568,"title":"The wildlife sanctuary"}}}}
+            </script>
+            <script>var hls = "https://hls.ted.com/project_masters/11709/manifest.m3u8";</script>
+            </body></html>
+        """.trimIndent()
+        val meta = TedPodcastResolver.extractTalkMetadataFromHtml(sampleHtml)
+        assertNotNull(meta)
+        assertEquals("178768", meta!!.first)
+        assertEquals("https://hls.ted.com/project_masters/11709/manifest.m3u8", meta.second)
+        assertEquals(568, meta.third)
+
+        val manifest = """
+            #EXTM3U
+            #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio0",NAME="low",LANGUAGE="en",DEFAULT=NO,URI="index-f5-a1.m3u8"
+            #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio0",NAME="medium",LANGUAGE="en",DEFAULT=YES,URI="index-f8-a1.m3u8"
+            #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio0",NAME="high",LANGUAGE="en",DEFAULT=NO,URI="index-f12-a1.m3u8"
+        """.trimIndent()
+        assertEquals(
+            "https://hls.ted.com/project_masters/11709/index-f12-a1.m3u8",
+            TedPodcastResolver.pickAudioPlaylistUrlFromManifest(
+                manifest,
+                "https://hls.ted.com/project_masters/11709/manifest.m3u8",
+            ),
+        )
+
+        val slugs = TedPodcastResolver.buildSlugCandidateUrls(
+            "Is luck random — or can you cultivate it? | Christian Busch (re-release)"
+        )
+        assertTrue(
+            slugs.contains("https://www.ted.com/talks/christian_busch_is_luck_random_or_can_you_cultivate_it")
+        )
+
+        val enVtt = """
+            WEBVTT
+            X-TIMESTAMP-MAP=MPEGTS:900000,LOCAL:00:00:00.000
+
+            00:00:00.664 --> 00:00:02.966
+            So my mission is to use the internet
+
+            00:00:03.000 --> 00:00:05.702
+            to build our next generation of conservationists.
+        """.trimIndent()
+        val zhVtt = """
+            WEBVTT
+
+            00:00:00.664 --> 00:00:02.966
+            因此，我的使命是利用互联网
+
+            00:00:03.000 --> 00:00:05.702
+            培养下一代的环保主义者。
+        """.trimIndent()
+        val merged = LyricParser.mergeBilingualTimedLines(
+            LyricParser.parseWebVtt(enVtt),
+            LyricParser.parseWebVtt(zhVtt),
+        )
+        assertEquals(2, merged.size)
+        assertEquals("So my mission is to use the internet", merged[0].text)
+        assertEquals("因此，我的使命是利用互联网", merged[0].translation)
+        assertEquals("培养下一代的环保主义者。", merged[1].translation)
+    }
+
+    @Test
+    fun podcastCircuitBreakerExemptAndBilingualRssTranscriptExtraction() {
+        val cb = SourceCircuitBreaker(failureThreshold = 2)
+        repeat(5) { cb.recordFailure(MusicSource.PODCAST, "timeout") }
+        assertTrue(cb.allowRequest(MusicSource.PODCAST, isExplicitSingleSource = false))
+
+        val xml = """
+            <rss version="2.0" xmlns:podcast="https://podcastindex.org/namespace/1.0">
+              <channel>
+                <title>Bilingual Show</title>
+                <item>
+                  <title>Ep 1</title>
+                  <enclosure url="https://cdn.example.com/ep1.mp3" type="audio/mpeg" />
+                  <podcast:transcript url="https://cdn.example.com/ep1.en.vtt" type="text/vtt" language="en" />
+                  <podcast:transcript url="https://cdn.example.com/ep1.zh-cn.vtt" type="text/vtt" language="zh-cn" />
+                </item>
+              </channel>
+            </rss>
+        """.trimIndent()
+        val (_, songs) = PodcastProvider.parseRssFeed(xml, "https://cdn.example.com/feed.xml")!!
+        assertEquals("https://cdn.example.com/ep1.en.vtt", songs[0].extra[PodcastProvider.EXTRA_TRANSCRIPT_URL])
+        assertEquals("https://cdn.example.com/ep1.zh-cn.vtt", songs[0].extra[PodcastProvider.EXTRA_TRANSCRIPT_ZH_URL])
+
+        val syncedCategory = PodcastProvider().getCategoryPlaylists("synced", page = 1, limit = 20)
+        assertTrue(syncedCategory.size >= 5)
+        assertTrue(syncedCategory.any { it.name.contains("TED Talks Daily") })
+        assertTrue(TedPodcastResolver.isTedEpisode(Song(id = "1", name = "Talk", artist = "TED", source = "podcast")))
     }
 }

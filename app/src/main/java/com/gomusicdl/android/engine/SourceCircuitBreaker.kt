@@ -55,7 +55,7 @@ class SourceCircuitBreaker(
     }
 
     fun allowRequest(source: MusicSource, isExplicitSingleSource: Boolean = false): Boolean {
-        if (source == MusicSource.LOCAL) return true
+        if (source == MusicSource.LOCAL || source == MusicSource.PODCAST) return true
         val now = clockMs()
         synchronized(lock) {
             val e = entryLocked(source)
@@ -89,7 +89,7 @@ class SourceCircuitBreaker(
     }
 
     fun recordSuccess(source: MusicSource, latencyMs: Long) {
-        if (source == MusicSource.LOCAL) return
+        if (source == MusicSource.LOCAL || source == MusicSource.PODCAST) return
         val safeLatency = latencyMs.coerceAtLeast(1L)
         var recoveredFrom: CircuitState? = null
         synchronized(lock) {
@@ -118,7 +118,7 @@ class SourceCircuitBreaker(
     }
 
     fun recordFailure(source: MusicSource, reason: String) {
-        if (source == MusicSource.LOCAL) return
+        if (source == MusicSource.LOCAL || source == MusicSource.PODCAST) return
         val now = clockMs()
         val cleanReason = reason.trim().ifBlank { "unknown error" }.take(160)
         var trippedCooldownMs: Long? = null

@@ -372,11 +372,12 @@ data class LyricLine(
 data class ParsedLyrics(
     val lines: List<LyricLine> = emptyList(),
     val rawLrc: String = "",
+    val isTimed: Boolean = true,
 ) {
     val isEmpty: Boolean get() = lines.isEmpty()
 
     fun activeLineIndex(positionMs: Long): Int {
-        if (lines.isEmpty()) return -1
+        if (lines.isEmpty() || !isTimed) return -1
         var low = 0
         var high = lines.lastIndex
         var ans = -1

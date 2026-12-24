@@ -320,7 +320,7 @@ class MusicAggregator(
             callGuarded(
                 source = primarySrc,
                 opName = "resolveStream",
-                timeoutMs = RESOLVE_PROVIDER_TIMEOUT_MS,
+                timeoutMs = if (primarySrc == MusicSource.PODCAST) PODCAST_RESOLVE_TIMEOUT_MS else RESOLVE_PROVIDER_TIMEOUT_MS,
                 isExplicitSingleSource = true,
                 fallback = null,
             ) { prov ->
@@ -565,7 +565,7 @@ class MusicAggregator(
             callGuarded(
                 source = src,
                 opName = "getPlaylistDetail",
-                timeoutMs = DETAIL_PROVIDER_TIMEOUT_MS,
+                timeoutMs = if (src == MusicSource.PODCAST) PODCAST_DETAIL_TIMEOUT_MS else DETAIL_PROVIDER_TIMEOUT_MS,
                 isExplicitSingleSource = true,
                 fallback = null,
             ) { prov ->
@@ -610,7 +610,7 @@ class MusicAggregator(
             callGuarded(
                 source = src,
                 opName = "getTopListSongs",
-                timeoutMs = DETAIL_PROVIDER_TIMEOUT_MS,
+                timeoutMs = if (src == MusicSource.PODCAST) PODCAST_DETAIL_TIMEOUT_MS else DETAIL_PROVIDER_TIMEOUT_MS,
                 isExplicitSingleSource = true,
                 fallback = emptyList(),
             ) { prov ->
@@ -1014,7 +1014,9 @@ class MusicAggregator(
         const val SEARCH_PROVIDER_TIMEOUT_MS = 4_800L
         const val FALLBACK_SEARCH_TIMEOUT_MS = 3_400L
         const val RESOLVE_PROVIDER_TIMEOUT_MS = 6_000L
+        const val PODCAST_RESOLVE_TIMEOUT_MS = 9_000L
         const val DETAIL_PROVIDER_TIMEOUT_MS = 12_000L
+        const val PODCAST_DETAIL_TIMEOUT_MS = 15_000L
         const val SEARCH_CACHE_TTL_MS = 45_000L
         const val STREAM_CACHE_TTL_MS = 120_000L
         private const val PROGRESSIVE_EMIT_INTERVAL_MS = 120L

@@ -101,6 +101,9 @@ data class DetailPageState(
     val songs: List<Song> = emptyList(),
     val originalSongs: List<Song> = songs,
     val isLoading: Boolean = false,
+    val errorMessage: String = "",
+    val isOnlineAlbum: Boolean = false,
+    val isOnlineTopList: Boolean = false,
     val localCollectionId: Long? = null,
     val listKind: DetailListKind = DetailListKind.ONLINE,
     val sortOrder: PlaylistSortOrder = PlaylistSortOrder.DEFAULT,
@@ -226,6 +229,7 @@ class AppViewModel(
     private var searchJob: Job? = null
     private var detailRequestSeq: Long = 0L
     private var discoverLoadedOnce: Boolean = false
+    private var podcastPrewarmJob: Job? = null
     private var localScanJob: Job? = null
 
     private val updateAndDiag = UpdateAndDiagnosticCoordinator(
@@ -755,7 +759,13 @@ class AppViewModel(
         }
         viewModelScope.launch {
             if (source == MusicSource.PODCAST) {
-                launch(Dispatchers.IO) { aggregator.prewarmPodcasts(4) }
+                podcastPrewarmJob?.cancel()
+                podcastPrewarmJob = launch(Dispatchers.IO) {
+                    delay(1_800L)
+                    aggregator.prewarmPodcasts(2)
+                }
+            } else {
+                podcastPrewarmJob?.cancel()
             }
             when (subTab) {
                 DiscoverSubTab.TOPLISTS -> {
@@ -1090,16 +1100,24 @@ class AppViewModel(
     // --- Detail Pages ---
     fun openTopList(topList: TopList) {
         val reqId = ++detailRequestSeq
+        if (topList.source == MusicSource.PODCAST.id) {
+            val itunesId = topList.extra[com.gomusicdl.android.engine.PodcastProvider.EXTRA_ITUNES_ID].orEmpty()
+            val feedUrl = topList.extra[com.gomusicdl.android.engine.PodcastProvider.EXTRA_FEED_URL].orEmpty().ifBlank { topList.id }
+            com.gomusicdl.android.engine.PodcastProvider.rememberItunesFeedMapping(itunesId, feedUrl)
+        }
+        val baseSubtitle = "${MusicSource.fromId(topList.source)?.displayName ?: topList.source} · ${topList.updateFrequency.ifBlank { "排行榜" }}"
         _ui.update {
             it.copy(
                 detailPage = DetailPageState(
                     title = topList.name,
-                    subtitle = "${MusicSource.fromId(topList.source)?.displayName ?: topList.source} · ${topList.updateFrequency.ifBlank { "排行榜" }}",
+                    subtitle = baseSubtitle,
                     cover = topList.cover,
                     source = topList.source,
                     onlineId = topList.id,
                     description = topList.description,
                     isLoading = true,
+                    errorMessage = "",
+                    isOnlineTopList = true,
                     listKind = DetailListKind.ONLINE,
                 )
             )
@@ -1114,7 +1132,16 @@ class AppViewModel(
                             songs = songs,
                             originalSongs = songs,
                             isLoading = false,
-                            subtitle = "${d.subtitle} · ${songs.size} ${if (topList.source == MusicSource.PODCAST.id) "期" else "首"}",
+                            errorMessage = if (songs.isEmpty()) {
+                                if (topList.source == MusicSource.PODCAST.id) {
+                                    "拉取节目单集超时或网络波动，请点击下方重试"
+                                } else {
+                                    "未能加载该榜单曲目，请检查网络后重试"
+                                }
+                            } else "",
+                            subtitle = if (songs.isNotEmpty()) {
+                                "$baseSubtitle · ${songs.size} ${if (topList.source == MusicSource.PODCAST.id) "期" else "首"}"
+                            } else baseSubtitle,
                         )
                     )
                 } ?: st
@@ -1129,16 +1156,19 @@ class AppViewModel(
             val feedUrl = playlist.extra[com.gomusicdl.android.engine.PodcastProvider.EXTRA_FEED_URL].orEmpty().ifBlank { playlist.id }
             com.gomusicdl.android.engine.PodcastProvider.rememberItunesFeedMapping(itunesId, feedUrl)
         }
+        val baseSubtitle = playlist.creator.ifBlank { MusicSource.fromId(playlist.source)?.displayName.orEmpty() }
         _ui.update {
             it.copy(
                 detailPage = DetailPageState(
                     title = playlist.name,
-                    subtitle = playlist.creator.ifBlank { MusicSource.fromId(playlist.source)?.displayName.orEmpty() },
+                    subtitle = baseSubtitle,
                     cover = playlist.cover,
                     source = playlist.source,
                     onlineId = playlist.id,
                     description = playlist.description,
                     isLoading = true,
+                    errorMessage = "",
+                    isOnlineAlbum = playlist.isAlbum,
                     listKind = DetailListKind.ONLINE,
                 )
             )
@@ -1163,23 +1193,61 @@ class AppViewModel(
             }
             _ui.update { st ->
                 val cur = st.detailPage ?: return@update st
-                if (pair != null) {
+                if (pair != null && pair.second.isNotEmpty()) {
                     st.copy(
                         detailPage = cur.copy(
                             title = pair.first.name.ifBlank { cur.title },
                             cover = pair.first.cover.ifBlank { cur.cover },
                             onlineId = pair.first.id.ifBlank { cur.onlineId },
                             description = pair.first.description.ifBlank { cur.description },
-                            subtitle = "${pair.first.creator.ifBlank { cur.subtitle }} · 共 ${pair.second.size} ${if (cur.source == MusicSource.PODCAST.id) "期" else "首"}",
+                            subtitle = "${pair.first.creator.ifBlank { baseSubtitle }} · 共 ${pair.second.size} ${if (cur.source == MusicSource.PODCAST.id) "期" else "首"}",
                             songs = pair.second,
                             originalSongs = pair.second,
                             isLoading = false,
+                            errorMessage = "",
                         )
                     )
                 } else {
-                    st.copy(detailPage = cur.copy(isLoading = false))
+                    st.copy(
+                        detailPage = cur.copy(
+                            isLoading = false,
+                            errorMessage = if (cur.source == MusicSource.PODCAST.id) {
+                                "拉取节目单集超时或源站波动，请点击下方重试"
+                            } else {
+                                "暂未获取到歌曲列表，请检查网络或切换代理后重试"
+                            },
+                        )
+                    )
                 }
             }
+        }
+    }
+
+    fun retryDetailPage() {
+        val cur = _ui.value.detailPage ?: return
+        if (cur.listKind != DetailListKind.ONLINE || cur.source.isBlank() || cur.onlineId.isBlank()) return
+        if (cur.isOnlineTopList) {
+            openTopList(
+                TopList(
+                    id = cur.onlineId,
+                    name = cur.title,
+                    cover = cur.cover,
+                    description = cur.description,
+                    source = cur.source,
+                )
+            )
+        } else {
+            openPlaylistOrAlbum(
+                Playlist(
+                    id = cur.onlineId,
+                    name = cur.title,
+                    cover = cur.cover,
+                    creator = cur.subtitle.substringBefore(" · 共 "),
+                    description = cur.description,
+                    source = cur.source,
+                    isAlbum = cur.isOnlineAlbum,
+                )
+            )
         }
     }
 

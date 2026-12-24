@@ -32,6 +32,7 @@ object LyricParser {
     private val BARE_URL_RE = Regex("https?://\\S+", RegexOption.IGNORE_CASE)
     private val PODCAST_BOILERPLATE_RE = Regex(
         "(?i)(learn more about your ad choices|learn more about sponsor message|hosted on acast|hosted by simplecast|" +
+            "acast\\.com/privacy|omnystudio\\.com/listener|omny\\.fm/listener|privacy information|" +
             "megaphone\\.fm/adchoices|podcastchoices\\.com|privacy policy at|visit our website|follow us on|" +
             "subscribe to our|support the show|patreon\\.com|buymeacoffee\\.com|for transcript and|check out our sponsor|" +
             "take our free [a-z -]*quiz|try our other podcasts|sign up for our newsletter|leave us a review|click here to)"
@@ -523,6 +524,60 @@ object LyricParser {
     }
 
     /**
+     * Merges a timed translation track (e.g. TED official `zh-cn/full.vtt` or Podcasting 2.0 ZH VTT/SRT)
+     * onto timed primary lines by temporal overlap / nearest timestamp without distorting primary timing.
+     */
+    fun mergeBilingualTimedLines(
+        primary: List<LyricLine>,
+        translation: List<LyricLine>,
+    ): List<LyricLine> {
+        if (primary.isEmpty() || translation.isEmpty()) return primary
+        return primary.map { en ->
+            val enStart = en.startMs
+            val enEnd = maxOf(en.endMs, enStart + 800L)
+            val enMid = (enStart + enEnd) / 2L
+
+            // 1. Exact or near-identical cue start (common in TED official EN + ZH VTT)
+            val exact = translation.firstOrNull { kotlin.math.abs(it.startMs - enStart) <= 350L }
+            val matchedText = if (exact != null) {
+                // Collect exact cue plus any secondary cue whose midpoint lies inside this primary cue
+                val extras = translation.filter { zh ->
+                    zh !== exact &&
+                        zh.startMs > exact.startMs &&
+                        ((zh.startMs + maxOf(zh.endMs, zh.startMs + 500L)) / 2L) in (enStart + 250L) until (enEnd - 150L)
+                }
+                (listOf(exact) + extras).joinToString(" ") { it.text.trim() }.trim()
+            } else {
+                // 2. Maximum temporal overlap cues whose midpoint sits inside [enStart - 250, enEnd + 250]
+                val overlapping = translation.mapNotNull { zh ->
+                    val zhStart = zh.startMs
+                    val zhEnd = maxOf(zh.endMs, zhStart + 500L)
+                    val overlap = minOf(enEnd, zhEnd) - maxOf(enStart, zhStart)
+                    if (overlap > 0L) zh to overlap else null
+                }
+                if (overlapping.isNotEmpty()) {
+                    val primaryDur = (enEnd - enStart).coerceAtLeast(500L)
+                    val inside = overlapping.filter { (zh, ov) ->
+                        val zhMid = (zh.startMs + maxOf(zh.endMs, zh.startMs + 500L)) / 2L
+                        zhMid in (enStart - 200L)..(enEnd + 200L) || ov * 2L >= primaryDur
+                    }
+                    val chosen = if (inside.isNotEmpty()) inside.map { it.first } else listOf(overlapping.maxBy { it.second }.first)
+                    chosen.distinct().sortedBy { it.startMs }.joinToString(" ") { it.text.trim() }.trim()
+                } else {
+                    // 3. Nearest cue within 1.1s fallback
+                    translation.minByOrNull { zh ->
+                        val zhMid = (zh.startMs + maxOf(zh.endMs, zh.startMs + 500L)) / 2L
+                        kotlin.math.abs(zhMid - enMid)
+                    }?.takeIf { zh ->
+                        kotlin.math.abs(zh.startMs - enStart) <= 1_100L
+                    }?.text?.trim().orEmpty()
+                }
+            }
+            if (matchedText.isNotBlank()) en.copy(translation = matchedText) else en
+        }
+    }
+
+    /**
      * Converts any podcast transcript (SRT, WebVTT, Podcasting 2.0 JSON, LRC, or plain/HTML notes) into [ParsedLyrics].
      */
     fun parsePodcastTranscript(raw: String, mimeType: String = "", durationSec: Int = 0): ParsedLyrics {
@@ -537,15 +592,16 @@ object LyricParser {
             else -> emptyList()
         }
         if (lines.isNotEmpty()) {
-            return ParsedLyrics(lines = lines, rawLrc = exportStandardLrc(lines))
+            return ParsedLyrics(lines = lines, rawLrc = exportStandardLrc(lines), isTimed = true)
         }
         return parsePlainTextAsLyrics(text, durationSec)
     }
 
     /**
      * Turns episode show notes / plain transcript into readable sentence-level [ParsedLyrics].
-     * Uses embedded timestamps (e.g. `01:25 Topic`) when the notes are primarily a chapter outline,
-     * otherwise splits English paragraphs into natural single-sentence lines weighted by length.
+     * - When the notes contain explicit chapter timestamps (`01:25 Topic`), preserves those real timestamps (`isTimed = true`).
+     * - When no timestamps exist, NEVER fabricates fake time-distributed timestamps across episode duration:
+     *   returns static reading lines (`startMs = 0L, endMs = 0L, isTimed = false`) for Show Notes view only.
      */
     fun parsePlainTextAsLyrics(raw: String, durationSec: Int = 0): ParsedLyrics {
         val cleaned = cleanTranscriptHtml(raw)
@@ -569,7 +625,7 @@ object LyricParser {
         val nonTimestampChars = SHOWNOTE_TIME_RE.replace(cleaned, "").trim().length
         if (timed.size >= 5 || (timed.size >= 2 && nonTimestampChars < 240)) {
             val finalized = inferLineEnds(timed)
-            return ParsedLyrics(lines = finalized, rawLrc = exportStandardLrc(finalized))
+            return ParsedLyrics(lines = finalized, rawLrc = exportStandardLrc(finalized), isTimed = true)
         }
 
         val chunks = mutableListOf<String>()
@@ -585,7 +641,7 @@ object LyricParser {
             for (sentence in sentences) {
                 val s = sentence.trim()
                 if (s.isEmpty() || PODCAST_BOILERPLATE_RE.containsMatchIn(s)) continue
-                if (s.length <= 115) {
+                if (s.length <= 140) {
                     chunks.add(s)
                 } else {
                     val clauses = s.split(Regex("(?<=[,;—–:])\\s+"))
@@ -593,7 +649,7 @@ object LyricParser {
                     for (clause in clauses) {
                         val c = clause.trim()
                         if (c.isEmpty()) continue
-                        if (buf.isNotEmpty() && buf.length + 1 + c.length > 105) {
+                        if (buf.isNotEmpty() && buf.length + 1 + c.length > 130) {
                             chunks.add(buf.toString())
                             buf.setLength(0)
                         }
@@ -609,30 +665,14 @@ object LyricParser {
         if (chunks.isEmpty()) {
             if (timed.isNotEmpty()) {
                 val finalized = inferLineEnds(timed)
-                return ParsedLyrics(lines = finalized, rawLrc = exportStandardLrc(finalized))
+                return ParsedLyrics(lines = finalized, rawLrc = exportStandardLrc(finalized), isTimed = true)
             }
             return ParsedLyrics()
         }
 
-        val weights = chunks.map { it.length.coerceIn(14, 140).toLong() }
-        val totalWeight = weights.sum().coerceAtLeast(1L)
-        val totalMs = if (durationSec > 0) {
-            (durationSec * 1000L).coerceAtLeast(chunks.size * 2_200L)
-        } else {
-            chunks.sumOf { (it.length * 75L).coerceIn(2_800L, 9_000L) }
+        val staticLines = chunks.map { chunk ->
+            LyricLine(startMs = 0L, endMs = 0L, text = chunk)
         }
-        val maxSpanMs = maxOf(18_000L, (totalMs / chunks.size.coerceAtLeast(1)) + 8_000L)
-        var cursorMs = 0L
-        val lines = chunks.mapIndexed { idx, chunk ->
-            val start = cursorMs
-            val span = if (idx == chunks.lastIndex) {
-                (totalMs - cursorMs).coerceAtLeast(2_000L)
-            } else {
-                ((totalMs * weights[idx]) / totalWeight).coerceIn(2_000L, maxSpanMs)
-            }
-            cursorMs += span
-            LyricLine(startMs = start, endMs = start + span, text = chunk)
-        }
-        return ParsedLyrics(lines = lines, rawLrc = exportStandardLrc(lines))
+        return ParsedLyrics(lines = staticLines, rawLrc = "", isTimed = false)
     }
 }

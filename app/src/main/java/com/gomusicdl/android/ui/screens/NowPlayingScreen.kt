@@ -618,6 +618,7 @@ private fun PlayerStage(
     val song = state.currentSong ?: return
     val colors = MaterialTheme.colorScheme
     val isPodcast = song.source == MusicSource.PODCAST.id
+    val isUntimedNotes = !state.lyrics.isEmpty && !state.lyrics.isTimed
     val hasTranslation = remember(state.lyrics) { state.lyrics.lines.any { it.translation.isNotBlank() } }
     val hasRomaji = remember(state.lyrics) { state.lyrics.lines.any { it.romaji.isNotBlank() } }
     val hasWords = remember(state.lyrics) { state.lyrics.lines.any { it.words.isNotEmpty() } }
@@ -634,7 +635,16 @@ private fun PlayerStage(
             FilterChip(
                 selected = lyricsVisible,
                 onClick = onToggleView,
-                label = { Text(if (lyricsVisible) "返回封面" else "全屏歌词") },
+                label = {
+                    Text(
+                        when {
+                            lyricsVisible -> "返回封面"
+                            isUntimedNotes -> "节目导读"
+                            isPodcast -> "同步字幕"
+                            else -> "全屏歌词"
+                        }
+                    )
+                },
                 shape = CircleShape,
             )
             if (hasTranslation || hasRomaji) {
@@ -657,6 +667,8 @@ private fun PlayerStage(
             )
             SourcePill(song.source)
             if (state.isPlayingOfflineLocal && !song.isLocal) TagPill("离线", colors.positive)
+            if (isPodcast && !state.lyrics.isEmpty && state.lyrics.isTimed) TagPill("逐句字幕", colors.positive)
+            if (isPodcast && isUntimedNotes) TagPill("导读", colors.onSurfaceVariant)
             if (hasWords) TagPill("逐字", colors.secondary)
         }
         val notice = state.errorMessage.ifEmpty { state.statusNotice.ifEmpty { state.heartNotice } }
@@ -691,13 +703,19 @@ private fun PlayerStage(
                             }
                         }
                     }
+                } else if (isUntimedNotes) {
+                    UntimedShowNotesView(state, settings, effectiveSecondaryMode)
                 } else {
                     SyncedLyrics(state, settings, effectiveSecondaryMode, activeIdx, vm.playerController)
                 }
             }
         } else {
             Column(
-                modifier = Modifier.fillMaxSize().clickable(role = Role.Button, onClickLabel = "查看同步歌词", onClick = onToggleView),
+                modifier = Modifier.fillMaxSize().clickable(
+                    role = Role.Button,
+                    onClickLabel = if (isUntimedNotes) "查看节目导读" else "查看同步歌词",
+                    onClick = onToggleView,
+                ),
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
                 val scale by animateFloatAsState(
@@ -716,57 +734,125 @@ private fun PlayerStage(
                         cornerRadius = 28,
                     )
                 }
-                val displayIdx = if (activeIdx >= 0) activeIdx else 0
-                val line = state.lyrics.lines.getOrNull(displayIdx)
-                if (line == null) {
+                if (isUntimedNotes) {
                     Text(
-                        text = when {
-                            state.isLoadingLyrics && isPodcast -> "正在加载英文原文与中文翻译…"
-                            state.isLoadingLyrics -> "正在加载同步歌词…"
-                            else -> "轻触封面查看同步歌词"
+                        text = if (state.isLoadingLyrics) {
+                            "节目导读 · 正在补充中文译文，轻触封面查看"
+                        } else {
+                            "本源未提供逐句时间轴字幕 · 轻触封面查看节目导读"
                         },
                         style = MaterialTheme.typography.bodySmall,
                         color = colors.onSurfaceVariant,
+                        textAlign = TextAlign.Center,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 } else {
-                    KaraokeLyricLine(
-                        line, state.effectiveLyricPositionMs, true, settings.lyricFontSizeSp,
-                        activeColor = colors.primary, inactiveColor = colors.onSurfaceVariant, maxLines = 2,
-                    )
-                    val secondary = when (effectiveSecondaryMode) {
-                        LyricSecondaryMode.OFF -> false
-                        LyricSecondaryMode.TRANSLATION -> line.translation.isNotBlank()
-                        LyricSecondaryMode.ROMAJI -> line.romaji.isNotBlank()
-                        LyricSecondaryMode.BOTH -> line.translation.isNotBlank() || line.romaji.isNotBlank()
-                    }
-                    if (secondary) {
-                        SecondaryLyricLines(
-                            line = line,
-                            mode = effectiveSecondaryMode,
-                            fontSizeSp = (settings.lyricFontSizeSp - 4).coerceAtLeast(13),
-                            isActive = true,
-                            compactMaxLines = 2,
-                        )
-                    } else if (state.isLoadingLyrics && effectiveSecondaryMode != LyricSecondaryMode.OFF) {
-                        Spacer(Modifier.height(2.dp))
+                    val displayIdx = if (activeIdx >= 0) activeIdx else 0
+                    val line = state.lyrics.lines.getOrNull(displayIdx)
+                    if (line == null) {
                         Text(
-                            "正在生成中文翻译…",
-                            fontSize = (settings.lyricFontSizeSp - 4).coerceAtLeast(12).sp,
+                            text = when {
+                                state.isLoadingLyrics && isPodcast -> "正在加载官方逐句字幕与中文翻译…"
+                                state.isLoadingLyrics -> "正在加载同步歌词…"
+                                isPodcast -> "本集暂无逐句时间轴字幕"
+                                else -> "轻触封面查看同步歌词"
+                            },
+                            style = MaterialTheme.typography.bodySmall,
                             color = colors.onSurfaceVariant,
-                            textAlign = TextAlign.Center,
-                            maxLines = 1,
                         )
                     } else {
-                        state.lyrics.lines.getOrNull(displayIdx + 1)?.text?.takeIf { it.isNotBlank() }?.let {
-                            Text(
-                                it, fontSize = (settings.lyricFontSizeSp - 4).coerceAtLeast(12).sp,
-                                color = colors.onSurfaceVariant, textAlign = TextAlign.Center,
-                                maxLines = 1, overflow = TextOverflow.Ellipsis,
+                        KaraokeLyricLine(
+                            line, state.effectiveLyricPositionMs, true, settings.lyricFontSizeSp,
+                            activeColor = colors.primary, inactiveColor = colors.onSurfaceVariant, maxLines = 2,
+                        )
+                        val secondary = when (effectiveSecondaryMode) {
+                            LyricSecondaryMode.OFF -> false
+                            LyricSecondaryMode.TRANSLATION -> line.translation.isNotBlank()
+                            LyricSecondaryMode.ROMAJI -> line.romaji.isNotBlank()
+                            LyricSecondaryMode.BOTH -> line.translation.isNotBlank() || line.romaji.isNotBlank()
+                        }
+                        if (secondary) {
+                            SecondaryLyricLines(
+                                line = line,
+                                mode = effectiveSecondaryMode,
+                                fontSizeSp = (settings.lyricFontSizeSp - 4).coerceAtLeast(13),
+                                isActive = true,
+                                compactMaxLines = 2,
                             )
+                        } else if (state.isLoadingLyrics && effectiveSecondaryMode != LyricSecondaryMode.OFF) {
+                            Spacer(Modifier.height(2.dp))
+                            Text(
+                                "正在生成中文翻译…",
+                                fontSize = (settings.lyricFontSizeSp - 4).coerceAtLeast(12).sp,
+                                color = colors.onSurfaceVariant,
+                                textAlign = TextAlign.Center,
+                                maxLines = 1,
+                            )
+                        } else {
+                            state.lyrics.lines.getOrNull(displayIdx + 1)?.text?.takeIf { it.isNotBlank() }?.let {
+                                Text(
+                                    it, fontSize = (settings.lyricFontSizeSp - 4).coerceAtLeast(12).sp,
+                                    color = colors.onSurfaceVariant, textAlign = TextAlign.Center,
+                                    maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                )
+                            }
                         }
                     }
                 }
                 Spacer(Modifier.height(8.dp))
+            }
+        }
+    }
+}
+
+@Composable
+private fun UntimedShowNotesView(
+    state: PlaybackUiState,
+    settings: AppSettings,
+    effectiveSecondaryMode: LyricSecondaryMode,
+) {
+    val colors = MaterialTheme.colorScheme
+    val showTrans = effectiveSecondaryMode == LyricSecondaryMode.TRANSLATION ||
+        effectiveSecondaryMode == LyricSecondaryMode.BOTH
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(horizontal = 18.dp, vertical = 16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        item(key = "__notes_banner__") {
+            Surface(
+                color = colors.secondaryContainer.copy(alpha = 0.65f),
+                shape = MaterialTheme.shapes.medium,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text(
+                    text = "节目导读 · 该播客源未提供逐句时间轴字幕，仅作静态阅读参考（推荐收听 TED Talks Daily 或「原生逐句字幕」分类体验毫秒级双语同步）",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = colors.onSecondaryContainer,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                )
+            }
+        }
+        itemsIndexed(state.lyrics.lines) { _, line ->
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Text(
+                    text = line.text,
+                    fontSize = (settings.lyricFontSizeSp - 1).coerceAtLeast(14).sp,
+                    lineHeight = ((settings.lyricFontSizeSp - 1).coerceAtLeast(14) * 1.45f).sp,
+                    color = colors.onSurface,
+                )
+                if (showTrans && line.translation.isNotBlank()) {
+                    Text(
+                        text = line.translation,
+                        fontSize = (settings.lyricFontSizeSp - 3).coerceAtLeast(13).sp,
+                        lineHeight = ((settings.lyricFontSizeSp - 3).coerceAtLeast(13) * 1.42f).sp,
+                        color = colors.onSurfaceVariant,
+                    )
+                }
             }
         }
     }

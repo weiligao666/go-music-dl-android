@@ -41,6 +41,7 @@ import androidx.compose.material.icons.filled.MyLocation
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.automirrored.filled.PlaylistAdd
 import androidx.compose.material.icons.automirrored.filled.QueueMusic
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.RssFeed
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.VerticalAlignTop
@@ -51,6 +52,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -458,15 +460,44 @@ fun DetailPageOverlay(
                     }
                 }
                 if (detail.isLoading) {
-                    item { Box(Modifier.fillMaxWidth().padding(32.dp), contentAlignment = Alignment.Center) { CircularProgressIndicator() } }
+                    item {
+                        Column(
+                            modifier = Modifier.fillMaxWidth().padding(32.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            CircularProgressIndicator()
+                            if (isPodcastShow) {
+                                Text(
+                                    text = "正在并发拉取最新播客单集…",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        }
+                    }
                 } else if (filteredSongs.isEmpty()) {
                     item {
                         MusicBrowseEmpty(
-                            title = if (detail.searchQuery.isNotBlank()) "没有匹配的歌曲" else "暂无歌曲数据",
-                            message = if (detail.searchQuery.isNotBlank()) "未找到包含「${detail.searchQuery}」的歌曲" else "",
+                            title = when {
+                                detail.searchQuery.isNotBlank() -> if (isPodcastShow) "没有匹配的单集" else "没有匹配的歌曲"
+                                detail.errorMessage.isNotBlank() -> if (isPodcastShow) "单集列表加载失败" else "列表加载失败"
+                                else -> if (isPodcastShow) "暂无播客单集" else "暂无歌曲数据"
+                            },
+                            message = when {
+                                detail.searchQuery.isNotBlank() -> "未找到包含「${detail.searchQuery}」的内容"
+                                detail.errorMessage.isNotBlank() -> detail.errorMessage
+                                else -> ""
+                            },
                         ) {
                             if (detail.searchQuery.isNotBlank()) {
                                 TextButton(onClick = { vm.updateDetailSearchQuery("") }) { Text("清空搜索") }
+                            } else if (detail.listKind == DetailListKind.ONLINE && detail.onlineId.isNotBlank()) {
+                                FilledTonalButton(onClick = { vm.retryDetailPage() }) {
+                                    Icon(Icons.Default.Refresh, null, modifier = Modifier.size(18.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("重新加载")
+                                }
                             }
                         }
                     }

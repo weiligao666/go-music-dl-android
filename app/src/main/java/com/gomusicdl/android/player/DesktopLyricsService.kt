@@ -594,11 +594,16 @@ class DesktopLyricsService : Service() {
         val effectivePos = playback.effectiveLyricPositionMs
         val twoLineEnabled = settings.desktopLyricsShowTranslation
         val secMode = settings.desktopLyricsSecondaryMode
-        if (lines.isEmpty()) {
+        if (lines.isEmpty() || !playback.lyrics.isTimed) {
+            val subFallback = when {
+                !twoLineEnabled -> ""
+                lines.isNotEmpty() && !playback.lyrics.isTimed -> song.artist.ifBlank { "节目导读 · 无逐句时间轴" }
+                else -> song.artist.ifBlank { "暂无同步歌词" }
+            }
             lyricsCanvasView?.updateLyricState(
                 activeLine = null,
                 fallbackPrimary = song.name,
-                secondaryText = if (twoLineEnabled) song.artist.ifBlank { "暂无同步歌词" } else "",
+                secondaryText = subFallback,
                 positionMs = effectivePos,
             )
             return
