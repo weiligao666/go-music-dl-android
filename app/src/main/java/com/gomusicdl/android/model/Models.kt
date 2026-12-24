@@ -689,6 +689,7 @@ data class AppSettings(
     val surroundStrength: Int = DEFAULT_SURROUND_STRENGTH,
     val volumeLevelingEnabled: Boolean = false,
     val smoothFadeEnabled: Boolean = true,
+    val autoPlayOnLaunch: Boolean = true,
     val crossfadeDurationSec: Int = 0,
     val themeMode: ThemeMode = ThemeMode.SYSTEM,
     val appIconPreset: AppIconPreset = AppIconPreset.WAVE,

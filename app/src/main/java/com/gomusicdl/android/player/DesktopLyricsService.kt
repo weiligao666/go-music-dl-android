@@ -84,6 +84,7 @@ class DesktopLyricsService : Service() {
 
     private var isControlsVisible = false
     private var isLocked = false
+    private var isHiddenInApp = false
     private val uiHandler = Handler(Looper.getMainLooper())
     private val autoHideControlsRunnable = Runnable { setControlsVisible(false) }
     private val attachTimeout = Runnable {
@@ -170,8 +171,9 @@ class DesktopLyricsService : Service() {
         }
         val settings = app.repository.settings.value
         applySettings(settings)
+        applyForegroundVisibility()
         applyPlayback(app.playerController.state.value, settings)
-        if (showControls) {
+        if (showControls && !isHiddenInApp) {
             setControlsVisible(true)
         }
         ensureStateCollector()
@@ -203,8 +205,39 @@ class DesktopLyricsService : Service() {
         stopSelf()
     }
 
+    internal fun applyForegroundVisibility() {
+        val shouldHide = !shouldShowOverlayWindow(appInForeground)
+        val root = rootContainer
+        val lp = layoutParams
+        val changed = isHiddenInApp != shouldHide
+        isHiddenInApp = shouldHide
+        if (shouldHide) {
+            setControlsVisible(false)
+        }
+        if (root != null && lp != null) {
+            val targetVisibility = if (shouldHide) View.GONE else View.VISIBLE
+            if (root.visibility != targetVisibility) {
+                root.visibility = targetVisibility
+            }
+            val targetFlags = computeWindowFlags(isLocked, hiddenInApp = shouldHide)
+            val targetAlpha = windowAlpha(isLocked, hiddenInApp = shouldHide)
+            if (changed || lp.flags != targetFlags || lp.alpha != targetAlpha) {
+                lp.flags = targetFlags
+                lp.alpha = targetAlpha
+                if (root.parent != null) {
+                    updateWindowLayout(root, lp)
+                }
+            }
+        }
+        if (shouldHide) {
+            GoMusicApp.instance.playerController.setDesktopLyricsHighFrequency(false)
+        } else if (root?.isAttachedToWindow == true) {
+            refreshVisibleOverlay()
+        }
+    }
+
     private fun refreshVisibleOverlay() {
-        if (rootContainer?.isAttachedToWindow != true) return
+        if (rootContainer?.isAttachedToWindow != true || isHiddenInApp) return
         val app = GoMusicApp.instance
         val settings = app.repository.settings.value
         if (!settings.desktopLyricsEnabled) return
@@ -383,7 +416,8 @@ class DesktopLyricsService : Service() {
             WindowManager.LayoutParams.TYPE_PHONE
         }
 
-        val initialFlags = computeWindowFlags(settings.desktopLyricsLocked)
+        val hiddenNow = !shouldShowOverlayWindow(appInForeground)
+        val initialFlags = computeWindowFlags(settings.desktopLyricsLocked, hiddenInApp = hiddenNow)
         val params = WindowManager.LayoutParams(
             WindowManager.LayoutParams.MATCH_PARENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
@@ -392,7 +426,7 @@ class DesktopLyricsService : Service() {
             PixelFormat.TRANSLUCENT,
         ).apply {
             gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-            alpha = windowAlpha(settings.desktopLyricsLocked)
+            alpha = windowAlpha(settings.desktopLyricsLocked, hiddenInApp = hiddenNow)
             x = 0
             y = clampOverlayYOffset(
                 savedY = settings.desktopLyricsYOffset,
@@ -408,14 +442,16 @@ class DesktopLyricsService : Service() {
         lyricsCanvasView = canvasView
         layoutParams = params
         isLocked = settings.desktopLyricsLocked
+        isHiddenInApp = hiddenNow
+        root.visibility = if (hiddenNow) View.GONE else View.VISIBLE
         controlHeader = header
         root.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
             override fun onViewAttachedToWindow(view: View) {
                 if (rootContainer === view) {
                     uiHandler.removeCallbacks(attachTimeout)
                     _overlayState.value = LyricsOverlayState.ATTACHED
-                    GoMusicApp.instance.playerController.setDesktopLyricsHighFrequency(true)
-                    com.gomusicdl.android.data.DiagnosticLogger.info("DesktopLyrics", "Overlay window attached")
+                    GoMusicApp.instance.playerController.setDesktopLyricsHighFrequency(!isHiddenInApp)
+                    com.gomusicdl.android.data.DiagnosticLogger.info("DesktopLyrics", "Overlay window attached (hiddenInApp=$isHiddenInApp)")
                 }
             }
 
@@ -452,22 +488,15 @@ class DesktopLyricsService : Service() {
         }
     }
 
-    private fun windowAlpha(locked: Boolean): Float =
-        if (locked && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+    private fun windowAlpha(locked: Boolean, hiddenInApp: Boolean = false): Float = when {
+        hiddenInApp -> 0f
+        locked && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S ->
             getSystemService(android.hardware.input.InputManager::class.java).maximumObscuringOpacityForTouch
-        } else 1f
-
-    private fun computeWindowFlags(locked: Boolean): Int {
-        var flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
-        if (locked) {
-            flags = flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
-        }
-        return flags
+        else -> 1f
     }
 
     private fun setControlsVisible(visible: Boolean) {
-        isControlsVisible = visible && !isLocked
+        isControlsVisible = visible && !isLocked && !isHiddenInApp
         val visibility = if (isControlsVisible) View.VISIBLE else View.GONE
         controlHeader?.visibility = visibility
         controlBar?.visibility = visibility
@@ -496,8 +525,8 @@ class DesktopLyricsService : Service() {
 
         if (isLocked != settings.desktopLyricsLocked) {
             isLocked = settings.desktopLyricsLocked
-            lp.flags = computeWindowFlags(isLocked)
-            lp.alpha = windowAlpha(isLocked)
+            lp.flags = computeWindowFlags(isLocked, hiddenInApp = isHiddenInApp)
+            lp.alpha = windowAlpha(isLocked, hiddenInApp = isHiddenInApp)
             layoutChanged = true
             if (isLocked) setControlsVisible(false)
             updateLockedNotification(isLocked)
@@ -576,8 +605,8 @@ class DesktopLyricsService : Service() {
             text = playbackGlyph
             contentDescription = if (playback.playRequested) "暂停" else "播放"
         }
-        // Avoid pointless off-screen canvas invalidations while display is asleep.
-        if (powerManager?.isInteractive == false) return
+        // Avoid pointless off-screen canvas invalidations while display is asleep or hidden in-app.
+        if (isHiddenInApp || powerManager?.isInteractive == false) return
 
         val song = playback.currentSong
         if (song == null) {
@@ -693,6 +722,31 @@ class DesktopLyricsService : Service() {
 
         @Volatile
         private var activeInstance: DesktopLyricsService? = null
+
+        @Volatile
+        private var appInForeground: Boolean = false
+
+        internal fun shouldShowOverlayWindow(inForeground: Boolean): Boolean = !inForeground
+
+        internal fun computeWindowFlags(locked: Boolean, hiddenInApp: Boolean = false): Int {
+            var flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+            if (locked || hiddenInApp) {
+                flags = flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+            }
+            return flags
+        }
+
+        fun setAppInForeground(context: Context, inForeground: Boolean) {
+            appInForeground = inForeground
+            val live = activeInstance
+            if (live != null) {
+                mainHandler.post { live.applyForegroundVisibility() }
+            }
+            if (!inForeground) {
+                restoreIfRequested(context)
+            }
+        }
 
         @Volatile
         internal var backgroundAttachHook: ((showControls: Boolean) -> Boolean)? = null

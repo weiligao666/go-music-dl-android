@@ -231,6 +231,8 @@ class AppViewModel(
     private var discoverLoadedOnce: Boolean = false
     private var podcastPrewarmJob: Job? = null
     private var localScanJob: Job? = null
+    private var launchAutoPlayJob: Job? = null
+    private var launchAutoPlayAttempted: Boolean = false
 
     private val updateAndDiag = UpdateAndDiagnosticCoordinator(
         appContext = app,
@@ -2127,13 +2129,60 @@ class AppViewModel(
             DesktopLyricsService.setEnabled(app, enabled = true, showControls = true)
             val attached = DesktopLyricsService.overlayState.value == LyricsOverlayState.ATTACHED
             showToast(
-                if (attached) "桌面歌词已开启"
-                else "正在显示桌面歌词，若未出现可在设置中重试",
+                if (attached) "桌面歌词已开启，切出软件后自动显示"
+                else "正在准备桌面歌词，切出软件后自动显示",
             )
         } else {
             DesktopLyricsService.setEnabled(app, enabled = false)
             showToast("已关闭桌面歌词")
         }
+    }
+
+    fun onLaunchSplashFinished() {
+        if (launchAutoPlayAttempted) return
+        launchAutoPlayAttempted = true
+        if (!repository.settings.value.autoPlayOnLaunch) return
+        if (playerController.startPlaybackIfIdle()) return
+
+        launchAutoPlayJob?.cancel()
+        launchAutoPlayJob = viewModelScope.launch {
+            if (tryPlayImmediateFallback()) return@launch
+            // Fresh install with empty history: wait briefly for local scan or initial discover toplists.
+            val deadlineMs = System.currentTimeMillis() + 3_500L
+            while (isActive && System.currentTimeMillis() < deadlineMs) {
+                if (hasPlaybackStartedOrRequested()) return@launch
+                if (tryPlayImmediateFallback()) return@launch
+                val firstTopList = _ui.value.topLists.firstOrNull()
+                if (firstTopList != null) {
+                    val songs = runCatching {
+                        withContext(Dispatchers.IO) {
+                            aggregator.getTopListSongs(firstTopList.source, firstTopList.id)
+                        }
+                    }.getOrDefault(emptyList())
+                    if (songs.isNotEmpty() && !hasPlaybackStartedOrRequested()) {
+                        playerController.playSong(songs.first(), songs)
+                    }
+                    return@launch
+                }
+                delay(200L)
+            }
+        }
+    }
+
+    private fun hasPlaybackStartedOrRequested(): Boolean {
+        val st = playerController.state.value
+        return st.currentSong != null || st.isPlaying || st.playRequested || st.isResolving
+    }
+
+    private fun tryPlayImmediateFallback(): Boolean {
+        if (hasPlaybackStartedOrRequested()) return true
+        val candidates = listOf(
+            repository.recentPlayed.value,
+            repository.favorites.value,
+            _ui.value.localSongs,
+        ).firstOrNull { it.isNotEmpty() } ?: return false
+        playerController.playSong(candidates.first(), candidates)
+        return true
     }
 
     fun onAppResumed() {

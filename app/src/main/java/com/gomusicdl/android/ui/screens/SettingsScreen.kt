@@ -615,6 +615,12 @@ fun SettingsScreen(
                         checked = settings.smoothFadeEnabled,
                         onCheckedChange = { c -> vm.updateSettings { it.copy(smoothFadeEnabled = c) } },
                     )
+                    SettingSwitchRow(
+                        title = "启动后自动播放",
+                        subtitle = "开屏动画结束后自动继续播放音乐。",
+                        checked = settings.autoPlayOnLaunch,
+                        onCheckedChange = { c -> vm.updateSettings { it.copy(autoPlayOnLaunch = c) } },
+                    )
                     Text("曲间过渡时长", style = MaterialTheme.typography.labelLarge)
                     SettingsChoices(
                         AppSettings.CROSSFADE_OPTIONS_SEC,
@@ -734,8 +740,8 @@ fun SettingsScreen(
                         title = "开启手机桌面悬浮歌词",
                         subtitle = when {
                             !settings.desktopLyricsEnabled -> "媒体卡片点「词」按 显示→锁定→解锁→关闭 循环"
-                            overlay == LyricsOverlayState.ATTACHED -> "悬浮窗已挂载，轻点可展开控制栏"
-                            overlay == LyricsOverlayState.STARTING -> "正在显示桌面歌词…"
+                            overlay == LyricsOverlayState.ATTACHED -> "已开启，软件内自动隐藏，切出桌面或其他应用时显示"
+                            overlay == LyricsOverlayState.STARTING -> "正在准备桌面歌词…"
                             else -> "悬浮窗未挂载，可重试显示或关闭开关"
                         },
                         checked = settings.desktopLyricsEnabled,

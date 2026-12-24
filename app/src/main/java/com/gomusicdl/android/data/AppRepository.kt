@@ -119,6 +119,13 @@ class AppRepository(private val context: Context) {
         }
     }
 
+    fun isInitialPermissionGuideCompleted(): Boolean =
+        prefs.getBoolean("initial_permission_guide_completed_v1", false)
+
+    fun markInitialPermissionGuideCompleted() {
+        prefs.edit().putBoolean("initial_permission_guide_completed_v1", true).apply()
+    }
+
     fun updateSettings(transform: (AppSettings) -> AppSettings) {
         val previous = _settings.value
         val candidate = normalizeSettingsRelations(transform(previous))
@@ -218,6 +225,7 @@ class AppRepository(private val context: Context) {
             surroundStrength = prefs.getInt("surround_strength", AppSettings.DEFAULT_SURROUND_STRENGTH).coerceIn(0, 100),
             volumeLevelingEnabled = prefs.getBoolean("volume_leveling_enabled", false),
             smoothFadeEnabled = prefs.getBoolean("smooth_fade_enabled", true),
+            autoPlayOnLaunch = prefs.getBoolean("auto_play_on_launch", true),
             crossfadeDurationSec = prefs.getInt("crossfade_duration_sec", 0).coerceIn(0, 10),
             themeMode = ThemeMode.fromValue(prefs.getString("theme_mode", "system")),
             appIconPreset = AppIconPreset.fromValue(prefs.getString("app_icon_preset", AppIconPreset.WAVE.value)),
@@ -281,6 +289,7 @@ class AppRepository(private val context: Context) {
             .putInt("surround_strength", s.normalizedSurroundStrength)
             .putBoolean("volume_leveling_enabled", s.volumeLevelingEnabled)
             .putBoolean("smooth_fade_enabled", s.smoothFadeEnabled)
+            .putBoolean("auto_play_on_launch", s.autoPlayOnLaunch)
             .putInt("crossfade_duration_sec", s.crossfadeDurationSec)
             .putString("theme_mode", s.themeMode.value)
             .putString("app_icon_preset", s.appIconPreset.value)
@@ -1090,6 +1099,7 @@ class AppRepository(private val context: Context) {
             put("surroundStrength", s.normalizedSurroundStrength)
             put("volumeLevelingEnabled", s.volumeLevelingEnabled)
             put("smoothFadeEnabled", s.smoothFadeEnabled)
+            put("autoPlayOnLaunch", s.autoPlayOnLaunch)
             put("crossfadeDurationSec", s.crossfadeDurationSec)
             put("themeMode", s.themeMode.value)
             put("appIconPreset", s.appIconPreset.value)
@@ -1176,6 +1186,7 @@ class AppRepository(private val context: Context) {
                 surroundStrength = obj.optInt("surroundStrength", fallback.surroundStrength).coerceIn(0, 100),
                 volumeLevelingEnabled = obj.optBoolean("volumeLevelingEnabled", fallback.volumeLevelingEnabled),
                 smoothFadeEnabled = obj.optBoolean("smoothFadeEnabled", fallback.smoothFadeEnabled),
+                autoPlayOnLaunch = obj.optBoolean("autoPlayOnLaunch", fallback.autoPlayOnLaunch),
                 crossfadeDurationSec = obj.optInt("crossfadeDurationSec", fallback.crossfadeDurationSec).coerceIn(0, 10),
                 themeMode = if (obj.has("themeMode")) ThemeMode.fromValue(obj.optString("themeMode")) else fallback.themeMode,
                 appIconPreset = if (obj.has("appIconPreset")) AppIconPreset.fromValue(obj.optString("appIconPreset")) else fallback.appIconPreset,

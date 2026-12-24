@@ -89,7 +89,7 @@ class DesktopLyricsPermissionActivity : ComponentActivity() {
                     DesktopLyricsService.overlayState.first { it != LyricsOverlayState.STARTING }
                 }
                 if (state == LyricsOverlayState.ATTACHED) {
-                    Toast.makeText(this@DesktopLyricsPermissionActivity, "桌面歌词已开启", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(this@DesktopLyricsPermissionActivity, "桌面歌词已开启，切出软件后自动显示", Toast.LENGTH_SHORT).show()
                     finish()
                 } else {
                     activationFailed = true

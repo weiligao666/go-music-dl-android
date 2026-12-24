@@ -1,19 +1,23 @@
 package com.gomusicdl.android
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.PowerManager
 import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.core.content.ContextCompat
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -79,8 +83,12 @@ import com.gomusicdl.android.ui.components.DiagnosticLogViewerDialog
 import com.gomusicdl.android.ui.components.EqualizerBottomSheet
 import com.gomusicdl.android.ui.components.LaunchSplash
 import com.gomusicdl.android.ui.components.MiniPlayerBar
+import com.gomusicdl.android.ui.components.OverlayPermissionBottomCard
 import com.gomusicdl.android.ui.components.PaceMark
 import com.gomusicdl.android.ui.components.QrLoginDialog
+import com.gomusicdl.android.ui.components.StartupPermissionPlanner
+import com.gomusicdl.android.ui.components.StartupPermissionStatus
+import com.gomusicdl.android.ui.components.StartupPermissionStep
 import com.gomusicdl.android.ui.components.SurroundAudioBottomSheet
 import com.gomusicdl.android.ui.components.SwitchSourceBottomSheet
 import java.text.SimpleDateFormat
@@ -101,10 +109,27 @@ class MainActivity : ComponentActivity() {
 
     private val vm: AppViewModel by viewModels { AppViewModel.Factory }
 
+    private var runningPermissionGuide: Boolean = false
+    private var awaitingOverlayGuideReturn: Boolean = false
+    private var showOverlayPermissionCard by mutableStateOf(false)
+
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) {
         vm.scanLocalMusic()
+        vm.onAppResumed()
+        if (runningPermissionGuide) {
+            advanceFirstLaunchPermissions(after = StartupPermissionStep.RUNTIME_PERMISSIONS)
+        }
+    }
+
+    private val batteryPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) {
+        vm.onAppResumed()
+        if (runningPermissionGuide) {
+            advanceFirstLaunchPermissions(after = StartupPermissionStep.BATTERY_OPTIMIZATION)
+        }
     }
 
     private val customSplashPickerLauncher = registerForActivityResult(
@@ -164,13 +189,15 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        requestRuntimePermissions()
+        runningPermissionGuide = savedInstanceState?.getBoolean(STATE_RUNNING_PERMISSION_GUIDE, false) == true
+        awaitingOverlayGuideReturn = savedInstanceState?.getBoolean(STATE_AWAITING_OVERLAY_RETURN, false) == true
         handleIncomingIntent(intent)
 
         setContent {
             val settings by vm.repository.settings.collectAsState()
             var splashVisible by rememberSaveable { mutableStateOf(true) }
             var splashSeq by rememberSaveable { mutableIntStateOf(0) }
+            var launchSequenceHandled by rememberSaveable { mutableStateOf(false) }
             LaunchedEffect(settings.effectiveAppName, settings.appIconPreset) {
                 AppAppearanceManager.applyTaskDescription(
                     this@MainActivity,
@@ -210,16 +237,42 @@ class MainActivity : ComponentActivity() {
                     if (splashVisible) {
                         androidx.compose.runtime.key(splashSeq) {
                             LaunchSplash(
-                                onFinished = { splashVisible = false },
+                                onFinished = {
+                                    splashVisible = false
+                                    if (!launchSequenceHandled) {
+                                        launchSequenceHandled = true
+                                        vm.onLaunchSplashFinished()
+                                        startFirstLaunchPermissionGuideIfNeeded()
+                                    }
+                                },
                                 coverMode = settings.splashCoverMode,
                                 customSplashPath = settings.customSplashPath,
                                 appName = settings.effectiveAppName,
                             )
                         }
                     }
+                    if (showOverlayPermissionCard) {
+                        OverlayPermissionBottomCard(
+                            appName = settings.effectiveAppName,
+                            onDismiss = {
+                                showOverlayPermissionCard = false
+                                finishFirstLaunchPermissionGuide()
+                            },
+                            onConfirm = {
+                                showOverlayPermissionCard = false
+                                openOverlayPermissionSettingsDirect()
+                            },
+                        )
+                    }
                 }
             }
         }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        outState.putBoolean(STATE_RUNNING_PERMISSION_GUIDE, runningPermissionGuide)
+        outState.putBoolean(STATE_AWAITING_OVERLAY_RETURN, awaitingOverlayGuideReturn)
+        super.onSaveInstanceState(outState)
     }
 
     override fun onResume() {
@@ -227,6 +280,13 @@ class MainActivity : ComponentActivity() {
         val settings = vm.repository.settings.value
         AppAppearanceManager.applyTaskDescription(this, settings.effectiveAppName, settings.appIconPreset)
         vm.onAppResumed()
+        if (awaitingOverlayGuideReturn) {
+            awaitingOverlayGuideReturn = false
+            finishFirstLaunchPermissionGuide()
+            if (Settings.canDrawOverlays(this)) {
+                vm.setDesktopLyricsEnabled(true)
+            }
+        }
     }
 
     override fun onStop() {
@@ -254,20 +314,80 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun requestRuntimePermissions() {
-        val perms = buildList {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                add(Manifest.permission.READ_MEDIA_AUDIO)
-            } else {
-                add(Manifest.permission.READ_EXTERNAL_STORAGE)
-                if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.Q) {
-                    add(Manifest.permission.WRITE_EXTERNAL_STORAGE)
-                }
+    private fun currentPermissionStatus(): StartupPermissionStatus {
+        val missingRuntime = StartupPermissionPlanner.missingRuntimePermissions(Build.VERSION.SDK_INT) { perm ->
+            ContextCompat.checkSelfPermission(this, perm) == PackageManager.PERMISSION_GRANTED
+        }
+        val ignoringBattery = getSystemService(PowerManager::class.java)
+            ?.isIgnoringBatteryOptimizations(packageName) == true
+        val overlayAllowed = Settings.canDrawOverlays(this)
+        return StartupPermissionStatus(
+            missingRuntimePermissions = missingRuntime,
+            ignoringBatteryOptimizations = ignoringBattery,
+            overlayAllowed = overlayAllowed,
+        )
+    }
+
+    private fun startFirstLaunchPermissionGuideIfNeeded() {
+        if (vm.repository.isInitialPermissionGuideCompleted() || runningPermissionGuide) return
+        runningPermissionGuide = true
+        advanceFirstLaunchPermissions(after = null)
+    }
+
+    private fun finishFirstLaunchPermissionGuide() {
+        runningPermissionGuide = false
+        vm.repository.markInitialPermissionGuideCompleted()
+    }
+
+    @SuppressLint("BatteryLife")
+    private fun advanceFirstLaunchPermissions(after: StartupPermissionStep?) {
+        val status = currentPermissionStatus()
+        when (StartupPermissionPlanner.nextStep(after, status)) {
+            StartupPermissionStep.RUNTIME_PERMISSIONS -> {
+                permissionLauncher.launch(status.missingRuntimePermissions.toTypedArray())
+            }
+            StartupPermissionStep.BATTERY_OPTIMIZATION -> {
+                val direct = Intent(
+                    Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                    Uri.fromParts("package", packageName, null),
+                )
+                runCatching { batteryPermissionLauncher.launch(direct) }
+                    .onFailure {
+                        advanceFirstLaunchPermissions(after = StartupPermissionStep.BATTERY_OPTIMIZATION)
+                    }
+            }
+            StartupPermissionStep.OVERLAY_PERMISSION -> {
+                showOverlayPermissionCard = true
+            }
+            StartupPermissionStep.COMPLETED -> {
+                finishFirstLaunchPermissionGuide()
             }
         }
-        if (perms.isNotEmpty()) {
-            permissionLauncher.launch(perms.toTypedArray())
+    }
+
+    private fun openOverlayPermissionSettingsDirect() {
+        val pkgUri = Uri.fromParts("package", packageName, null)
+        val destinations = listOf(
+            Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, pkgUri),
+            Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION),
+            Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, pkgUri),
+        )
+        for (destination in destinations) {
+            if (runCatching {
+                    awaitingOverlayGuideReturn = true
+                    startActivity(destination)
+                }.isSuccess
+            ) {
+                return
+            }
         }
+        awaitingOverlayGuideReturn = false
+        finishFirstLaunchPermissionGuide()
+    }
+
+    companion object {
+        private const val STATE_RUNNING_PERMISSION_GUIDE = "running_permission_guide"
+        private const val STATE_AWAITING_OVERLAY_RETURN = "awaiting_overlay_return"
     }
 }
 
@@ -299,6 +419,7 @@ private fun TabBadgedIcon(
     }
 }
 
+@SuppressLint("BatteryLife")
 @Composable
 private fun GoMusicRoot(
     vm: AppViewModel,
@@ -413,15 +534,26 @@ private fun GoMusicRoot(
                     context.startActivity(DesktopLyricsPermissionActivity.intent(context, enableOnGrant))
                 },
                 onOpenBatterySettings = {
-                    val appDetails = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
-                        data = Uri.fromParts("package", context.packageName, null)
+                    val pkgUri = Uri.fromParts("package", context.packageName, null)
+                    val directRequest = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, pkgUri).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    val appDetails = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, pkgUri).apply {
                         addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                     }
                     val batteryList = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS).apply {
                         addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                     }
-                    runCatching { context.startActivity(batteryList) }
-                        .onFailure { runCatching { context.startActivity(appDetails) } }
+                    if (!ui.ignoringBatteryOptimizations) {
+                        runCatching { context.startActivity(directRequest) }
+                            .onFailure {
+                                runCatching { context.startActivity(batteryList) }
+                                    .onFailure { runCatching { context.startActivity(appDetails) } }
+                            }
+                    } else {
+                        runCatching { context.startActivity(batteryList) }
+                            .onFailure { runCatching { context.startActivity(appDetails) } }
+                    }
                 },
                 onSetDesktopLyrics = { enabled ->
                     if (enabled && !Settings.canDrawOverlays(context)) {

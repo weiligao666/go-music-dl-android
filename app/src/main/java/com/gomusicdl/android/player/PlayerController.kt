@@ -1494,6 +1494,48 @@ class PlayerController(
         }
     }
 
+    /**
+     * Starts or resumes playback of the currently loaded song if idle.
+     * Never pauses an already-playing track. Returns true when a track is playing or starting.
+     */
+    fun startPlaybackIfIdle(): Boolean {
+        val st = _state.value
+        val song = st.currentSong ?: return false
+        if (st.isPlaying || st.playRequested) return true
+        val mc = controller?.takeIf { it.isConnected && matchesCurrentSong(it) }
+        return when (playbackToggleAction(st.isResolving, startAfterResolve, mc?.playbackState, mc?.playWhenReady == true)) {
+            PlaybackToggleAction.PAUSE -> true
+            PlaybackToggleAction.PLAY_CONNECTED -> {
+                streamRefreshAttempted = false
+                if (mc != null) {
+                    if (repository.settings.value.smoothFadeEnabled) {
+                        mc.volume = 0.05f
+                        mc.play()
+                        fadeVolume(mc, from = 0.05f, to = 1f, durationMs = 260L)
+                    } else {
+                        cancelVolumeFade(restoreFull = true)
+                        mc.play()
+                    }
+                }
+                true
+            }
+            PlaybackToggleAction.PLAY_AFTER_RESOLVE -> {
+                startAfterResolve = true
+                _state.update { it.copy(playRequested = true) }
+                true
+            }
+            PlaybackToggleAction.RESOLVE -> {
+                val resumePos = when {
+                    pendingResumeSongKey == song.uniqueKey -> pendingResumePositionMs
+                    mc?.playbackState == Player.STATE_ENDED -> 0L
+                    else -> st.positionMs
+                }
+                playSong(song, st.queue, startPositionMs = resumePos)
+                true
+            }
+        }
+    }
+
     fun seekTo(positionMs: Long) {
         val safe = positionMs.coerceAtLeast(0L)
         val mc = controller
