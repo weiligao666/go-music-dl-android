@@ -158,6 +158,7 @@ fun SongRow(
     onAddToCollection: () -> Unit = {},
     onSwitchSource: () -> Unit = {},
     onRemoveFromCollection: (() -> Unit)? = null,
+    onDeleteLocalFile: (() -> Unit)? = null,
 ) {
     var menuExpanded by remember(song.uniqueKey) { mutableStateOf(false) }
     val colors = MaterialTheme.colorScheme
@@ -284,6 +285,13 @@ fun SongRow(
                             text = { Text("从歌单移除", color = MaterialTheme.colorScheme.error) },
                             leadingIcon = { Icon(Icons.Default.Delete, null, tint = MaterialTheme.colorScheme.error) },
                             onClick = { menuExpanded = false; onRemoveFromCollection() },
+                        )
+                    }
+                    if (song.isLocal && onDeleteLocalFile != null) {
+                        DropdownMenuItem(
+                            text = { Text("删除本地文件", color = MaterialTheme.colorScheme.error) },
+                            leadingIcon = { Icon(Icons.Default.Delete, null, tint = MaterialTheme.colorScheme.error) },
+                            onClick = { menuExpanded = false; onDeleteLocalFile() },
                         )
                     }
                     if (!song.isLocal) {

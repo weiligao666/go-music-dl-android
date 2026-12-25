@@ -30,7 +30,9 @@ import com.gomusicdl.android.data.AppBackupPayload
 import com.gomusicdl.android.data.AppUpdater
 import com.gomusicdl.android.data.BackupManager
 import com.gomusicdl.android.data.DiagnosticSummary
+import com.gomusicdl.android.data.LocalAudioDeleter
 import com.gomusicdl.android.data.LocalMusicScanner
+import com.gomusicdl.android.data.PendingLocalDeleteRequest
 import com.gomusicdl.android.di.AppContainer
 import com.gomusicdl.android.ui.navigation.AppBackStackResolver
 import com.gomusicdl.android.ui.navigation.BackNavigationAction
@@ -182,6 +184,7 @@ data class MainUiState(
     // Local music & Cache
     val localSongs: List<Song> = emptyList(),
     val isScanningLocal: Boolean = false,
+    val isDeletingLocal: Boolean = false,
     val audioCacheBytes: Long = 0L,
     val syncingListenSources: Set<String> = emptySet(),
 
@@ -224,6 +227,9 @@ class AppViewModel(
 
     private val _ui = MutableStateFlow(buildInitialUiState())
     val ui: StateFlow<MainUiState> = _ui.asStateFlow()
+
+    private val _pendingLocalDeleteRequest = MutableStateFlow<PendingLocalDeleteRequest?>(null)
+    val pendingLocalDeleteRequest: StateFlow<PendingLocalDeleteRequest?> = _pendingLocalDeleteRequest.asStateFlow()
 
     private var qrPollJob: Job? = null
     private var searchJob: Job? = null
@@ -379,7 +385,7 @@ class AppViewModel(
                 val latest = _ui.value
                 loadDiscoverData(latest.discoverSource, latest.discoverSubTab)
             }
-            MainTabRoute.LIBRARY -> if (_ui.value.localSongs.isEmpty() && !_ui.value.isScanningLocal) {
+            MainTabRoute.DOWNLOADS -> if (_ui.value.localSongs.isEmpty() && !_ui.value.isScanningLocal) {
                 scanLocalMusic()
             }
             MainTabRoute.SETTINGS -> {
@@ -1668,6 +1674,136 @@ class AppViewModel(
         localScanJob = viewModelScope.launch {
             val scanned = LocalMusicScanner.scanDeviceAudio(app)
             _ui.update { it.copy(localSongs = scanned, isScanningLocal = false) }
+        }
+    }
+
+    fun deleteLocalAudioFiles(songs: List<Song>) {
+        val targets = songs.filter { it.isLocal }.distinctBy { it.uniqueKey }
+        if (targets.isEmpty() || _ui.value.isDeletingLocal) return
+        _ui.update { it.copy(isDeletingLocal = true) }
+        viewModelScope.launch {
+            val outcome = LocalAudioDeleter.deleteLocalSongs(app, targets)
+            if (outcome.deletedSongs.isNotEmpty()) {
+                finalizeDeletedLocalSongs(outcome.deletedSongs)
+            }
+            val pending = outcome.pendingRequest
+            if (pending != null) {
+                _pendingLocalDeleteRequest.value = pending
+            } else {
+                _ui.update { it.copy(isDeletingLocal = false) }
+                showToast(
+                    LocalAudioDeleter.buildDeleteResultToast(
+                        deletedSongs = outcome.deletedSongs,
+                        failedCount = outcome.failedSongs.size,
+                    )
+                )
+            }
+        }
+    }
+
+    fun onLocalDeleteConsentResult(granted: Boolean) {
+        val pending = _pendingLocalDeleteRequest.value ?: return
+        _pendingLocalDeleteRequest.value = null
+        viewModelScope.launch {
+            if (!granted) {
+                _ui.update { it.copy(isDeletingLocal = false) }
+                val cancelledTotal = pending.pendingSongs.size + pending.remainingQueueAfterGrant.size
+                showToast(
+                    LocalAudioDeleter.buildDeleteResultToast(
+                        deletedSongs = pending.alreadyDeletedSongs,
+                        failedCount = pending.failedSongs.size,
+                        cancelledCount = cancelledTotal,
+                    )
+                )
+                return@launch
+            }
+
+            if (!pending.requiresManualRetryAfterGrant) {
+                LocalAudioDeleter.cleanupSidecarLyricsForSongs(app, pending.pendingSongs)
+                finalizeDeletedLocalSongs(pending.pendingSongs)
+                val allDeleted = pending.alreadyDeletedSongs + pending.pendingSongs
+                _ui.update { it.copy(isDeletingLocal = false) }
+                showToast(
+                    LocalAudioDeleter.buildDeleteResultToast(
+                        deletedSongs = allDeleted,
+                        failedCount = pending.failedSongs.size,
+                    )
+                )
+                return@launch
+            }
+
+            // Android 10 (API 29) RecoverableSecurityException grants consent for one item at a time.
+            val (newlyDeleted, newlyFailed) = LocalAudioDeleter.retryDeleteAfterLegacyGrant(app, pending.pendingSongs)
+            if (newlyDeleted.isNotEmpty()) {
+                finalizeDeletedLocalSongs(newlyDeleted)
+            }
+            val totalDeleted = pending.alreadyDeletedSongs + newlyDeleted
+            val totalFailed = pending.failedSongs + newlyFailed
+            if (pending.remainingQueueAfterGrant.isNotEmpty()) {
+                val nextOutcome = LocalAudioDeleter.deleteLocalSongs(app, pending.remainingQueueAfterGrant)
+                if (nextOutcome.deletedSongs.isNotEmpty()) {
+                    finalizeDeletedLocalSongs(nextOutcome.deletedSongs)
+                }
+                val combinedDeleted = totalDeleted + nextOutcome.deletedSongs
+                val combinedFailed = totalFailed + nextOutcome.failedSongs
+                val nextPending = nextOutcome.pendingRequest
+                if (nextPending != null) {
+                    _pendingLocalDeleteRequest.value = nextPending.copy(
+                        alreadyDeletedSongs = combinedDeleted,
+                        failedSongs = combinedFailed,
+                    )
+                    return@launch
+                }
+                _ui.update { it.copy(isDeletingLocal = false) }
+                showToast(
+                    LocalAudioDeleter.buildDeleteResultToast(
+                        deletedSongs = combinedDeleted,
+                        failedCount = combinedFailed.size,
+                    )
+                )
+            } else {
+                _ui.update { it.copy(isDeletingLocal = false) }
+                showToast(
+                    LocalAudioDeleter.buildDeleteResultToast(
+                        deletedSongs = totalDeleted,
+                        failedCount = totalFailed.size,
+                    )
+                )
+            }
+        }
+    }
+
+    private fun finalizeDeletedLocalSongs(deletedSongs: List<Song>) {
+        val deletedKeys = deletedSongs.mapTo(HashSet()) { it.uniqueKey }
+        if (deletedKeys.isEmpty()) return
+
+        playerController.removeSongsFromQueue(deletedKeys)
+        repository.removeFavoritesBatch(deletedKeys)
+        repository.removeRecentPlayedBatch(deletedKeys)
+        repository.collections.value.forEach { col ->
+            repository.removeSongsFromCollection(col.id, deletedKeys)
+        }
+
+        _ui.update { st ->
+            val updatedLocal = st.localSongs.filterNot { it.uniqueKey in deletedKeys }
+            val updatedDetail = st.detailPage?.let { detail ->
+                if (!detail.isPersistedList) detail
+                else {
+                    val nextSongs = detail.songs.filterNot { it.uniqueKey in deletedKeys }
+                    val nextOrig = detail.originalSongs.filterNot { it.uniqueKey in deletedKeys }
+                    if (nextSongs.size == detail.songs.size && nextOrig.size == detail.originalSongs.size) detail
+                    else detail.copy(
+                        songs = nextSongs,
+                        originalSongs = nextOrig,
+                        selectedSongKeys = detail.selectedSongKeys - deletedKeys,
+                        subtitle = "${nextSongs.size} 首曲目",
+                    )
+                }
+            }
+            st.copy(
+                localSongs = updatedLocal,
+                detailPage = updatedDetail,
+            )
         }
     }
 

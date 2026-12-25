@@ -1,5 +1,6 @@
 package com.gomusicdl.android.ui.screens
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -19,43 +20,66 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Cancel
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Checklist
+import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.ErrorOutline
+import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.WifiOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.gomusicdl.android.data.LocalAudioDeleter
 import com.gomusicdl.android.model.DownloadStatus
 import com.gomusicdl.android.model.DownloadTask
+import com.gomusicdl.android.model.Song
+import com.gomusicdl.android.player.PlaybackUiState
 import com.gomusicdl.android.ui.AppViewModel
+import com.gomusicdl.android.ui.MainUiState
 import com.gomusicdl.android.ui.components.BrowseChoiceChip
+import com.gomusicdl.android.ui.components.BrowseTabs
 import com.gomusicdl.android.ui.components.CoverArt
 import com.gomusicdl.android.ui.components.MusicBrowseEmpty
 import com.gomusicdl.android.ui.components.PaceHeader
+import com.gomusicdl.android.ui.components.SongRow
 import com.gomusicdl.android.ui.components.SourcePill
 import com.gomusicdl.android.ui.components.TagPill
 import com.gomusicdl.android.ui.theme.positive
 import com.gomusicdl.android.ui.theme.warning
+
+private enum class DownloadsSectionTab {
+    LOCAL_AUDIO,
+    DOWNLOAD_TASKS,
+}
 
 private enum class DownloadFilter(val label: String) {
     ALL("全部"), ACTIVE("进行中"), WAITING("等待网络"), DONE("已完成"), RETRY("失败或取消");
@@ -71,10 +95,52 @@ private enum class DownloadFilter(val label: String) {
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-fun DownloadsScreen(tasks: List<DownloadTask>, vm: AppViewModel) {
+fun DownloadsScreen(
+    tasks: List<DownloadTask>,
+    ui: MainUiState,
+    playback: PlaybackUiState,
+    favorites: List<Song>,
+    vm: AppViewModel,
+) {
     val colors = MaterialTheme.colorScheme
+    val hasActiveDownloads = tasks.any { it.status.isActive }
+    var activeSection by rememberSaveable {
+        mutableStateOf(if (hasActiveDownloads) DownloadsSectionTab.DOWNLOAD_TASKS else DownloadsSectionTab.LOCAL_AUDIO)
+    }
     var filter by rememberSaveable { mutableStateOf(DownloadFilter.ALL) }
     var confirmClear by rememberSaveable { mutableStateOf(false) }
+
+    var localBatchMode by remember { mutableStateOf(false) }
+    var selectedLocalKeys by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var pendingDeleteLocalSongs by remember { mutableStateOf<List<Song>>(emptyList()) }
+    val favoriteKeys = remember(favorites) { favorites.map { it.uniqueKey }.toSet() }
+
+    // Refresh local audio automatically when a new download completes.
+    val completedTaskCount = remember(tasks) { tasks.count { it.status.isPlayable } }
+    var lastCompletedTaskCount by remember { mutableIntStateOf(completedTaskCount) }
+    LaunchedEffect(completedTaskCount) {
+        if (completedTaskCount > lastCompletedTaskCount) {
+            vm.scanLocalMusic()
+        }
+        lastCompletedTaskCount = completedTaskCount
+    }
+
+    LaunchedEffect(ui.localSongs) {
+        val validKeys = ui.localSongs.mapTo(HashSet()) { it.uniqueKey }
+        val pruned = selectedLocalKeys.filterTo(HashSet()) { it in validKeys }
+        if (pruned.size != selectedLocalKeys.size) {
+            selectedLocalKeys = pruned
+        }
+        if (ui.localSongs.isEmpty() && localBatchMode) {
+            localBatchMode = false
+        }
+    }
+
+    BackHandler(enabled = activeSection == DownloadsSectionTab.LOCAL_AUDIO && localBatchMode) {
+        localBatchMode = false
+        selectedLocalKeys = emptySet()
+    }
+
     val counts = DownloadFilter.entries.associateWith { type -> tasks.count { type.matches(it.status) } }
     val waiting = counts.getValue(DownloadFilter.WAITING)
     val retries = counts.getValue(DownloadFilter.RETRY) + waiting
@@ -95,79 +161,311 @@ fun DownloadsScreen(tasks: List<DownloadTask>, vm: AppViewModel) {
             dismissButton = { TextButton(onClick = { confirmClear = false }) { Text("取消") } },
         )
     }
+
+    if (pendingDeleteLocalSongs.isNotEmpty()) {
+        val targets = pendingDeleteLocalSongs
+        AlertDialog(
+            onDismissRequest = { pendingDeleteLocalSongs = emptyList() },
+            title = {
+                Text(if (targets.size == 1) "删除本地音频？" else "删除 ${targets.size} 个本地音频？")
+            },
+            text = { Text(LocalAudioDeleter.buildDeleteConfirmMessage(targets)) },
+            confirmButton = {
+                TextButton(
+                    enabled = !ui.isDeletingLocal,
+                    onClick = {
+                        pendingDeleteLocalSongs = emptyList()
+                        vm.deleteLocalAudioFiles(targets)
+                        if (localBatchMode) {
+                            selectedLocalKeys = selectedLocalKeys - targets.map { it.uniqueKey }.toSet()
+                            if (selectedLocalKeys.isEmpty()) localBatchMode = false
+                        }
+                    },
+                ) { Text("永久删除", color = colors.error) }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingDeleteLocalSongs = emptyList() }) { Text("取消") }
+            },
+        )
+    }
+
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 20.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp),
+        contentPadding = PaddingValues(top = 8.dp, bottom = 20.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        item(key = "download-title") { PaceHeader("下载管理") }
-        if (tasks.isEmpty()) {
-            item(key = "empty-downloads") {
-                MusicBrowseEmpty(
-                    title = "还没有下载任务",
-                    message = "在搜索或歌单里点下载，提前备好离线音乐。支持后台下载、断点续传和内嵌封面与歌词。",
-                ) {
-                    Button(
-                        onClick = vm::openSearch,
-                        modifier = Modifier.heightIn(min = 48.dp),
-                    ) { Text("去搜索") }
-                }
-            }
-            return@LazyColumn
+        item(key = "download-title") {
+            PaceHeader("下载管理", Modifier.padding(horizontal = 16.dp))
         }
-        item(key = "download-filters") {
-            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                items(DownloadFilter.entries) { type ->
-                    BrowseChoiceChip(
-                        label = "${type.label} ${counts.getValue(type)}",
-                        selected = filter == type,
-                        onClick = { filter = type },
-                    )
-                }
-            }
-        }
-        if (waiting > 0) {
-            item(key = "waiting-network") {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Icon(Icons.Default.WifiOff, null, tint = colors.warning, modifier = Modifier.size(20.dp))
-                    Text("$waiting 个任务等待网络恢复后继续", color = colors.warning, style = MaterialTheme.typography.bodyMedium)
-                }
+
+        item(key = "download-section-tabs") {
+            Column(Modifier.padding(horizontal = 16.dp)) {
+                BrowseTabs(
+                    options = DownloadsSectionTab.entries,
+                    selected = activeSection,
+                    label = { tab ->
+                        when (tab) {
+                            DownloadsSectionTab.LOCAL_AUDIO -> "本地音频 ${ui.localSongs.size}"
+                            DownloadsSectionTab.DOWNLOAD_TASKS -> "下载任务 ${tasks.size}"
+                        }
+                    },
+                    onSelect = { tab ->
+                        activeSection = tab
+                        if (tab != DownloadsSectionTab.LOCAL_AUDIO && localBatchMode) {
+                            localBatchMode = false
+                            selectedLocalKeys = emptySet()
+                        }
+                    },
+                )
+                HorizontalDivider(thickness = 0.5.dp, color = colors.outlineVariant)
             }
         }
-        if (retries > 0 || tasks.any { !it.status.isActive }) {
-            item(key = "download-tools") {
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    if (retries > 0) {
-                        FilledTonalButton(onClick = { vm.downloadManager.retryAllFailed() }, modifier = Modifier.heightIn(min = 48.dp)) {
-                            Icon(Icons.Default.Refresh, null, Modifier.size(18.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text("全部重试 $retries")
+
+        when (activeSection) {
+            DownloadsSectionTab.LOCAL_AUDIO -> {
+                item(key = "local-audio-header") {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+                    ) {
+                        Icon(Icons.Default.Folder, null, tint = colors.primary, modifier = Modifier.size(20.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            "本地音频  ${ui.localSongs.size}",
+                            style = MaterialTheme.typography.titleMedium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f).semantics { heading() },
+                        )
+                        if (ui.isScanningLocal || ui.isDeletingLocal) {
+                            CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                        } else if (localBatchMode) {
+                            TextButton(
+                                onClick = {
+                                    localBatchMode = false
+                                    selectedLocalKeys = emptySet()
+                                },
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                            ) {
+                                Text("完成", fontWeight = FontWeight.SemiBold)
+                            }
+                        } else {
+                            if (ui.localSongs.isNotEmpty()) {
+                                TextButton(
+                                    onClick = {
+                                        localBatchMode = true
+                                        selectedLocalKeys = emptySet()
+                                    },
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                                ) {
+                                    Icon(Icons.Default.Checklist, null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(3.dp))
+                                    Text("批量")
+                                }
+                            }
+                            TextButton(
+                                onClick = vm::scanLocalMusic,
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                            ) {
+                                Icon(Icons.Default.Refresh, null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(3.dp))
+                                Text("重新扫描")
+                            }
                         }
                     }
-                    if (tasks.any { !it.status.isActive }) {
-                        TextButton(onClick = { confirmClear = true }) {
-                            Icon(Icons.Default.DeleteSweep, null, Modifier.size(20.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text("清理记录")
+
+                    if (localBatchMode && ui.localSongs.isNotEmpty()) {
+                        val allSelected = selectedLocalKeys.size == ui.localSongs.size
+                        Surface(
+                            shape = MaterialTheme.shapes.large,
+                            color = colors.surfaceContainer,
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = "已选 ${selectedLocalKeys.size} / ${ui.localSongs.size} 首",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = colors.onSurfaceVariant,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                TextButton(onClick = {
+                                    selectedLocalKeys = if (allSelected) emptySet()
+                                    else ui.localSongs.mapTo(HashSet()) { it.uniqueKey }
+                                }) {
+                                    Text(if (allSelected) "取消全选" else "全选")
+                                }
+                                TextButton(
+                                    enabled = selectedLocalKeys.isNotEmpty() && !ui.isDeletingLocal,
+                                    onClick = {
+                                        val targets = ui.localSongs.filter { it.uniqueKey in selectedLocalKeys }
+                                        if (targets.isNotEmpty()) pendingDeleteLocalSongs = targets
+                                    },
+                                ) {
+                                    Icon(
+                                        Icons.Default.Delete,
+                                        null,
+                                        tint = if (selectedLocalKeys.isNotEmpty() && !ui.isDeletingLocal) colors.error else colors.onSurfaceVariant,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                    Spacer(Modifier.width(3.dp))
+                                    Text(
+                                        if (selectedLocalKeys.isEmpty()) "删除" else "删除(${selectedLocalKeys.size})",
+                                        color = if (selectedLocalKeys.isNotEmpty() && !ui.isDeletingLocal) colors.error else colors.onSurfaceVariant,
+                                    )
+                                }
+                            }
                         }
+                    }
+                }
+
+                if (ui.localSongs.isEmpty()) {
+                    item(key = "empty-local-audio") {
+                        MusicBrowseEmpty(
+                            title = "未找到本地音频",
+                            message = "允许读取音频权限或下载歌曲后，点「重新扫描」即可在这里播放、整理或删除本地音频文件。",
+                            modifier = Modifier.padding(horizontal = 16.dp),
+                        ) {
+                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                OutlinedButton(
+                                    onClick = vm::scanLocalMusic,
+                                    enabled = !ui.isScanningLocal,
+                                    modifier = Modifier.heightIn(min = 48.dp),
+                                ) {
+                                    Icon(Icons.Default.Refresh, null, modifier = Modifier.size(18.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("重新扫描")
+                                }
+                                Button(
+                                    onClick = vm::openSearch,
+                                    modifier = Modifier.heightIn(min = 48.dp),
+                                ) { Text("去搜索") }
+                            }
+                        }
+                    }
+                } else {
+                    items(ui.localSongs, key = { it.uniqueKey }) { song ->
+                        SongRow(
+                            song = song,
+                            isPlayingCurrent = playback.currentSong?.uniqueKey == song.uniqueKey,
+                            isFavorite = song.uniqueKey in favoriteKeys,
+                            batchMode = localBatchMode,
+                            selected = song.uniqueKey in selectedLocalKeys,
+                            onToggleSelect = {
+                                selectedLocalKeys = if (song.uniqueKey in selectedLocalKeys) {
+                                    selectedLocalKeys - song.uniqueKey
+                                } else {
+                                    selectedLocalKeys + song.uniqueKey
+                                }
+                            },
+                            onClick = { vm.playerController.playSong(song, ui.localSongs) },
+                            onDownload = {},
+                            onPlayNext = { vm.playerController.addToQueueNext(song) },
+                            onToggleFavorite = { vm.repository.toggleFavorite(song) },
+                            onAddToCollection = { vm.openAddToCollection(song) },
+                            onDeleteLocalFile = { pendingDeleteLocalSongs = listOf(song) },
+                        )
+                    }
+                }
+            }
+
+            DownloadsSectionTab.DOWNLOAD_TASKS -> {
+                if (tasks.isEmpty()) {
+                    item(key = "empty-downloads") {
+                        MusicBrowseEmpty(
+                            title = "还没有下载任务",
+                            message = "在搜索或歌单里点下载，提前备好离线音乐。支持后台下载、断点续传和内嵌封面与歌词。",
+                            modifier = Modifier.padding(horizontal = 16.dp),
+                        ) {
+                            Button(
+                                onClick = vm::openSearch,
+                                modifier = Modifier.heightIn(min = 48.dp),
+                            ) { Text("去搜索") }
+                        }
+                    }
+                } else {
+                    item(key = "download-filters") {
+                        LazyRow(
+                            contentPadding = PaddingValues(horizontal = 16.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            items(DownloadFilter.entries) { type ->
+                                BrowseChoiceChip(
+                                    label = "${type.label} ${counts.getValue(type)}",
+                                    selected = filter == type,
+                                    onClick = { filter = type },
+                                )
+                            }
+                        }
+                    }
+                    if (waiting > 0) {
+                        item(key = "waiting-network") {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier.padding(horizontal = 16.dp),
+                            ) {
+                                Icon(Icons.Default.WifiOff, null, tint = colors.warning, modifier = Modifier.size(20.dp))
+                                Text("$waiting 个任务等待网络恢复后继续", color = colors.warning, style = MaterialTheme.typography.bodyMedium)
+                            }
+                        }
+                    }
+                    if (retries > 0 || tasks.any { !it.status.isActive }) {
+                        item(key = "download-tools") {
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier.padding(horizontal = 16.dp),
+                            ) {
+                                if (retries > 0) {
+                                    FilledTonalButton(onClick = { vm.downloadManager.retryAllFailed() }, modifier = Modifier.heightIn(min = 48.dp)) {
+                                        Icon(Icons.Default.Refresh, null, Modifier.size(18.dp))
+                                        Spacer(Modifier.width(4.dp))
+                                        Text("全部重试 $retries")
+                                    }
+                                }
+                                if (tasks.any { !it.status.isActive }) {
+                                    TextButton(onClick = { confirmClear = true }) {
+                                        Icon(Icons.Default.DeleteSweep, null, Modifier.size(20.dp))
+                                        Spacer(Modifier.width(4.dp))
+                                        Text("清理记录")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (visible.isEmpty()) {
+                        item(key = "empty-filter") {
+                            MusicBrowseEmpty(
+                                "暂无「${filter.label}」任务",
+                                "",
+                                modifier = Modifier.padding(horizontal = 16.dp),
+                            ) {
+                                TextButton(onClick = { filter = DownloadFilter.ALL }) { Text("显示全部任务") }
+                            }
+                        }
+                    }
+                    items(visible, key = { it.id }) { task ->
+                        DownloadTaskCard(
+                            task = task,
+                            vm = vm,
+                            modifier = Modifier.padding(horizontal = 16.dp),
+                        )
                     }
                 }
             }
         }
-        if (visible.isEmpty()) {
-            item(key = "empty-filter") {
-                MusicBrowseEmpty("暂无「${filter.label}」任务", "") {
-                    TextButton(onClick = { filter = DownloadFilter.ALL }) { Text("显示全部任务") }
-                }
-            }
-        }
-        items(visible, key = { it.id }) { task -> DownloadTaskCard(task, vm) }
     }
 }
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun DownloadTaskCard(task: DownloadTask, vm: AppViewModel) {
+private fun DownloadTaskCard(
+    task: DownloadTask,
+    vm: AppViewModel,
+    modifier: Modifier = Modifier,
+) {
     val colors = MaterialTheme.colorScheme
     val status = task.status
     val canRetry = DownloadFilter.RETRY.matches(status) || status == DownloadStatus.WAITING_NETWORK
@@ -178,7 +476,11 @@ private fun DownloadTaskCard(task: DownloadTask, vm: AppViewModel) {
         status.isActive -> colors.primary
         else -> colors.onSurfaceVariant
     }
-    Surface(shape = MaterialTheme.shapes.large, color = colors.surface) {
+    Surface(
+        shape = MaterialTheme.shapes.large,
+        color = colors.surface,
+        modifier = modifier.fillMaxWidth(),
+    ) {
         Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 CoverArt(url = task.song.cover, modifier = Modifier.size(52.dp))

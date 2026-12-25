@@ -15,6 +15,7 @@ import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
+import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.core.content.ContextCompat
@@ -187,6 +188,12 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private val deleteLocalAudioLauncher = registerForActivityResult(
+        ActivityResultContracts.StartIntentSenderForResult()
+    ) { result ->
+        vm.onLocalDeleteConsentResult(result.resultCode == RESULT_OK)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         runningPermissionGuide = savedInstanceState?.getBoolean(STATE_RUNNING_PERMISSION_GUIDE, false) == true
@@ -195,9 +202,18 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             val settings by vm.repository.settings.collectAsState()
+            val pendingLocalDelete by vm.pendingLocalDeleteRequest.collectAsState()
             var splashVisible by rememberSaveable { mutableStateOf(true) }
             var splashSeq by rememberSaveable { mutableIntStateOf(0) }
             var launchSequenceHandled by rememberSaveable { mutableStateOf(false) }
+            LaunchedEffect(pendingLocalDelete) {
+                val req = pendingLocalDelete ?: return@LaunchedEffect
+                runCatching {
+                    deleteLocalAudioLauncher.launch(IntentSenderRequest.Builder(req.intentSender).build())
+                }.onFailure {
+                    vm.onLocalDeleteConsentResult(false)
+                }
+            }
             LaunchedEffect(settings.effectiveAppName, settings.appIconPreset) {
                 AppAppearanceManager.applyTaskDescription(
                     this@MainActivity,
@@ -505,10 +521,15 @@ private fun GoMusicRoot(
                 brandName = settings.effectiveAppName,
                 onOpenSearch = { vm.openSearch(returnToPlayer = false) },
             )
-            MainTabRoute.DOWNLOADS -> DownloadsScreen(tasks = downloadTasks, vm = vm)
-            MainTabRoute.LIBRARY -> LibraryScreen(
+            MainTabRoute.DOWNLOADS -> DownloadsScreen(
+                tasks = downloadTasks,
                 ui = ui,
                 playback = playback,
+                favorites = favorites,
+                vm = vm,
+            )
+            MainTabRoute.LIBRARY -> LibraryScreen(
+                ui = ui,
                 favorites = favorites,
                 recentPlayed = recentPlayed,
                 collections = collections,

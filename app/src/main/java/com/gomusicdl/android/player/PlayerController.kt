@@ -110,6 +110,69 @@ internal fun playbackToggleAction(
     else -> PlaybackToggleAction.PLAY_CONNECTED
 }
 
+internal data class PlaybackQueuePruneResult(
+    val queue: List<Song>,
+    val currentIndex: Int,
+    val currentSong: Song?,
+    val removedCount: Int,
+    val currentSongRemoved: Boolean,
+)
+
+internal fun prunePlaybackQueue(
+    queue: List<Song>,
+    currentIndex: Int,
+    currentSong: Song?,
+    removeKeys: Set<String>,
+): PlaybackQueuePruneResult {
+    if (removeKeys.isEmpty()) {
+        return PlaybackQueuePruneResult(
+            queue = queue,
+            currentIndex = currentIndex,
+            currentSong = currentSong,
+            removedCount = 0,
+            currentSongRemoved = false,
+        )
+    }
+    val currentRemoved = currentSong?.uniqueKey in removeKeys
+    var removedBeforeCurrent = 0
+    val remaining = ArrayList<Song>(queue.size)
+    queue.forEachIndexed { idx, item ->
+        if (item.uniqueKey in removeKeys) {
+            if (idx < currentIndex) removedBeforeCurrent++
+        } else {
+            remaining.add(item)
+        }
+    }
+    val removedCount = queue.size - remaining.size
+    if (removedCount == 0 && !currentRemoved) {
+        return PlaybackQueuePruneResult(
+            queue = queue,
+            currentIndex = currentIndex,
+            currentSong = currentSong,
+            removedCount = 0,
+            currentSongRemoved = false,
+        )
+    }
+    val newIdx = when {
+        remaining.isEmpty() -> -1
+        currentIndex < 0 -> 0
+        currentRemoved -> (currentIndex - removedBeforeCurrent).coerceIn(0, remaining.lastIndex)
+        else -> (currentIndex - removedBeforeCurrent).coerceIn(0, remaining.lastIndex)
+    }
+    val nextCurrent = when {
+        !currentRemoved -> currentSong
+        newIdx in remaining.indices -> remaining[newIdx]
+        else -> null
+    }
+    return PlaybackQueuePruneResult(
+        queue = remaining,
+        currentIndex = newIdx,
+        currentSong = nextCurrent,
+        removedCount = removedCount,
+        currentSongRemoved = currentRemoved,
+    )
+}
+
 /**
  * Pure predicate deciding whether a manual "Next" action can instantaneously seek to the already
  * preloaded MediaItem in ExoPlayer (0ms network latency) instead of discarding and re-resolving.
@@ -1004,6 +1067,68 @@ class PlayerController(
         invalidatePreloadedNext(clearFromPlayer = true)
         syncRepeatMode()
         persistPlaybackStateAsync()
+    }
+
+    fun removeSongsFromQueue(songKeys: Set<String>): Int {
+        if (songKeys.isEmpty()) return 0
+        val current = _state.value
+        val pruned = prunePlaybackQueue(
+            queue = current.queue,
+            currentIndex = current.currentIndex,
+            currentSong = current.currentSong,
+            removeKeys = songKeys,
+        )
+        if (pruned.removedCount == 0 && !pruned.currentSongRemoved) return 0
+
+        songKeys.forEach { key -> heartQueue?.preferredNext?.remove(key) }
+
+        if (pruned.currentSongRemoved) {
+            if (pruned.queue.isEmpty()) {
+                clearQueue()
+                return pruned.removedCount.coerceAtLeast(1)
+            }
+            heartQueue?.let { setPlayMode(it.previousMode) }
+            cancelPendingPlayback()
+            lyricJob?.cancel()
+            activePlaybackUri = null
+            activeLocalMatch = null
+            pendingResumeSongKey = pruned.currentSong?.uniqueKey
+            pendingResumePositionMs = 0L
+            controller?.takeIf { it.isConnected }?.let { mc ->
+                mc.pause()
+                mc.stop()
+                mc.clearMediaItems()
+            }
+            _state.update {
+                it.copy(
+                    currentSong = pruned.currentSong,
+                    resolvedStream = null,
+                    queue = pruned.queue,
+                    currentIndex = pruned.currentIndex,
+                    isPlaying = false,
+                    playRequested = false,
+                    isResolving = false,
+                    isBuffering = false,
+                    positionMs = 0L,
+                    durationMs = (pruned.currentSong?.duration ?: 0) * 1000L,
+                    lyrics = ParsedLyrics(),
+                    isLoadingLyrics = false,
+                    isPlayingOfflineLocal = false,
+                    errorMessage = "",
+                )
+            }
+        } else {
+            _state.update {
+                it.copy(
+                    queue = pruned.queue,
+                    currentIndex = pruned.currentIndex,
+                )
+            }
+            invalidatePreloadedNext(clearFromPlayer = true)
+        }
+        syncRepeatMode()
+        persistPlaybackStateAsync()
+        return pruned.removedCount.coerceAtLeast(if (pruned.currentSongRemoved) 1 else 0)
     }
 
     fun clearQueue() {

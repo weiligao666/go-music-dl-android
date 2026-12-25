@@ -35,7 +35,6 @@ import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.FileDownload
-import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.QrCode2
 import androidx.compose.material.icons.filled.Refresh
@@ -80,12 +79,10 @@ import com.gomusicdl.android.model.PlatformListenSyncStatus
 import com.gomusicdl.android.model.Song
 import com.gomusicdl.android.model.formatListenDuration
 import com.gomusicdl.android.model.formatListenDurationDaysHint
-import com.gomusicdl.android.player.PlaybackUiState
 import com.gomusicdl.android.ui.AppViewModel
 import com.gomusicdl.android.ui.MainUiState
 import com.gomusicdl.android.ui.components.CoverArt
 import com.gomusicdl.android.ui.components.PaceHeader
-import com.gomusicdl.android.ui.components.SongRow
 import com.gomusicdl.android.ui.components.SourcePill
 import com.gomusicdl.android.ui.components.TagPill
 import com.gomusicdl.android.ui.components.TrackPanel
@@ -96,7 +93,6 @@ import com.gomusicdl.android.ui.theme.warning
 @Composable
 fun LibraryScreen(
     ui: MainUiState,
-    playback: PlaybackUiState,
     favorites: List<Song>,
     recentPlayed: List<Song>,
     collections: List<LocalCollection>,
@@ -112,7 +108,6 @@ fun LibraryScreen(
     var renameColInput by remember { mutableStateOf("") }
     var deletingCol by remember { mutableStateOf<LocalCollection?>(null) }
     val colors = MaterialTheme.colorScheme
-    val favoriteKeys = remember(favorites) { favorites.map { it.uniqueKey }.toSet() }
 
     deletingCol?.let { col ->
         AlertDialog(
@@ -270,44 +265,6 @@ fun LibraryScreen(
                         }
                     }
                 }
-            }
-        }
-
-        // Local Device Audio
-        item(key = "device-audio") {
-            Spacer(Modifier.height(6.dp))
-            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
-                Icon(Icons.Default.Folder, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(20.dp))
-                Spacer(Modifier.width(6.dp))
-                Text("本地音频  ${ui.localSongs.size}", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f).semantics { heading() })
-                if (ui.isScanningLocal) {
-                    CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
-                } else {
-                    TextButton(onClick = vm::scanLocalMusic) {
-                        Icon(Icons.Default.Refresh, null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("重新扫描")
-                    }
-                }
-            }
-        }
-
-        if (ui.localSongs.isEmpty()) {
-            item {
-                Text("未找到本地音频。允许读取音频或下载歌曲后，点「重新扫描」。", Modifier.padding(horizontal = 16.dp), style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
-            }
-        } else {
-            items(ui.localSongs, key = { it.uniqueKey }) { song ->
-                SongRow(
-                    song = song,
-                    isPlayingCurrent = playback.currentSong?.uniqueKey == song.uniqueKey,
-                    isFavorite = song.uniqueKey in favoriteKeys,
-                    onClick = { vm.playerController.playSong(song, ui.localSongs) },
-                    onDownload = {},
-                    onPlayNext = { vm.playerController.addToQueueNext(song) },
-                    onToggleFavorite = { vm.repository.toggleFavorite(song) },
-                    onAddToCollection = { vm.openAddToCollection(song) },
-                )
             }
         }
     }
