@@ -76,7 +76,7 @@ data class ApkPreInstallValidation(
 object AppUpdater {
 
     const val REPO_OWNER = "weiligao666"
-    const val REPO_NAME = "go-music-android"
+    const val REPO_NAME = "go-music-dl-android"
     const val DEFAULT_APK_ASSET_NAME = "go-music-android.apk"
     const val RELEASES_PAGE_URL = "https://github.com/$REPO_OWNER/$REPO_NAME/releases"
     const val LATEST_API_URL = "https://api.github.com/repos/$REPO_OWNER/$REPO_NAME/releases/latest"

@@ -30,20 +30,20 @@ class AppUpdaterTest {
             {
               "tag_name": "v1.6.4",
               "name": "Go Music Android v1.6.4",
-              "html_url": "https://github.com/weiligao666/go-music-android/releases/tag/v1.6.4",
+              "html_url": "https://github.com/weiligao666/go-music-dl-android/releases/tag/v1.6.4",
               "published_at": "2026-12-18T08:00:00Z",
               "body": "## Go Music Android v1.6.4\n\n- **新增自动更新**：支持检测 GitHub 最新版本并应用内一键安装\n- 修复部分问题\n\n---\n- APK SHA-256：`aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa`",
               "assets": [
                 {
                   "name": "checksums.txt",
                   "size": 120,
-                  "browser_download_url": "https://github.com/weiligao666/go-music-android/releases/download/v1.6.4/checksums.txt"
+                  "browser_download_url": "https://github.com/weiligao666/go-music-dl-android/releases/download/v1.6.4/checksums.txt"
                 },
                 {
                   "name": "go-music-android.apk",
                   "size": 5400000,
                   "digest": "sha256:933af3d5511eb6f401a9875327839b6ac0c93531e5e134cea7d6d90793d8d21c",
-                  "browser_download_url": "https://github.com/weiligao666/go-music-android/releases/download/v1.6.4/go-music-android.apk"
+                  "browser_download_url": "https://github.com/weiligao666/go-music-dl-android/releases/download/v1.6.4/go-music-android.apk"
                 }
               ]
             }
@@ -76,7 +76,7 @@ class AppUpdaterTest {
                 {
                   "name": "go-music-android.apk",
                   "size": 5200000,
-                  "browser_download_url": "https://github.com/weiligao666/go-music-android/releases/download/v1.6.5/go-music-android.apk"
+                  "browser_download_url": "https://github.com/weiligao666/go-music-dl-android/releases/download/v1.6.5/go-music-android.apk"
                 }
               ]
             }
@@ -93,22 +93,22 @@ class AppUpdaterTest {
     @Test
     fun parseReleaseRedirectLocation_handlesAbsoluteAndRelativeUrls() {
         val abs = AppUpdater.parseReleaseRedirectLocation(
-            "https://github.com/weiligao666/go-music-android/releases/tag/v1.6.6"
+            "https://github.com/weiligao666/go-music-dl-android/releases/tag/v1.6.6"
         )
         assertNotNull(abs)
         assertEquals("1.6.6", abs?.versionName)
         assertEquals(
-            "https://github.com/weiligao666/go-music-android/releases/download/v1.6.6/go-music-android.apk",
+            "https://github.com/weiligao666/go-music-dl-android/releases/download/v1.6.6/go-music-android.apk",
             abs?.apkDownloadUrl,
         )
 
         val rel = AppUpdater.parseReleaseRedirectLocation(
-            "/weiligao666/go-music-android/releases/tag/v1.7.0"
+            "/weiligao666/go-music-dl-android/releases/tag/v1.7.0"
         )
         assertNotNull(rel)
-        assertEquals("https://github.com/weiligao666/go-music-android/releases/tag/v1.7.0", rel?.htmlUrl)
+        assertEquals("https://github.com/weiligao666/go-music-dl-android/releases/tag/v1.7.0", rel?.htmlUrl)
 
-        assertNull(AppUpdater.parseReleaseRedirectLocation("https://github.com/weiligao666/go-music-android/releases"))
+        assertNull(AppUpdater.parseReleaseRedirectLocation("https://github.com/weiligao666/go-music-dl-android/releases"))
     }
 
     @Test

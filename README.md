@@ -3,7 +3,7 @@
 基于 Windows 桌面端 `music-dl-desktop.exe`（`go-music-dl v1.0.15` + `music-lib`）核心协议与功能架构，使用 **Kotlin + Jetpack Compose + Material 3 + Media3 (ExoPlayer)** 原生构建的 Android 手机端多平台音乐搜索、试听与下载软件。
 
 ## 下载安装
-- **正式版安装包**：到 [Releases](https://github.com/weiligao666/go-music-android/releases) 下载 `go-music-android.apk`（Release + R8 代码/资源裁剪 + ART Baseline Profile + v2 正式签名，支持 Android 8.0+ / API 26+）。
+- **正式版安装包**：到 [Releases](https://github.com/weiligao666/go-music-dl-android/releases) 下载 `go-music-android.apk`（Release + R8 代码/资源裁剪 + ART Baseline Profile + v2 正式签名，支持 Android 8.0+ / API 26+）。
 - **Gradle Release 输出路径**：`app/build/outputs/apk/release/app-release.apk`
 - **升级**：延用 v1.1.0 起的 Release 签名，可覆盖安装；v1.0.0 Debug 的签名不同。
 - **图标未刷新**：小米／澎湃 OS 覆盖安装或切换图标后，桌面可能需 2～5 秒刷新；首次从 v1.5.0/v1.5.1 升级到双入口别名架构时，若原桌面图标消失，从应用抽屉/桌尾重新拖出即可。
