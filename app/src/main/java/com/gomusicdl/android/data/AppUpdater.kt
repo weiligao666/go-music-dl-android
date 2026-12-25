@@ -76,7 +76,7 @@ data class ApkPreInstallValidation(
 object AppUpdater {
 
     const val REPO_OWNER = "weiligao666"
-    const val REPO_NAME = "go-music-dl-android"
+    const val REPO_NAME = "go-music-android"
     const val DEFAULT_APK_ASSET_NAME = "go-music-android.apk"
     const val RELEASES_PAGE_URL = "https://github.com/$REPO_OWNER/$REPO_NAME/releases"
     const val LATEST_API_URL = "https://api.github.com/repos/$REPO_OWNER/$REPO_NAME/releases/latest"
@@ -207,18 +207,27 @@ object AppUpdater {
     }
 
     private fun fetchViaLatestRedirect(currentVersion: String): ReleaseUpdateInfo? {
-        val req = Request.Builder()
-            .url(LATEST_WEB_URL)
-            .header("User-Agent", "GoMusicAndroid/$currentVersion")
-            .get()
-            .build()
-
-        return runCatching {
-            HttpClientFactory.noRedirectClient.newCall(req).execute().use { resp ->
-                val location = resp.header("Location").orEmpty()
-                parseReleaseRedirectLocation(location)
+        var currentUrl = LATEST_WEB_URL
+        repeat(3) {
+            val req = Request.Builder()
+                .url(currentUrl)
+                .header("User-Agent", "GoMusicAndroid/$currentVersion")
+                .get()
+                .build()
+            val location = runCatching {
+                HttpClientFactory.noRedirectClient.newCall(req).execute().use { resp ->
+                    resp.header("Location").orEmpty()
+                }
+            }.getOrNull().orEmpty()
+            if (location.isBlank()) return null
+            parseReleaseRedirectLocation(location)?.let { return it }
+            currentUrl = if (location.startsWith("http://") || location.startsWith("https://")) {
+                location
+            } else {
+                "https://github.com$location"
             }
-        }.getOrNull()
+        }
+        return null
     }
 
     internal fun parseReleaseApiJson(jsonText: String): ReleaseUpdateInfo? {

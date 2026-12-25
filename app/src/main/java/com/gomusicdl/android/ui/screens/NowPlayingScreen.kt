@@ -11,6 +11,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.collectIsDraggedAsState
 import androidx.compose.foundation.rememberScrollState
@@ -46,11 +47,14 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.automirrored.filled.DirectionsRun
+import androidx.compose.material.icons.automirrored.filled.Sort
 import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.DragHandle
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.FavoriteBorder
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.MoreHoriz
 import androidx.compose.material.icons.filled.MyLocation
 import androidx.compose.material.icons.filled.Pause
@@ -67,6 +71,7 @@ import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.SwapHoriz
 import androidx.compose.material.icons.filled.Timer
 import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material.icons.filled.VerticalAlignTop
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
@@ -97,8 +102,11 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -112,8 +120,10 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
@@ -132,6 +142,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.zIndex
 import coil.compose.AsyncImage
 import com.gomusicdl.android.model.AppSettings
 import com.gomusicdl.android.model.AudioQuality
@@ -139,6 +150,8 @@ import com.gomusicdl.android.model.LyricLine
 import com.gomusicdl.android.model.LyricSecondaryMode
 import com.gomusicdl.android.model.MusicSource
 import com.gomusicdl.android.model.PlayMode
+import com.gomusicdl.android.model.PlaylistSortOrder
+import com.gomusicdl.android.model.PlaylistSorter
 import com.gomusicdl.android.model.Song
 import com.gomusicdl.android.player.PlaybackUiState
 import com.gomusicdl.android.player.PlayerController
@@ -1396,6 +1409,18 @@ fun PlayQueueBottomSheet(
 ) {
     val colors = MaterialTheme.colorScheme
     var confirmClear by remember { mutableStateOf(false) }
+    var isReordering by remember { mutableStateOf(false) }
+    var sortMenuExpanded by remember { mutableStateOf(false) }
+    val queueSortOptions = remember {
+        PlaylistSortOrder.entries.filter { it != PlaylistSortOrder.DEFAULT }
+    }
+
+    LaunchedEffect(state.queue.size) {
+        if (state.queue.size <= 1 && isReordering) {
+            isReordering = false
+        }
+    }
+
     if (confirmClear) {
         AlertDialog(
             onDismissRequest = { confirmClear = false },
@@ -1420,19 +1445,92 @@ fun PlayQueueBottomSheet(
                 .padding(bottom = 24.dp),
         ) {
             BoxWithConstraints(Modifier.fillMaxWidth()) {
-                val showModeName = maxWidth >= 280.dp * LocalDensity.current.fontScale
+                val showModeName = maxWidth >= 320.dp * LocalDensity.current.fontScale
+                val showSortLabel = maxWidth >= 340.dp * LocalDensity.current.fontScale
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     Text(
-                        "播放队列 · ${state.queue.size}", style = MaterialTheme.typography.titleMedium,
+                        if (isReordering) "调整队列顺序" else "播放队列 · ${state.queue.size}",
+                        style = MaterialTheme.typography.titleMedium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f).semantics { heading() },
                     )
-                    PlaybackModePicker(state, vm.playerController, textButton = showModeName)
-                    TextButton(onClick = { confirmClear = true }, enabled = state.queue.isNotEmpty()) {
-                        Text("清空", color = if (state.queue.isEmpty()) colors.onSurfaceVariant else colors.error)
+                    if (isReordering) {
+                        TextButton(onClick = { isReordering = false }) {
+                            Icon(Icons.Default.Check, null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("完成", fontWeight = FontWeight.SemiBold)
+                        }
+                    } else {
+                        Box {
+                            if (showSortLabel) {
+                                TextButton(
+                                    onClick = { sortMenuExpanded = true },
+                                    enabled = state.queue.size > 1,
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                                ) {
+                                    Icon(Icons.AutoMirrored.Filled.Sort, null, modifier = Modifier.size(18.dp))
+                                    Spacer(Modifier.width(3.dp))
+                                    Text("排序")
+                                }
+                            } else {
+                                IconButton(
+                                    onClick = { sortMenuExpanded = true },
+                                    enabled = state.queue.size > 1,
+                                ) {
+                                    Icon(Icons.AutoMirrored.Filled.Sort, contentDescription = "排序播放队列", modifier = Modifier.size(20.dp))
+                                }
+                            }
+                            DropdownMenu(
+                                expanded = sortMenuExpanded,
+                                onDismissRequest = { sortMenuExpanded = false },
+                            ) {
+                                DropdownMenuItem(
+                                    text = { Text("手动拖动调序", fontWeight = FontWeight.SemiBold) },
+                                    leadingIcon = { Icon(Icons.Default.DragHandle, null, tint = colors.primary) },
+                                    onClick = {
+                                        sortMenuExpanded = false
+                                        isReordering = true
+                                    },
+                                )
+                                HorizontalDivider()
+                                queueSortOptions.forEach { order ->
+                                    DropdownMenuItem(
+                                        text = { Text(order.label) },
+                                        onClick = {
+                                            sortMenuExpanded = false
+                                            vm.playerController.sortQueue(order)
+                                            vm.showToast("播放队列已${order.label}（不影响原歌单）")
+                                        },
+                                    )
+                                }
+                            }
+                        }
+                        PlaybackModePicker(state, vm.playerController, textButton = showModeName)
+                        TextButton(
+                            onClick = { confirmClear = true },
+                            enabled = state.queue.isNotEmpty(),
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                        ) {
+                            Text("清空", color = if (state.queue.isEmpty()) colors.onSurfaceVariant else colors.error)
+                        }
                     }
                 }
             }
-            if (state.playMode == PlayMode.HEART && state.heartNotice.isNotBlank()) {
+            if (isReordering) {
+                Surface(
+                    shape = MaterialTheme.shapes.medium,
+                    color = colors.secondaryContainer.copy(alpha = 0.65f),
+                    modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
+                ) {
+                    Text(
+                        text = "仅调整本次播放队列次序，不影响原歌单顺序；拖动右侧手柄或点箭头调序。",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = colors.onSecondaryContainer,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                    )
+                }
+            } else if (state.playMode == PlayMode.HEART && state.heartNotice.isNotBlank()) {
                 Text(
                     state.heartNotice,
                     style = MaterialTheme.typography.bodySmall,
@@ -1440,7 +1538,14 @@ fun PlayQueueBottomSheet(
                     modifier = Modifier.padding(bottom = 8.dp),
                 )
             }
-            QueueTracks(state.queue, state.currentIndex, vm.playerController, Modifier.heightIn(max = 480.dp), inline = false)
+            QueueTracks(
+                songs = state.queue,
+                currentIndex = state.currentIndex,
+                player = vm.playerController,
+                modifier = Modifier.heightIn(max = 480.dp),
+                inline = false,
+                isReordering = isReordering,
+            )
         }
     }
 }
@@ -1452,9 +1557,25 @@ private fun QueueTracks(
     player: PlayerController,
     modifier: Modifier,
     inline: Boolean,
+    isReordering: Boolean = false,
 ) {
     val colors = MaterialTheme.colorScheme
     val listState = rememberLazyListState(initialFirstVisibleItemIndex = (currentIndex - 1).coerceAtLeast(0))
+    val rowKeys = remember(songs) { PlaylistSorter.stableRowKeys(songs) }
+    val latestKeys by rememberUpdatedState(rowKeys)
+    val latestSongCount by rememberUpdatedState(songs.size)
+    var draggedKey by remember { mutableStateOf<String?>(null) }
+    var draggedIndex by remember { mutableIntStateOf(-1) }
+    var dragOffsetY by remember { mutableFloatStateOf(0f) }
+
+    LaunchedEffect(isReordering) {
+        if (!isReordering) {
+            draggedKey = null
+            draggedIndex = -1
+            dragOffsetY = 0f
+        }
+    }
+
     if (inline) {
         LaunchedEffect(currentIndex) {
             if (currentIndex in songs.indices && listState.layoutInfo.visibleItemsInfo.none { it.index == currentIndex }) {
@@ -1466,44 +1587,199 @@ private fun QueueTracks(
         if (songs.isEmpty()) item {
             Text("暂无待播歌曲", modifier = Modifier.padding(vertical = 20.dp), color = colors.onSurfaceVariant)
         }
-        itemsIndexed(songs, key = { idx, s -> "${s.uniqueKey}_$idx" }) { idx, song ->
+        itemsIndexed(songs, key = { idx, _ -> rowKeys[idx] }) { idx, song ->
             val active = idx == currentIndex
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(MaterialTheme.shapes.medium)
-                    .background(if (active) colors.primaryContainer else Color.Transparent)
-                    .clickable(role = Role.Button, onClickLabel = "播放歌曲") { player.playAtIndex(idx) }
-                    .semantics { if (active) stateDescription = "当前曲目" }
-                    .heightIn(min = 56.dp)
-                    .padding(start = 8.dp, top = 8.dp, end = if (inline) 8.dp else 0.dp, bottom = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                if (active) {
-                    PaceMark(Modifier.padding(horizontal = 6.dp))
-                } else {
-                    CoverArt(song.cover, Modifier.size(40.dp))
-                }
-                Spacer(Modifier.width(10.dp))
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = song.name,
-                        fontWeight = if (active) FontWeight.Bold else FontWeight.Normal,
-                        color = if (active) colors.primary else colors.onSurface,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        SourcePill(song.source)
-                        Text(song.artist, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            val rowKey = rowKeys[idx]
+            if (isReordering) {
+                val isDragging = draggedKey == rowKey
+                QueueReorderRow(
+                    song = song,
+                    rankNumber = idx + 1,
+                    isActive = active,
+                    canMoveUp = idx > 0,
+                    canMoveDown = idx < songs.lastIndex,
+                    isDragging = isDragging,
+                    dragOffsetY = if (isDragging) dragOffsetY else 0f,
+                    onMoveToTop = { player.moveQueueItemToTop(idx) },
+                    onMoveUp = { player.moveQueueItem(idx, idx - 1) },
+                    onMoveDown = { player.moveQueueItem(idx, idx + 1) },
+                    dragHandleModifier = Modifier.pointerInput(rowKey) {
+                        detectDragGestures(
+                            onDragStart = {
+                                draggedKey = rowKey
+                                draggedIndex = latestKeys.indexOf(rowKey)
+                                dragOffsetY = 0f
+                            },
+                            onDragEnd = {
+                                draggedKey = null
+                                draggedIndex = -1
+                                dragOffsetY = 0f
+                            },
+                            onDragCancel = {
+                                draggedKey = null
+                                draggedIndex = -1
+                                dragOffsetY = 0f
+                            },
+                            onDrag = { change, dragAmount ->
+                                change.consume()
+                                dragOffsetY += dragAmount.y
+                                val fromIndex = draggedIndex
+                                if (fromIndex !in 0 until latestSongCount) return@detectDragGestures
+                                val layoutInfo = listState.layoutInfo
+                                val currentInfo = layoutInfo.visibleItemsInfo.firstOrNull { it.key == rowKey }
+                                    ?: return@detectDragGestures
+                                if (currentInfo.index != fromIndex) return@detectDragGestures
+                                val draggedCenter = currentInfo.offset + currentInfo.size / 2f + dragOffsetY
+                                val targetIndex = when {
+                                    dragOffsetY > 0f && fromIndex < latestSongCount - 1 -> {
+                                        val nextKey = latestKeys.getOrNull(fromIndex + 1)
+                                        val nextInfo = layoutInfo.visibleItemsInfo.firstOrNull { it.key == nextKey }
+                                        if (nextInfo != null && draggedCenter > nextInfo.offset + nextInfo.size / 2f) {
+                                            dragOffsetY -= (nextInfo.offset - currentInfo.offset)
+                                            fromIndex + 1
+                                        } else null
+                                    }
+                                    dragOffsetY < 0f && fromIndex > 0 -> {
+                                        val prevKey = latestKeys.getOrNull(fromIndex - 1)
+                                        val prevInfo = layoutInfo.visibleItemsInfo.firstOrNull { it.key == prevKey }
+                                        if (prevInfo != null && draggedCenter < prevInfo.offset + prevInfo.size / 2f) {
+                                            dragOffsetY -= (prevInfo.offset - currentInfo.offset)
+                                            fromIndex - 1
+                                        } else null
+                                    }
+                                    else -> null
+                                }
+                                if (targetIndex != null && targetIndex != fromIndex) {
+                                    player.moveQueueItem(fromIndex, targetIndex)
+                                    draggedIndex = targetIndex
+                                }
+                            },
+                        )
+                    },
+                )
+            } else {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(MaterialTheme.shapes.medium)
+                        .background(if (active) colors.primaryContainer else Color.Transparent)
+                        .clickable(role = Role.Button, onClickLabel = "播放歌曲") { player.playAtIndex(idx) }
+                        .semantics { if (active) stateDescription = "当前曲目" }
+                        .heightIn(min = 56.dp)
+                        .padding(start = 8.dp, top = 8.dp, end = if (inline) 8.dp else 0.dp, bottom = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (active) {
+                        PaceMark(Modifier.padding(horizontal = 6.dp))
+                    } else {
+                        CoverArt(song.cover, Modifier.size(40.dp))
                     }
-                }
-                if (!inline) {
-                    IconButton(onClick = { player.removeFromQueue(idx) }) {
-                        Icon(Icons.Default.Close, contentDescription = "从队列移除 ${song.name}", modifier = Modifier.size(20.dp))
+                    Spacer(Modifier.width(10.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = song.name,
+                            fontWeight = if (active) FontWeight.Bold else FontWeight.Normal,
+                            color = if (active) colors.primary else colors.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            SourcePill(song.source)
+                            Text(song.artist, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+                    if (!inline) {
+                        IconButton(onClick = { player.removeFromQueue(idx) }) {
+                            Icon(Icons.Default.Close, contentDescription = "从队列移除 ${song.name}", modifier = Modifier.size(20.dp))
+                        }
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun QueueReorderRow(
+    song: Song,
+    rankNumber: Int,
+    isActive: Boolean,
+    canMoveUp: Boolean,
+    canMoveDown: Boolean,
+    isDragging: Boolean,
+    dragOffsetY: Float,
+    onMoveToTop: () -> Unit,
+    onMoveUp: () -> Unit,
+    onMoveDown: () -> Unit,
+    dragHandleModifier: Modifier,
+) {
+    val colors = MaterialTheme.colorScheme
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .zIndex(if (isDragging) 1f else 0f)
+            .graphicsLayer {
+                translationY = dragOffsetY
+                shadowElevation = if (isDragging) 10.dp.toPx() else 0f
+            }
+            .clip(MaterialTheme.shapes.medium)
+            .background(
+                when {
+                    isDragging -> colors.surfaceContainerHigh
+                    isActive -> colors.primaryContainer.copy(alpha = 0.65f)
+                    else -> colors.surface
+                }
+            )
+            .heightIn(min = 56.dp)
+            .padding(start = 8.dp, end = 2.dp, top = 6.dp, bottom = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        if (isActive) {
+            PaceMark(Modifier.width(28.dp).padding(end = 4.dp))
+        } else {
+            Text(
+                text = rankNumber.toString(),
+                modifier = Modifier.width(28.dp),
+                fontWeight = FontWeight.Medium,
+                color = colors.onSurfaceVariant,
+                style = MaterialTheme.typography.labelMedium,
+            )
+        }
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = song.name,
+                fontWeight = if (isActive) FontWeight.Bold else FontWeight.Medium,
+                color = if (isActive) colors.primary else colors.onSurface,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                text = song.artist.ifBlank { "未知歌手" },
+                style = MaterialTheme.typography.bodySmall,
+                color = colors.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        IconButton(onClick = onMoveToTop, enabled = canMoveUp, modifier = Modifier.size(36.dp)) {
+            Icon(Icons.Default.VerticalAlignTop, contentDescription = "置顶", modifier = Modifier.size(18.dp))
+        }
+        IconButton(onClick = onMoveUp, enabled = canMoveUp, modifier = Modifier.size(36.dp)) {
+            Icon(Icons.Default.KeyboardArrowUp, contentDescription = "上移", modifier = Modifier.size(20.dp))
+        }
+        IconButton(onClick = onMoveDown, enabled = canMoveDown, modifier = Modifier.size(36.dp)) {
+            Icon(Icons.Default.KeyboardArrowDown, contentDescription = "下移", modifier = Modifier.size(20.dp))
+        }
+        Box(
+            modifier = dragHandleModifier.size(44.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                Icons.Default.DragHandle,
+                contentDescription = "拖动排序",
+                tint = if (isDragging) colors.primary else colors.onSurfaceVariant,
+                modifier = Modifier.size(22.dp),
+            )
         }
     }
 }

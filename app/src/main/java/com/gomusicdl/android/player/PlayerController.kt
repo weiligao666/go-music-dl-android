@@ -34,6 +34,8 @@ import com.gomusicdl.android.model.ListeningSessionClock
 import com.gomusicdl.android.model.MusicSource
 import com.gomusicdl.android.model.ParsedLyrics
 import com.gomusicdl.android.model.PlayMode
+import com.gomusicdl.android.model.PlaylistSortOrder
+import com.gomusicdl.android.model.PlaylistSorter
 import com.gomusicdl.android.model.ResolvedStream
 import com.gomusicdl.android.model.SavedPlaybackState
 import com.gomusicdl.android.model.Song
@@ -108,6 +110,52 @@ internal fun playbackToggleAction(
         PlaybackToggleAction.RESOLVE
     playWhenReady -> PlaybackToggleAction.PAUSE
     else -> PlaybackToggleAction.PLAY_CONNECTED
+}
+
+internal data class PlaybackQueueReorderResult(
+    val queue: List<Song>,
+    val currentIndex: Int,
+)
+
+internal fun movePlaybackQueueItem(
+    queue: List<Song>,
+    currentIndex: Int,
+    fromIndex: Int,
+    toIndex: Int,
+): PlaybackQueueReorderResult {
+    if (fromIndex !in queue.indices || toIndex !in queue.indices || fromIndex == toIndex) {
+        return PlaybackQueueReorderResult(queue = queue, currentIndex = currentIndex)
+    }
+    val nextQueue = PlaylistSorter.moveItem(queue, fromIndex, toIndex)
+    val nextIndex = when {
+        currentIndex !in queue.indices -> currentIndex
+        currentIndex == fromIndex -> toIndex
+        fromIndex < currentIndex && toIndex >= currentIndex -> currentIndex - 1
+        fromIndex > currentIndex && toIndex <= currentIndex -> currentIndex + 1
+        else -> currentIndex
+    }
+    return PlaybackQueueReorderResult(queue = nextQueue, currentIndex = nextIndex)
+}
+
+internal fun sortPlaybackQueue(
+    queue: List<Song>,
+    currentIndex: Int,
+    order: PlaylistSortOrder,
+    random: Random = Random.Default,
+): PlaybackQueueReorderResult {
+    if (queue.size <= 1 || order == PlaylistSortOrder.DEFAULT) {
+        return PlaybackQueueReorderResult(queue = queue, currentIndex = currentIndex)
+    }
+    val activeSong = queue.getOrNull(currentIndex)
+    val sorted = PlaylistSorter.sort(queue, order, random)
+    val nextIndex = when {
+        activeSong == null -> currentIndex
+        else -> {
+            val byRef = sorted.indexOfFirst { it === activeSong }
+            if (byRef >= 0) byRef else sorted.indexOfFirst { it.uniqueKey == activeSong.uniqueKey }
+        }
+    }
+    return PlaybackQueueReorderResult(queue = sorted, currentIndex = nextIndex)
 }
 
 internal data class PlaybackQueuePruneResult(
@@ -1063,6 +1111,49 @@ class PlayerController(
                 else -> st.currentIndex
             }
             st.copy(queue = list, currentIndex = newIdx)
+        }
+        invalidatePreloadedNext(clearFromPlayer = true)
+        syncRepeatMode()
+        persistPlaybackStateAsync()
+    }
+
+    fun moveQueueItem(fromIndex: Int, toIndex: Int) {
+        val current = _state.value
+        if (fromIndex !in current.queue.indices || toIndex !in current.queue.indices || fromIndex == toIndex) return
+        val reordered = movePlaybackQueueItem(
+            queue = current.queue,
+            currentIndex = current.currentIndex,
+            fromIndex = fromIndex,
+            toIndex = toIndex,
+        )
+        _state.update {
+            it.copy(
+                queue = reordered.queue,
+                currentIndex = reordered.currentIndex,
+            )
+        }
+        invalidatePreloadedNext(clearFromPlayer = true)
+        syncRepeatMode()
+        persistPlaybackStateAsync()
+    }
+
+    fun moveQueueItemToTop(index: Int) {
+        moveQueueItem(fromIndex = index, toIndex = 0)
+    }
+
+    fun sortQueue(order: PlaylistSortOrder) {
+        val current = _state.value
+        if (current.queue.size <= 1 || order == PlaylistSortOrder.DEFAULT) return
+        val sorted = sortPlaybackQueue(
+            queue = current.queue,
+            currentIndex = current.currentIndex,
+            order = order,
+        )
+        _state.update {
+            it.copy(
+                queue = sorted.queue,
+                currentIndex = sorted.currentIndex,
+            )
         }
         invalidatePreloadedNext(clearFromPlayer = true)
         syncRepeatMode()

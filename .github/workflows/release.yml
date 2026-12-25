@@ -108,12 +108,12 @@ jobs:
             echo "Release APK not found!" >&2
             exit 1
           fi
-          cp "$RAW_APK" go-music-dl-android.apk
+          cp "$RAW_APK" go-music-android.apk
           APKSIGNER="${ANDROID_HOME}/build-tools/36.1.0/apksigner"
-          "$APKSIGNER" verify --print-certs go-music-dl-android.apk > apksigner-certs.txt
+          "$APKSIGNER" verify --print-certs go-music-android.apk > apksigner-certs.txt
           cat apksigner-certs.txt
-          APK_SHA256=$(sha256sum go-music-dl-android.apk | awk '{print toupper($1)}')
-          APK_BYTES=$(wc -c < go-music-dl-android.apk | tr -d ' ')
+          APK_SHA256=$(sha256sum go-music-android.apk | awk '{print toupper($1)}')
+          APK_BYTES=$(wc -c < go-music-android.apk | tr -d ' ')
           echo "sha256=${APK_SHA256}" >> "$GITHUB_OUTPUT"
           echo "bytes=${APK_BYTES}" >> "$GITHUB_OUTPUT"
 
@@ -135,7 +135,7 @@ jobs:
           APK_BYTES: ${{ steps.verify_apk.outputs.bytes }}
         run: |
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" go-music-dl-android.apk --clobber
+            gh release upload "$TAG" go-music-android.apk --clobber
           else
             NOTES_FILE=$(mktemp)
             {
@@ -148,7 +148,7 @@ jobs:
               echo "- 安装包大小：\`${APK_BYTES}\` bytes"
               echo "- APK SHA-256：\`${APK_SHA256}\`"
             } > "$NOTES_FILE"
-            gh release create "$TAG" go-music-dl-android.apk \
+            gh release create "$TAG" go-music-android.apk \
               --title "Go Music Android ${TAG}" \
               --notes-file "$NOTES_FILE"
           fi
