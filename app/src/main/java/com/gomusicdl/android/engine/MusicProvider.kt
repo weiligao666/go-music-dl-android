@@ -55,9 +55,17 @@ interface MusicProvider {
 
     fun getUserListenStat(): PlatformListenStat? = null
 
+    /** Return a handle bound to a consenting account with official write access, never a raw cookie. */
+    fun authorizedListenWriter(): PlatformListenWriter? = null
+
     fun createQrLogin(): QRLoginSession? = null
 
     fun checkQrLogin(key: String): QRLoginResult? = null
+}
+
+/** Providers with a dedicated file API must never save playback URLs as download links. */
+interface SeparateDownloadProvider : MusicProvider {
+    fun resolveDownload(song: Song, quality: AudioQuality): ResolvedStream?
 }
 
 internal fun JSONObject.str(key: String, fallback: String = ""): String {

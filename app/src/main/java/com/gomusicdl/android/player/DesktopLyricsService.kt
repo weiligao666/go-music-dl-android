@@ -35,8 +35,10 @@ import com.gomusicdl.android.GoMusicApp
 import com.gomusicdl.android.data.DiagnosticLogger
 import com.gomusicdl.android.model.AppSettings
 import com.gomusicdl.android.model.DesktopLyricsCardStep
+import com.gomusicdl.android.model.LyricHighlightMode
 import com.gomusicdl.android.model.LyricLine
 import com.gomusicdl.android.model.LyricSecondaryMode
+import com.gomusicdl.android.model.MusicSource
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -582,6 +584,7 @@ class DesktopLyricsService : Service() {
         lyricsCanvasView?.updateAppearance(
             fontSizeSp = settings.desktopLyricsFontSizeSp,
             highlightColor = settings.desktopLyricsColor.toInt(),
+            highlightMode = settings.lyricHighlightMode,
             showSecondLine = twoLineEnabled,
         )
     }
@@ -626,7 +629,9 @@ class DesktopLyricsService : Service() {
         if (lines.isEmpty() || !playback.lyrics.isTimed) {
             val subFallback = when {
                 !twoLineEnabled -> ""
-                lines.isNotEmpty() && !playback.lyrics.isTimed -> song.artist.ifBlank { "节目导读 · 无逐句时间轴" }
+                lines.isNotEmpty() && !playback.lyrics.isTimed -> song.artist.ifBlank {
+                    if (song.source == MusicSource.PODCAST.id) "节目导读 · 无逐句时间轴" else "纯文本歌词 · 无逐句时间轴"
+                }
                 else -> song.artist.ifBlank { "暂无同步歌词" }
             }
             lyricsCanvasView?.updateLyricState(
@@ -914,6 +919,7 @@ private class FloatingKaraokeView(context: Context) : View(context) {
 
     private var fontSizeSp: Int = 20
     private var highlightColor: Int = 0xFFEF4444.toInt()
+    private var highlightMode = LyricHighlightMode.AUTO
     private var showSecondLine: Boolean = true
 
     private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -954,10 +960,11 @@ private class FloatingKaraokeView(context: Context) : View(context) {
         applySizes()
     }
 
-    fun updateAppearance(fontSizeSp: Int, highlightColor: Int, showSecondLine: Boolean) {
+    fun updateAppearance(fontSizeSp: Int, highlightColor: Int, highlightMode: LyricHighlightMode, showSecondLine: Boolean) {
         val sizeChanged = this.fontSizeSp != fontSizeSp || this.showSecondLine != showSecondLine
         this.fontSizeSp = fontSizeSp
         this.highlightColor = highlightColor
+        this.highlightMode = highlightMode
         this.showSecondLine = showSecondLine
         highlightFillPaint.color = highlightColor
         if (sizeChanged) {
@@ -1022,9 +1029,8 @@ private class FloatingKaraokeView(context: Context) : View(context) {
         val mainBaseline = dp(6f) - mainFm.ascent
         val textW = baseFillPaint.measureText(text)
 
-        val line = activeLine
-        val hasKaraokeWords = line != null && line.words.isNotEmpty()
-        val sungPx = if (hasKaraokeWords) computeSungWidthPx(line!!, textW) else textW
+        val karaokeLine = activeLine?.takeIf { highlightMode.effectiveFor(it) == LyricHighlightMode.WORD }
+        val sungPx = karaokeLine?.let { computeSungWidthPx(it, textW) } ?: textW
 
         // Center horizontally when it fits; otherwise smoothly follow the karaoke cursor
         val startX = if (textW <= availW) {
@@ -1038,7 +1044,7 @@ private class FloatingKaraokeView(context: Context) : View(context) {
         canvas.drawText(text, startX, mainBaseline, strokePaint)
 
         // 2. Draw main line (karaoke left/right sweep or solid highlight)
-        if (hasKaraokeWords) {
+        if (karaokeLine != null) {
             canvas.drawText(text, startX, mainBaseline, baseFillPaint)
             val clipRight = (startX + sungPx).coerceIn(0f, viewW)
             if (clipRight > startX) {

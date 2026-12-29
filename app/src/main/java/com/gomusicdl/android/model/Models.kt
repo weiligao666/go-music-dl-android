@@ -84,8 +84,6 @@ enum class MusicSource(
         displayName = "Bilibili",
         shortName = "B站",
         defaultEnabled = true,
-        supportsPlaylist = false,
-        supportsAlbum = false,
         supportsQrLogin = true,
         loginUrl = "https://www.bilibili.com",
         cookieDomain = "api.bilibili.com",
@@ -108,7 +106,6 @@ enum class MusicSource(
         displayName = "5sing",
         shortName = "5sing",
         defaultEnabled = false,
-        supportsPlaylist = false,
         supportsAlbum = false,
         loginUrl = "https://5sing.kugou.com",
         cookieDomain = "5sing.kugou.com",
@@ -130,18 +127,15 @@ enum class MusicSource(
         displayName = "Jamendo",
         shortName = "Jamendo",
         defaultEnabled = false,
-        supportsAlbum = false,
         loginUrl = "https://www.jamendo.com",
         cookieDomain = "www.jamendo.com",
-        cookieHint = "独立音乐与 CC 协议免费曲库，无需登录即可直接流式播放与下载；可选配置 Jamendo 会话 Cookie。",
+        cookieHint = "独立音乐与 CC 协议曲库，可填写 Jamendo 的 client_id。播放和下载分别检查，下载以作者开放的权限为准。",
     ),
     JOOX(
         id = "joox",
         displayName = "JOOX",
         shortName = "JOOX",
         defaultEnabled = false,
-        supportsPlaylist = false,
-        supportsAlbum = false,
         supportsCategories = false,
         loginUrl = "https://www.joox.com",
         cookieDomain = "www.joox.com",
@@ -152,7 +146,6 @@ enum class MusicSource(
         displayName = "Apple Music",
         shortName = "Apple",
         defaultEnabled = false,
-        supportsPlaylist = false,
         supportsTopList = true,
         supportsCategories = false,
         loginUrl = "https://music.apple.com",
@@ -377,6 +370,48 @@ data class ParsedLyrics(
 ) {
     val isEmpty: Boolean get() = lines.isEmpty()
 
+    /** Some LRC files place Chinese captions in the main track a few ticks either side of the vocal. */
+    internal fun pairTranslationsForDisplay(): ParsedLyrics {
+        if (!isTimed || lines.size < 2) return this
+        fun String.hasHan() = any { it in '\u4E00'..'\u9FFF' }
+        fun String.hasKanaOrHangul() = any { it in '\u3040'..'\u30FF' || it in '\uFF66'..'\uFF9F' || it in '\uAC00'..'\uD7A3' }
+        fun pair(original: LyricLine, caption: LyricLine): LyricLine? {
+            if (caption.words.isNotEmpty() || caption.romaji.isNotBlank() ||
+                caption.translation.isNotBlank() || original.translation.isNotBlank() ||
+                !caption.text.hasHan() || caption.text.hasKanaOrHangul()) return null
+            val foreign = original.text.hasKanaOrHangul() ||
+                (!original.text.hasHan() && original.text.any { it in 'a'..'z' || it in 'A'..'Z' })
+            if (!foreign) return null
+            return original.copy(translation = caption.text, endMs = maxOf(original.endMs, caption.endMs))
+        }
+
+        // A close pair must be isolated from other cues: don't collapse fast alternating vocals.
+        var result: MutableList<LyricLine>? = null
+        var start = 0
+        var i = 0
+        while (i < lines.lastIndex) {
+            val a = lines[i]
+            val b = lines[i + 1]
+            val gap = b.startMs - a.startMs
+            if (gap in 0L..400L && (i == 0 || a.startMs - lines[i - 1].startMs > gap) &&
+                (i + 2 == lines.size || lines[i + 2].startMs - b.startMs > gap)) {
+                val merged = pair(a, b) ?: pair(b, a)
+                if (merged != null) {
+                    if (result == null) result = ArrayList(lines.size)
+                    result.addAll(lines.subList(start, i))
+                    result.add(merged)
+                    i += 2
+                    start = i
+                    continue
+                }
+            }
+            i++
+        }
+        if (result == null) return this
+        result.addAll(lines.subList(start, lines.size))
+        return copy(lines = result)
+    }
+
     fun activeLineIndex(positionMs: Long): Int {
         if (lines.isEmpty() || !isTimed) return -1
         var low = 0
@@ -438,7 +473,21 @@ data class DownloadTask(
     val message: String = "",
     val warning: String = "",
     val createdAt: Long = System.currentTimeMillis(),
-)
+    val isPreview: Boolean = false,
+) {
+    /** Explicit playback of a sample must not replace the full song in recently played or queues. */
+    fun asLocalSong(): Song {
+        val local = song.copy(isLocal = true, localUri = savedUri, ext = ext.ifBlank { song.ext })
+        return if (!isPreview) local else local.copy(
+            id = "preview_$id",
+            source = MusicSource.LOCAL.id,
+            name = "${song.name} [试听]",
+            duration = 0,
+            size = totalBytes,
+            extra = song.extra + ("is_preview" to "true"),
+        )
+    }
+}
 
 data class LocalCollection(
     val id: Long,
@@ -488,6 +537,32 @@ enum class ThemeMode(val value: String, val label: String) {
 
     companion object {
         fun fromValue(v: String?): ThemeMode = entries.firstOrNull { it.value == v } ?: SYSTEM
+    }
+}
+
+enum class WaveformStyle(val id: String, val label: String) {
+    BLUE_WHITE("blue_white", "蓝白"),
+    COLORFUL("colorful", "炫彩"),
+    FRESH("fresh", "清新"),
+    MINIMAL("minimal", "简约"),
+    NATURE("nature", "自然风"),
+    TECH("tech", "科技风");
+
+    companion object {
+        fun fromId(id: String?): WaveformStyle = entries.firstOrNull { it.id == id } ?: BLUE_WHITE
+
+        // Older installations saved the old default even when only unrelated settings changed.
+        internal fun fromPreferences(id: String?, modeId: String?): WaveformStyle =
+            if (modeId == null && id == COLORFUL.id) BLUE_WHITE else fromId(id)
+    }
+}
+
+enum class WaveformMode(val id: String, val label: String) {
+    WAVE("wave", "波形"),
+    RIPPLE("ripple", "涟漪");
+
+    companion object {
+        fun fromId(id: String?): WaveformMode = entries.firstOrNull { it.id == id } ?: WAVE
     }
 }
 
@@ -545,6 +620,29 @@ enum class DesktopLyricsCardStep {
     SHOWN,
     LOCKED,
     UNLOCKED,
+}
+
+enum class LyricHighlightMode(val value: String, val label: String) {
+    AUTO("auto", "自动"),
+    WORD("word", "逐字"),
+    LINE("line", "逐句");
+
+    // A single track can mix word-timed and line-timed lyrics. Never persist a per-line fallback.
+    fun effectiveFor(line: LyricLine): LyricHighlightMode =
+        if (this != LINE && line.words.isNotEmpty()) WORD else LINE
+
+    fun statusLabel(line: LyricLine): String {
+        val effective = effectiveFor(line)
+        return when {
+            this == AUTO -> "$label · ${effective.label}"
+            this == WORD && effective == LINE -> "逐字（已回退逐句）"
+            else -> label
+        }
+    }
+
+    companion object {
+        fun fromValue(value: String?): LyricHighlightMode = entries.firstOrNull { it.value == value } ?: AUTO
+    }
 }
 
 enum class LyricSecondaryMode(val value: String, val label: String, val shortLabel: String) {
@@ -662,7 +760,7 @@ data class AppSettings(
     val wifiPlayQuality: AudioQuality = AudioQuality.AUTO,
     val cellularPlayQuality: AudioQuality = AudioQuality.STANDARD,
     val wifiOnlyDownload: Boolean = false,
-    val audioCacheMaxMb: Int = 256,
+    val audioCacheMaxMb: Int = DEFAULT_CACHE_LIMIT_MB,
     val filenameTemplate: String = "{artist} - {name}",
     val exportLyricsLrc: Boolean = true,
     val embedMetadata: Boolean = true,
@@ -706,6 +804,10 @@ data class AppSettings(
     val selectedSearchSources: Set<String> = MusicSource.defaultSearchSources.map { it.id }.toSet(),
     val autoCheckUpdates: Boolean = true,
     val ignoredUpdateVersion: String = "",
+    val waveformStyle: WaveformStyle = WaveformStyle.BLUE_WHITE,
+    val waveformEnabled: Boolean = true,
+    val waveformMode: WaveformMode = WaveformMode.WAVE,
+    val lyricHighlightMode: LyricHighlightMode = LyricHighlightMode.AUTO,
 ) {
     val effectiveAppName: String
         get() = customAppName.trim().ifBlank { DEFAULT_APP_NAME }
@@ -727,7 +829,16 @@ data class AppSettings(
     companion object {
         const val DEFAULT_APP_NAME = "Go Music"
         const val DEFAULT_SURROUND_STRENGTH = 70
-        val CACHE_LIMIT_OPTIONS_MB: List<Int> = listOf(256, 512, 1024, 2048)
+        const val DEFAULT_CACHE_LIMIT_MB = 256
+        val CACHE_LIMIT_OPTIONS_MB = listOf(256, 512, 1024, 2048, 4096, 8192, 16384, 32768)
+
+        // Older backups may contain intermediate limits that are not preset buttons.
+        fun normalizeCacheLimitMb(mb: Int): Int = mb.coerceIn(128, CACHE_LIMIT_OPTIONS_MB.last())
+
+        fun cacheLimitBytes(mb: Int): Long = normalizeCacheLimitMb(mb) * 1024L * 1024L
+
+        fun cacheLimitLabel(mb: Int): String = if (mb >= 1024 && mb % 1024 == 0) "${mb / 1024} GB" else "$mb MB"
+
         val CROSSFADE_OPTIONS_SEC: List<Int> = listOf(0, 2, 4, 6, 8)
     }
 }

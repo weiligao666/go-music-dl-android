@@ -2,8 +2,10 @@ package com.gomusicdl.android.player
 
 import android.net.Uri
 import android.os.Bundle
+import androidx.annotation.OptIn
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
+import androidx.media3.common.util.UnstableApi
 import androidx.media3.session.MediaConstants
 import com.gomusicdl.android.model.DownloadTask
 import com.gomusicdl.android.model.LocalCollection
@@ -45,14 +47,8 @@ object MediaBrowseTree {
     fun buildAutoDownloadedSongs(tasks: List<DownloadTask>): List<Song> {
         return tasks
             .asSequence()
-            .filter { it.status.isPlayable && it.savedUri.isNotBlank() }
-            .map { task ->
-                task.song.copy(
-                    isLocal = true,
-                    localUri = task.savedUri,
-                    ext = task.ext.ifBlank { task.song.ext },
-                )
-            }
+            .filter { it.status.isPlayable && !it.isPreview && it.savedUri.isNotBlank() }
+            .map { it.asLocalSong() }
             .distinctBy { it.uniqueKey }
             .toList()
     }
@@ -97,6 +93,7 @@ object MediaBrowseTree {
     fun rootFolderCount(snapshot: BrowseLibrarySnapshot): Int =
         if (snapshot.downloadedSongs.isNotEmpty()) 4 else 3
 
+    @OptIn(UnstableApi::class)
     fun buildRootContentStyleExtras(): Bundle = Bundle().apply {
         putBoolean("android.media.browse.CONTENT_STYLE_SUPPORTED", true)
         putInt(

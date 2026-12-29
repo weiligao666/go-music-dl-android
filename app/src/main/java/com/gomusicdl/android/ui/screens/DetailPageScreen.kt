@@ -92,6 +92,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
 import com.gomusicdl.android.model.DetailListKind
 import com.gomusicdl.android.model.MusicSource
+import com.gomusicdl.android.engine.CollectionRef
+import androidx.compose.ui.platform.LocalContext
 import com.gomusicdl.android.model.PlaylistSortOrder
 import com.gomusicdl.android.model.PlaylistSorter
 import com.gomusicdl.android.model.Song
@@ -497,6 +499,18 @@ fun DetailPageOverlay(
                                     Icon(Icons.Default.Refresh, null, modifier = Modifier.size(18.dp))
                                     Spacer(Modifier.width(6.dp))
                                     Text("重新加载")
+                                }
+                                val officialPage = MusicSource.fromId(detail.source)?.let {
+                                    CollectionRef(it, detail.onlineId, detail.isOnlineAlbum).page()
+                                }
+                                if (officialPage != null) {
+                                    val context = LocalContext.current
+                                    TextButton(onClick = {
+                                        val intent = android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(officialPage))
+                                        runCatching { context.startActivity(intent) }
+                                            .onSuccess { vm.pauseForExternalPlayback(detail.source) }
+                                            .onFailure { vm.showToast("未找到可以打开此链接的应用") }
+                                    }) { Text("打开官方页") }
                                 }
                             }
                         }

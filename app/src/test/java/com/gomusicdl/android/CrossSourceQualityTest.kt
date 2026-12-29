@@ -85,7 +85,8 @@ class CrossSourceQualityTest {
 
         assertEquals(studio, MusicAggregator.selectFallbackCandidate(target, listOf(dj, live, inst, studio)))
         assertNull(MusicAggregator.selectFallbackCandidate(target, listOf(dj, inst)))
-        assertEquals(live, MusicAggregator.selectFallbackCandidate(target, listOf(dj, live, inst)))
+        assertNull(MusicAggregator.selectFallbackCandidate(target, listOf(dj, live, inst)))
+        assertEquals(live, MusicAggregator.selectFallbackCandidate(target.copy(name = "晴天（现场版）"), listOf(studio, live)))
 
         val collab = Song(id = "6", name = "因为爱情 (电影主题曲)", artist = "陈奕迅 / 王菲", duration = 217, source = "netease")
         val queries = MusicAggregator.buildFallbackQueries(collab)

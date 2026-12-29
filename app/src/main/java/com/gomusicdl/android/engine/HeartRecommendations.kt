@@ -29,6 +29,7 @@ internal class HeartRecommendations(private val aggregator: MusicAggregator) {
         limit: Int = 18,
     ): List<Song> = recommendHeartTracks(
         seed, favorites, recents, settings, excluded, limit,
+        accountSources = aggregator.accountSources,
         related = { source, id, count -> aggregator.providerFor(source)?.getSimilarSongs(id, count).orEmpty() },
         search = { source, query, count ->
             val provider = aggregator.providerFor(source)
@@ -57,6 +58,7 @@ internal suspend fun recommendHeartTracks(
     limit: Int,
     related: suspend (MusicSource, String, Int) -> List<Song>,
     search: suspend (MusicSource, String, Int) -> List<Song>,
+    accountSources: Set<MusicSource> = emptySet(),
 ): List<Song> {
     currentCoroutineContext().ensureActive()
     val target = limit.coerceIn(0, 50)
@@ -67,7 +69,7 @@ internal suspend fun recommendHeartTracks(
     }
     if (eligible.isEmpty()) return emptyList()
     val seedSource = MusicSource.fromId(seed.source)
-    val ranker = HeartRanker(seed, favorites, recents, excluded, settings, eligible.toSet())
+    val ranker = HeartRanker(seed, favorites, recents, excluded, settings, eligible.toSet(), accountSources)
 
     if (!seed.isLocal && seedSource == MusicSource.NETEASE && seedSource in eligible) {
         val id = seed.extra["song_id"]?.toLongOrNull()?.takeIf { it > 0 }
@@ -104,6 +106,7 @@ private class HeartRanker(
     excluded: List<Song>,
     settings: AppSettings,
     private val eligible: Set<MusicSource>,
+    private val accountSources: Set<MusicSource>,
 ) {
     private val blocked = recents + excluded + seed
     private val blockedKeys = blocked.mapTo(hashSetOf(), ::heartTrackKey)
@@ -122,7 +125,9 @@ private class HeartRanker(
     fun add(songs: List<Song>, native: Boolean) {
         for ((index, song) in songs.withIndex()) {
             val source = MusicSource.fromId(song.source) ?: continue
-            if (source !in eligible || song.isLocal || song.isVip || song.id.isBlank() || song.name.isBlank()) continue
+            if (source !in eligible || song.isLocal || song.id.isBlank() || song.name.isBlank()) continue
+            // A saved account lets us try the provider. The player still skips preview-only recommendations.
+            if (song.isVip && source !in accountSources) continue
             if (song.uniqueKey in blockedIds || (filterShort && song.duration in 1..44)) continue
             if (excludedVersions.any { song.name.lowercase(Locale.ROOT).contains(it) }) continue
             val key = heartTrackKey(song)

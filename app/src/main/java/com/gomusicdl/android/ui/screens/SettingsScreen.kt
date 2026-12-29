@@ -1,5 +1,8 @@
 package com.gomusicdl.android.ui.screens
 
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -118,8 +121,10 @@ import com.gomusicdl.android.data.AppAppearanceManager
 import com.gomusicdl.android.data.DiagnosticSummary
 import com.gomusicdl.android.model.AppIconPreset
 import com.gomusicdl.android.model.AppSettings
+import com.gomusicdl.android.model.AppSettings.Companion.cacheLimitLabel
 import com.gomusicdl.android.model.AudioQuality
 import com.gomusicdl.android.model.DownloadDirMode
+import com.gomusicdl.android.model.LyricHighlightMode
 import com.gomusicdl.android.model.LyricSecondaryMode
 import com.gomusicdl.android.model.MusicSource
 import com.gomusicdl.android.model.SplashCoverMode
@@ -129,6 +134,7 @@ import com.gomusicdl.android.player.LyricsOverlayState
 import com.gomusicdl.android.ui.AppUpdateUiState
 import com.gomusicdl.android.ui.AppViewModel
 import com.gomusicdl.android.ui.components.BrowseChoiceChip
+import com.gomusicdl.android.ui.components.JamendoFavoritesDialog
 import com.gomusicdl.android.ui.components.PaceHeader
 import com.gomusicdl.android.ui.theme.positive
 import com.gomusicdl.android.ui.theme.sourceBadgeColor
@@ -183,8 +189,12 @@ fun SettingsScreen(
 ) {
     val overlay by DesktopLyricsService.overlayState.collectAsStateWithLifecycle()
     var cookieEditSource by remember { mutableStateOf<MusicSource?>(null) }
+    var showJamendoFavorites by remember { mutableStateOf(false) }
     var cookieInput by remember { mutableStateOf("") }
     var includeSensitiveInBackup by remember { mutableStateOf(false) }
+    val exportLibrary = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
+        if (uri != null) vm.exportBackupToUri(uri, includeSensitive = false, libraryOnly = true)
+    }
     var appNameInput by rememberSaveable(settings.customAppName) { mutableStateOf(settings.customAppName) }
     val listState = rememberLazyListState()
     val scope = rememberCoroutineScope()
@@ -192,6 +202,10 @@ fun SettingsScreen(
     val jump: (SettingsSection) -> Unit = { section ->
         focusManager.clearFocus()
         scope.launch { listState.scrollToItem(SettingsSection.entries.indexOf(section)) }
+    }
+
+    if (showJamendoFavorites) {
+        JamendoFavoritesDialog(vm, onDismiss = { showJamendoFavorites = false })
     }
 
     cookieEditSource?.let { src ->
@@ -491,9 +505,9 @@ fun SettingsScreen(
                 SettingsSection.ACCOUNTS -> SettingsCard(section) {
                     val sources = MusicSource.onlineSources.filter { it != MusicSource.PODCAST }
                     val count = sources.count { !cookies[it.id].isNullOrBlank() }
-                    Text("已登录 $count / ${sources.size} 个平台", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+                    Text("已保存 $count / ${sources.size} 个平台的凭证", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
                     Text(
-                        "基础曲库无需登录。点「登录」打开平台官方页面，成功后自动保存登录状态。更多菜单可扫码（部分平台）、设置 Cookie 或退出。",
+                        "点「登录」打开平台官方页面。播放音质与下载权限由平台分别决定。若会员歌曲仍为试听，可尝试重新登录。",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -508,7 +522,7 @@ fun SettingsScreen(
                             Column(Modifier.align(Alignment.CenterVertically).padding(end = 8.dp)) {
                                 Text(src.displayName, style = MaterialTheme.typography.titleSmall, color = sourceBadgeColor(src.id))
                                 Text(
-                                    text = if (loggedIn) "已登录" else "未登录",
+                                    text = if (loggedIn) "已保存凭证" else "未登录",
                                     style = MaterialTheme.typography.labelMedium,
                                     color = if (loggedIn) MaterialTheme.colorScheme.positive else MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
@@ -564,6 +578,17 @@ fun SettingsScreen(
                                         }
                                     }
                                 }
+                            }
+                        }
+                        if (src == MusicSource.JAMENDO) {
+                            OutlinedButton(
+                                onClick = { showJamendoFavorites = true },
+                                enabled = !isBackupBusy,
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Icon(Icons.Default.Sync, null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("Jamendo 收藏同步（高级）")
                             }
                         }
                     }
@@ -849,6 +874,15 @@ fun SettingsScreen(
                     SettingsChoices(ThemeMode.entries, settings.themeMode, { it.label }) { mode ->
                         vm.updateSettings { it.copy(themeMode = mode) }
                     }
+                    Text("歌词高亮（应用内和桌面）", style = MaterialTheme.typography.bodyMedium)
+                    SettingsChoices(LyricHighlightMode.entries, settings.lyricHighlightMode, { it.label }) { mode ->
+                        vm.updateSettings { it.copy(lyricHighlightMode = mode) }
+                    }
+                    Text(
+                        "自动模式优先逐字高亮。选择逐字时，缺少逐字时间的句子会按整句高亮。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                     Text("应用内歌词副行", style = MaterialTheme.typography.bodyMedium)
                     SettingsChoices(LyricSecondaryMode.entries, settings.lyricSecondaryMode, { it.label }) { mode ->
                         vm.updateSettings { it.copy(lyricSecondaryMode = mode) }
@@ -920,7 +954,23 @@ fun SettingsScreen(
                         else "上次 WebDAV 备份：" + SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.ROOT).format(Date(lastWebDavBackupMs))
                     }
                     Text(
-                        "完整保存：我喜欢、自建歌单、绑定平台歌单、四平台听歌时长与校准、歌词时间偏移/换词记录、音效与设置；恢复时支持「合并保留」或「覆盖恢复」。",
+                        "在另一台设备导入 JSON 可合并喜欢、最近播放、自建和绑定歌单。仅导出音乐库会保留曲目信息和本地文件路径，不含音频文件、登录凭证和应用设置。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    OutlinedButton(
+                        onClick = {
+                            try {
+                                exportLibrary.launch("gomusic-library.json")
+                            } catch (_: android.content.ActivityNotFoundException) {
+                                vm.showToast("设备上没有可用的文件选择器")
+                            }
+                        },
+                        enabled = !isBackupBusy,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) { Text("仅导出音乐库 JSON") }
+                    Text(
+                        "完整备份还包含时长与校准、搜索历史、歌词偏移与换词、音效与设置。WebDAV 备份会替换上次上传的文件，跨设备合并请先恢复再备份。",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -938,7 +988,7 @@ fun SettingsScreen(
                         ) {
                             Icon(Icons.Default.FileUpload, null, modifier = Modifier.size(16.dp))
                             Spacer(Modifier.width(4.dp))
-                            Text("导出 JSON")
+                            Text("完整备份 JSON")
                         }
                         OutlinedButton(
                             onClick = onImportBackupJson,
@@ -989,15 +1039,19 @@ fun SettingsScreen(
 
                 SettingsSection.CACHE -> SettingsCard(section) {
                     val usedMb = audioCacheBytes / (1024.0 * 1024.0)
-                    val cacheMb = String.format(Locale.ROOT, "%.1f MB", usedMb)
+                    val usedLabel = if (usedMb >= 1024) {
+                        String.format(Locale.ROOT, "%.2f GB", usedMb / 1024)
+                    } else {
+                        String.format(Locale.ROOT, "%.1f MB", usedMb)
+                    }
                     val limit = settings.audioCacheMaxMb
-                    Text("已用 $cacheMb / 上限 ${cacheLimitLabel(limit)}", style = MaterialTheme.typography.titleSmall)
+                    Text("已用 $usedLabel / 上限 ${cacheLimitLabel(limit)}", style = MaterialTheme.typography.titleSmall)
                     LinearProgressIndicator(
                         progress = { (usedMb / limit.coerceAtLeast(1)).toFloat().coerceIn(0f, 1f) },
                         modifier = Modifier.fillMaxWidth(),
                     )
                     Text(
-                        "播放时自动缓存音频。下载已完整缓存的歌曲时，可直接保存到本地。",
+                        "播放时按需缓存，不会预占全部空间。达到上限后优先清理最久未播放的缓存，不影响已下载的歌曲。",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -1272,8 +1326,6 @@ private fun <T> SettingsChoices(options: List<T>, selected: T, label: (T) -> Str
         }
     }
 }
-
-private fun cacheLimitLabel(mb: Int): String = if (mb >= 1024 && mb % 1024 == 0) "${mb / 1024} GB" else "$mb MB"
 
 @Composable
 private fun AppearancePresetBundleCard(

@@ -54,9 +54,13 @@ class V175FeaturesTest {
         assertTrue(MusicAggregator.durationCompatible(240, 0))
         assertFalse(MusicAggregator.durationCompatible(240, 300))
         assertFalse(MusicAggregator.durationCompatible(240, 10))
-        // 长曲目允许 12% 偏差（600s -> 72s）
-        assertTrue(MusicAggregator.durationCompatible(600, 660))
+        // 长曲目也不能多出一分钟，短片段收紧到三秒。
+        assertTrue(MusicAggregator.durationCompatible(600, 610))
+        assertFalse(MusicAggregator.durationCompatible(600, 611))
+        assertFalse(MusicAggregator.durationCompatible(600, 660))
         assertFalse(MusicAggregator.durationCompatible(600, 700))
+        assertTrue(MusicAggregator.durationCompatible(30, 33))
+        assertFalse(MusicAggregator.durationCompatible(30, 34))
     }
 
     @Test
@@ -76,32 +80,37 @@ class V175FeaturesTest {
         assertEquals(exact, MusicAggregator.selectFallbackCandidate(target, listOf(longVideo, exact)))
         // 唯一候选是 10 分钟视频时直接放弃，而不是错配播放
         assertNull(MusicAggregator.selectFallbackCandidate(target, listOf(longVideo)))
-        // 时长未知的候选保留可用性，且艺人不一致但标题匹配时仍可兜底
+        // 缺失时长时仍需匹配歌手和录音版本。
         val unknownDuration = Song(
             id = "3", name = "晴天 (Live)", artist = "翻唱合集", duration = 0,
             source = MusicSource.KUWO.id,
         )
-        assertNotNull(MusicAggregator.selectFallbackCandidate(target, listOf(longVideo, unknownDuration)))
+        assertNull(MusicAggregator.selectFallbackCandidate(target, listOf(longVideo, unknownDuration)))
+        val sameRecording = exact.copy(duration = 0)
+        assertEquals(sameRecording, MusicAggregator.selectFallbackCandidate(target, listOf(unknownDuration, sameRecording)))
     }
 
     @Test
     fun capabilityMatrixAlignedWithImplementedProviders() {
-        assertFalse(MusicSource.BILIBILI.supportsPlaylist)
+        assertEquals(12, MusicSource.onlineSources.size)
+        assertTrue(MusicSource.BILIBILI.supportsPlaylist)
+        assertTrue(MusicSource.BILIBILI.supportsAlbum)
         assertFalse(MusicSource.SODA.supportsTopList)
         assertFalse(MusicSource.SODA.supportsCategories)
         assertFalse(MusicSource.SODA.supportsUserPlaylists)
         assertTrue(MusicSource.SODA.supportsPlaylist)
         assertTrue(MusicSource.SODA.supportsAlbum)
-        assertFalse(MusicSource.FIVESING.supportsPlaylist)
+        assertTrue(MusicSource.FIVESING.supportsPlaylist)
+        assertFalse(MusicSource.FIVESING.supportsAlbum)
         assertFalse(MusicSource.QIANQIAN.supportsPlaylist)
         assertFalse(MusicSource.QIANQIAN.supportsCategories)
         assertTrue(MusicSource.QIANQIAN.supportsAlbum)
-        assertFalse(MusicSource.JAMENDO.supportsAlbum)
+        assertTrue(MusicSource.JAMENDO.supportsAlbum)
         assertTrue(MusicSource.JAMENDO.supportsPlaylist)
-        assertFalse(MusicSource.JOOX.supportsPlaylist)
-        assertFalse(MusicSource.JOOX.supportsAlbum)
+        assertTrue(MusicSource.JOOX.supportsPlaylist)
+        assertTrue(MusicSource.JOOX.supportsAlbum)
         assertFalse(MusicSource.JOOX.supportsCategories)
-        assertFalse(MusicSource.APPLE.supportsPlaylist)
+        assertTrue(MusicSource.APPLE.supportsPlaylist)
         assertFalse(MusicSource.APPLE.supportsCategories)
         assertTrue(MusicSource.APPLE.supportsAlbum)
         assertTrue(MusicSource.APPLE.supportsTopList)

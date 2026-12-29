@@ -2,6 +2,7 @@ package com.gomusicdl.android.engine
 
 import com.gomusicdl.android.model.AudioQuality
 import com.gomusicdl.android.model.LyricLine
+import com.gomusicdl.android.model.LyricWord
 import com.gomusicdl.android.model.MusicSource
 import com.gomusicdl.android.model.ParsedLyrics
 import com.gomusicdl.android.model.Playlist
@@ -12,6 +13,29 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.util.Locale
 import java.util.UUID
+
+private val ParsedLyrics.timedLines get() = lines.takeIf { isTimed }.orEmpty()
+
+// Only merge timed tracks from the same payload. Untimed text is a fallback, not a cue at 0 ms.
+private fun combineExtraLyrics(
+    primary: ParsedLyrics, alternate: ParsedLyrics,
+    translation: List<LyricLine> = emptyList(), romaji: List<LyricLine> = emptyList(),
+): ParsedLyrics {
+    val a = primary.timedLines
+    val b = alternate.timedLines
+    if (a.isEmpty() && b.isEmpty()) return if (primary.isEmpty) alternate else primary
+    if (a.isEmpty() || b.isEmpty()) {
+        val timed = if (a.isEmpty()) alternate else primary
+        if (translation.isEmpty() && romaji.isEmpty()) return timed
+        return LyricParser.mergeTracks(timed.lines, translation, romaji)
+    }
+    val preferB = a.none { it.words.isNotEmpty() } && b.any { it.words.isNotEmpty() }
+    return LyricParser.mergeTracks(LyricAlignment.combine(
+        if (preferB) b else a, if (preferB) a else b, translation, romaji, emptyList(), emptyList(),
+    ))
+}
+
+private fun JSONObject.lyricText(key: String): String = (opt(key) as? String).orEmpty().trim()
 
 // --- 1. Soda (汽水音乐) ---
 
@@ -104,13 +128,7 @@ class SodaProvider(initialCookie: String = "") : MusicProvider {
             runCatching {
                 getPlaylistDetail(firstPlaylistId)?.second?.forEach { s ->
                     if (songs.size < count && seenIds.add(s.id)) {
-                        val kwLower = keyword.trim().lowercase(Locale.ROOT)
-                        if (s.name.lowercase(Locale.ROOT).contains(kwLower) ||
-                            s.artist.lowercase(Locale.ROOT).contains(kwLower) ||
-                            songs.size < 6
-                        ) {
-                            songs.add(s)
-                        }
+                        if (matchesSupplement(s, keyword)) songs.add(s)
                     }
                 }
             }
@@ -341,38 +359,57 @@ class SodaProvider(initialCookie: String = "") : MusicProvider {
 
         // 1. Try PC track_v2 lyric payload
         val v2Url = "https://api.qishui.com/luna/pc/track_v2?track_id=$trackId&aid=386088&device_platform=web&channel=pc_web"
-        val lyricText = getJsonOrNull(v2Url)?.optJSONObject("lyric")?.str("content").orEmpty()
-        if (lyricText.isNotBlank()) {
-            val parsed = LyricParser.parseSodaLyric(lyricText)
-            if (!parsed.isEmpty) return parsed
-        }
+        val pc = parseSodaLyrics(getJsonOrNull(v2Url)?.optJSONObject("lyric"))
+        if (pc.isTimed && !pc.isEmpty) return pc
 
         // 2. Fallback: Share page SSR audioWithLyricsOption.lyrics
-        val opt = fetchShareTrackOption(trackId) ?: return ParsedLyrics()
-        val lrcObj = opt.optJSONObject("lyrics") ?: return ParsedLyrics()
-        val rawContent = lrcObj.str("content")
-        if (rawContent.isNotBlank()) {
-            val parsed = LyricParser.parseSodaLyric(rawContent)
-            if (!parsed.isEmpty) return parsed
+        val share = parseSodaLyrics(fetchShareTrackOption(trackId)?.optJSONObject("lyrics"))
+        return if (share.isEmpty) pc else share
+    }
+
+    internal fun parseSodaLyrics(data: JSONObject?): ParsedLyrics {
+        if (data == null) return ParsedLyrics()
+        fun JSONObject.start() = optLong("startMs", -1L).takeIf { it >= 0 } ?: optLong("start_ms", -1L)
+        fun JSONObject.end(start: Long): Long {
+            val end = optLong("endMs", optLong("end_ms", -1L))
+            return if (end > start) end else start + optLong("durationMs", optLong("duration_ms", 0L)).coerceAtLeast(0L)
         }
-        val sentences = lrcObj.optJSONArray("sentences") ?: return ParsedLyrics()
         val lines = mutableListOf<LyricLine>()
-        sentences.forEachObject { s ->
-            val startMs = s.optLong("startMs", -1L).takeIf { it >= 0L } ?: s.optLong("start_ms", 0L)
-            val endMs = s.optLong("endMs", startMs + 3000L)
-            val text = buildString {
-                val direct = s.firstStr("text", "content")
-                if (direct.isNotEmpty()) {
-                    append(direct)
-                } else {
-                    s.optJSONArray("words")?.forEachObject { w -> append(w.firstStr("text", "word")) }
-                }
-            }.trim()
-            if (text.isNotEmpty()) {
-                lines.add(LyricLine(startMs = startMs, endMs = endMs.coerceAtLeast(startMs), text = text))
+        val untimed = mutableListOf<LyricLine>()
+        data.optJSONArray("sentences")?.forEachObject { sentence ->
+            val words = mutableListOf<LyricWord>()
+            val text = StringBuilder()
+            sentence.optJSONArray("words")?.forEachObject { word ->
+                // Spaces in individual word tokens are significant in the karaoke view.
+                val token = (word.opt("text") as? String).orEmpty().ifEmpty { (word.opt("word") as? String).orEmpty() }
+                text.append(token)
+                val start = word.start()
+                val end = word.end(start)
+                if (token.isNotEmpty() && start >= 0 && end > start) words += LyricWord(start, end, token)
             }
+            val line = sentence.lyricText("text").ifBlank { sentence.lyricText("content") }.ifBlank { text.toString().trim() }
+            if (!LyricParser.isMusicText(line)) return@forEachObject
+            val translation = sentence.lyricText("translation").takeIf(LyricParser::isMusicText).orEmpty()
+            val romaji = sentence.lyricText("romaji").takeIf(LyricParser::isMusicText).orEmpty()
+            val start = sentence.start().takeIf { it >= 0 } ?: words.firstOrNull()?.startMs
+            if (start == null) {
+                untimed += LyricLine(0, 0, line, translation, romaji)
+                return@forEachObject
+            }
+            // Never replace the displayed line with just the subset of words that had valid timing.
+            val timed = words.takeIf {
+                it.isNotEmpty() && it.first().startMs >= start && it.joinToString("") { w -> w.text }.trim() == line &&
+                    it.zipWithNext().all { (left, right) -> left.startMs <= right.startMs }
+            }.orEmpty()
+            val end = maxOf(sentence.end(start), timed.lastOrNull()?.endMs ?: start)
+            lines += LyricLine(start, end, line, translation, romaji, timed)
         }
-        return if (lines.isEmpty()) ParsedLyrics() else ParsedLyrics(lines = lines.sortedBy { it.startMs })
+        val sentences = if (lines.isEmpty()) ParsedLyrics(untimed, isTimed = false) else LyricParser.mergeTracks(lines)
+        return combineExtraLyrics(
+            LyricParser.parseSodaLyric(data.lyricText("content")), sentences,
+            LyricParser.parseSodaLyric(data.lyricText("translation")).timedLines,
+            LyricParser.parseSodaLyric(data.lyricText("romaji")).timedLines,
+        )
     }
 
     override fun getSongById(songId: String): Song? {
@@ -493,6 +530,13 @@ class SodaProvider(initialCookie: String = "") : MusicProvider {
         return album to songs.distinctBy { it.id }
     }
 
+    internal fun matchesSupplement(song: Song, keyword: String): Boolean {
+        val fields = listOf(song.name, song.artist, song.album)
+        return keyword.isNotBlank() && keyword.trim().split(Regex("\\s+")).all { word ->
+            fields.any { it.contains(word, ignoreCase = true) }
+        }
+    }
+
     private fun parseSodaTrack(track: JSONObject): Song? {
         val id = track.str("id")
         val name = track.str("name")
@@ -510,7 +554,8 @@ class SodaProvider(initialCookie: String = "") : MusicProvider {
             artist = artists.joinToString(" / "),
             album = al?.str("name").orEmpty(),
             albumId = al?.str("id").orEmpty(),
-            duration = ((track.optLong("duration").takeIf { it > 0 } ?: track.optLong("duration_ms")) / 1000L).toInt(),
+            duration = parseSodaDurationSec(track).takeIf { it > 0 }
+                ?: (track.optLong("duration_ms").coerceAtLeast(0L) / 1000L).toInt(),
             source = source.id,
             ext = "m4a",
             cover = cover,
@@ -539,6 +584,18 @@ class SodaProvider(initialCookie: String = "") : MusicProvider {
 class FivesingProvider(initialCookie: String = "") : MusicProvider {
     override val source: MusicSource = MusicSource.FIVESING
 
+    override fun searchPlaylists(keyword: String, limit: Int, page: Int): List<Playlist> {
+        if (limit <= 0 || page < 1) return emptyList()
+        val html = HttpClientFactory.getString("https://5sing.kugou.com/gd/gdList?page=$page")
+        return PublicCollections.fiveSingList(html, keyword, limit, page)
+    }
+
+    override fun getPlaylistDetail(playlistId: String) =
+        PublicCollections.detail(CollectionRef(source, playlistId))
+
+    override fun getAlbumDetail(albumId: String) =
+        PublicCollections.detail(CollectionRef(source, albumId, album = true))
+
     @Volatile
     private var cookie: String = initialCookie.trim()
 
@@ -558,9 +615,11 @@ class FivesingProvider(initialCookie: String = "") : MusicProvider {
             ?.optJSONArray("list") ?: return emptyList()
         val out = mutableListOf<Song>()
         arr.forEachObject { item ->
-            val songId = item.optLong("songId")
-            val type = item.str("typeEname")
-            if (songId <= 0 || type.isEmpty()) return@forEachObject
+            val songId = item.str("songId").toLongOrNull()?.takeIf { it > 0 } ?: return@forEachObject
+            val type = item.str("typeEname").lowercase(Locale.ROOT)
+            if (type !in setOf("yc", "fc", "bz") || HttpClientFactory.stripHtmlTags(item.str("songName")).isBlank()) {
+                return@forEachObject
+            }
             val sz = item.optLong("songSize")
             out.add(
                 Song(
@@ -577,7 +636,7 @@ class FivesingProvider(initialCookie: String = "") : MusicProvider {
                 )
             )
         }
-        return out.take(limit)
+        return out.distinctBy { it.id }.take(limit.coerceAtLeast(0))
     }
 
     override fun resolveStream(song: Song, quality: AudioQuality): ResolvedStream? {
@@ -633,20 +692,27 @@ class FivesingProvider(initialCookie: String = "") : MusicProvider {
                     headers = headers(),
                 )
             )?.optJSONObject("data") ?: return ParsedLyrics()
-            val lrc = data.firstStr("dynamicWords", "SW")
-            LyricParser.parseAuto(lrc)
+            parseFivesingLyrics(data, songId)
         } catch (_: Exception) {
             ParsedLyrics()
         }
     }
 
+    internal fun parseFivesingLyrics(data: JSONObject, songId: String): ParsedLyrics {
+        val id = data.firstStr("songId", "songid")
+        if (id.isNotEmpty() && id != songId) return ParsedLyrics()
+        val dynamic = LyricParser.parseMusic(data.lyricText("dynamicWords"))
+        val regular = LyricParser.parseMusic(data.lyricText("SW"))
+        return if (!dynamic.isTimed && !regular.isEmpty) regular else combineExtraLyrics(dynamic, regular)
+    }
+
     override fun getSongById(songId: String): Song? {
-        val idPart = songId.substringBefore('|').trim()
-        if (idPart.isEmpty()) return null
+        val idPart = songId.substringBefore('|').trim().toLongOrNull()?.takeIf { it > 0 }?.toString() ?: return null
+        val supported = listOf("yc", "fc", "bz")
         val candidateTypes = if (songId.contains('|')) {
-            listOf(songId.substringAfter('|').ifBlank { "yc" })
+            listOf(songId.substringAfter('|').lowercase(Locale.ROOT).takeIf { it in supported } ?: return null)
         } else {
-            listOf("yc", "fc", "bz")
+            supported
         }
         for (type in candidateTypes) {
             val data = runCatching {
@@ -657,6 +723,7 @@ class FivesingProvider(initialCookie: String = "") : MusicProvider {
                     )
                 )?.optJSONObject("data")
             }.getOrNull() ?: continue
+            if (data.firstStr("songId", "songid").let { it.isNotEmpty() && it != idPart }) continue
             val name = data.firstStr("SN", "songName")
             if (name.isEmpty()) continue
             val user = data.optJSONObject("user")
@@ -789,13 +856,28 @@ class QianqianProvider(initialCookie: String = "") : MusicProvider {
         val tsid = song.extra["tsid"]?.ifBlank { null } ?: song.id
         return try {
             val resp = signedGet("/v1/song/info", linkedMapOf("TSID" to tsid))
-            val lrcUrl = resp.optJSONArray("data")?.optJSONObject(0)?.str("lyric").orEmpty()
-            if (lrcUrl.startsWith("http")) {
-                LyricParser.parseAuto(HttpClientFactory.getString(lrcUrl, headers = headers()))
-            } else ParsedLyrics()
+            parseQianqianLyrics(resp, tsid) { HttpClientFactory.getString(it, headers = headers()) }
         } catch (_: Exception) {
             ParsedLyrics()
         }
+    }
+
+    internal fun parseQianqianLyrics(resp: JSONObject, tsid: String, read: (String) -> String): ParsedLyrics {
+        val rows = resp.optJSONArray("data") ?: JSONArray().put(resp.optJSONObject("data") ?: return ParsedLyrics())
+        for (i in 0 until rows.length()) {
+            val item = rows.optJSONObject(i) ?: continue
+            val id = item.firstStr("TSID", "assetId")
+            if (id != tsid && !(id.isBlank() && rows.length() == 1)) continue
+            val value = item.lyricText("lyric")
+            if (value.isEmpty()) continue
+            val raw = when {
+                value.startsWith("https://") || value.startsWith("http://") -> read(value)
+                value.startsWith("//") -> read("https:$value")
+                else -> value
+            }
+            return LyricParser.parseMusic(raw)
+        }
+        return ParsedLyrics()
     }
 
     override fun getSongById(songId: String): Song? {
@@ -887,7 +969,11 @@ class QianqianProvider(initialCookie: String = "") : MusicProvider {
 
 // --- 4. Jamendo ---
 
-class JamendoProvider(initialCookie: String = "") : MusicProvider {
+class JamendoProvider(
+    initialCookie: String = "",
+    private val webSearch: ((String) -> JSONArray?)? = null,
+    private val albumRequest: (String) -> JSONObject? = { parseJsonObjectOrNull(HttpClientFactory.getString(it)) },
+) : SeparateDownloadProvider {
     override val source: MusicSource = MusicSource.JAMENDO
 
     @Volatile
@@ -899,8 +985,17 @@ class JamendoProvider(initialCookie: String = "") : MusicProvider {
     @Volatile
     private var featuredCache: Pair<Long, JSONArray>? = null
 
+    private val webAlbums = TimedLruCache<String, Pair<Playlist, List<Song>>>(64, 30 * 60_000L)
+    private val featuredSongs = TimedLruCache<String, List<Song>>(1, 10 * 60_000L)
+    private val indexBackoff = TimedLruCache<String, Boolean>(1, 30_000L)
+
     override fun updateCookie(cookie: String) {
+        if (this.cookie == cookie.trim()) return
         this.cookie = cookie.trim()
+        webAlbums.clear()
+        featuredCache = null
+        featuredSongs.clear()
+        indexBackoff.clear()
     }
 
     private fun extractV3ClientId(): String {
@@ -945,6 +1040,7 @@ class JamendoProvider(initialCookie: String = "") : MusicProvider {
         return try {
             parseJsonArrayOrNull(HttpClientFactory.getString(url, headers = jamHeaders(apiPath)))
         } catch (_: Exception) {
+            if (apiPath == "/api/search") return null
             if (refreshJamVersionIfNeeded()) {
                 runCatching { parseJsonArrayOrNull(HttpClientFactory.getString(url, headers = jamHeaders(apiPath))) }.getOrNull()
             } else null
@@ -952,166 +1048,242 @@ class JamendoProvider(initialCookie: String = "") : MusicProvider {
     }
 
     override fun searchSongs(keyword: String, limit: Int, page: Int): List<Song> {
-        val lim = limit.coerceIn(1, 20)
-        val offset = ((page - 1).coerceAtLeast(0)) * lim
-        val q = HttpClientFactory.urlEncode(keyword)
-
-        // 1. Official Jamendo API v3.0 if user supplied a client_id
+        if (keyword.isBlank() || limit <= 0) return emptyList()
+        val size = limit.coerceAtMost(20)
+        val offset = (page.coerceAtLeast(1) - 1L) * size
+        val q = HttpClientFactory.urlEncode(keyword.trim())
         val clientId = extractV3ClientId()
         if (clientId.isNotEmpty()) {
-            runCatching {
-                val v3Url = "https://api.jamendo.com/v3.0/tracks/?client_id=${HttpClientFactory.urlEncode(clientId)}&format=json&limit=$lim&offset=$offset&search=$q&audioformat=mp32"
-                val results = parseJsonObjectOrNull(HttpClientFactory.getString(v3Url))?.optJSONArray("results")
-                if (results != null && results.length() > 0) {
-                    val v3Songs = mutableListOf<Song>()
-                    results.forEachObject { item ->
-                        val id = item.str("id")
-                        val name = item.str("name")
-                        if (id.isEmpty() || name.isEmpty()) return@forEachObject
-                        val audio = item.firstStr("audiodownload", "audio")
-                        v3Songs.add(
-                            Song(
-                                id = id,
-                                name = name,
-                                artist = item.str("artist_name"),
-                                album = item.str("album_name"),
-                                albumId = item.str("album_id"),
-                                duration = item.optInt("duration"),
-                                bitrate = 192,
-                                source = source.id,
-                                url = audio,
-                                ext = "mp3",
-                                cover = item.str("image").ensureHttps(),
-                                link = item.str("shareurl").ifBlank { "https://www.jamendo.com/track/$id" },
-                            )
-                        )
-                    }
-                    if (v3Songs.isNotEmpty()) return v3Songs
+            val result = fetchV3(clientId, "tracks", "limit=$size&offset=$offset&search=$q&audioformat=mp32")
+            return result.mapNotNull { trackFromV3(it) }.distinctBy { it.id }.take(size)
+        }
+        val haveFallback = featuredSongs.get("public") != null
+        val pageRows = if (haveFallback && indexBackoff.get("failed") == true) null else searchWebTracks(q, size, offset)
+        if (pageRows != null) return matchingWebTracks(keyword, pageRows).take(size)
+        // On a failed index request only, search a single bounded snapshot. Never
+        // append unrelated recommendations or substitute a new page for a real empty page.
+        if (webSearch != null || offset >= 24) return emptyList()
+        if (Thread.currentThread().isInterrupted) return emptyList()
+        if (!haveFallback || indexBackoff.get("failed") == null) indexBackoff.put("failed", true)
+        val snapshot = featuredSongs.get("public") ?: run {
+            val ids = linkedSetOf<Int>()
+            fetchFeaturedPlaylists()?.forEachObject { playlist ->
+                playlist.optJSONArray("tracks")?.forEachObject { row ->
+                    if (ids.size < 24) row.optInt("id").takeIf { it > 0 }?.let(ids::add)
                 }
             }
+            fetchTracksByIds(ids.toList()).also { tracks ->
+                if (tracks.isNotEmpty()) featuredSongs.put("public", tracks)
+            }
         }
+        return matchingWebTracks(keyword, snapshot).drop(offset.toInt()).take(size)
+            .map { it.copy(extra = it.extra + ("partial_search" to "true")) }
+    }
 
-        // 2. Web /api/search when Jamendo's search index is healthy
-        val searchQuery = buildString {
-            append("query=").append(q).append("&type=track&limit=").append(lim)
+    internal fun matchingWebTracks(keyword: String, songs: List<Song>): List<Song> {
+        if (keyword.isBlank()) return emptyList()
+        val terms = keyword.trim().split(Regex("\\s+"))
+        return songs.filter { song ->
+            val text = "${song.name} ${song.artist} ${song.album}"
+            terms.all { text.contains(it, ignoreCase = true) }
+        }.distinctBy { it.id }
+    }
+
+    private fun searchWebTracks(encodedKeyword: String, limit: Int, offset: Long): List<Song>? {
+        val query = buildString {
+            append("query=").append(encodedKeyword).append("&type=track&limit=").append(limit)
             if (offset > 0) append("&offset=").append(offset)
             append("&identities=www")
         }
-        jamGetArray("/api/search", searchQuery)?.let { arr ->
-            val parsed = parseWebTracksWithArtists(arr)
-            if (parsed.isNotEmpty()) return parsed.take(lim)
+        val results = if (webSearch != null) webSearch(query) else jamGetArray("/api/search", query)
+        return results?.let(::parseWebTracksWithArtists)
+    }
+
+    override fun searchAlbums(keyword: String, limit: Int, page: Int): List<Playlist> {
+        if (keyword.isBlank() || limit <= 0) return emptyList()
+        val clientId = extractV3ClientId()
+        val size = limit.coerceAtMost(if (clientId.isEmpty()) 20 else 200)
+        val offset = (page.coerceAtLeast(1) - 1L) * size
+        val query = HttpClientFactory.urlEncode(keyword.trim())
+        if (clientId.isEmpty()) {
+            return searchSongs(keyword, size, page).map { it.albumId }.distinct()
+                .mapNotNull { webAlbums.get(it)?.first }.take(size)
         }
+        return fetchV3(clientId, "albums", "namesearch=$query&limit=$size&offset=$offset")
+            .mapNotNull(::albumFromV3).distinctBy { it.id }.take(size)
+    }
 
-        // 3. Resilient fallback via Jamendo Featured Playlists + batch /api/tracks hydration
-        val featured = fetchFeaturedPlaylists() ?: return emptyList()
-        val kwLower = keyword.trim().lowercase(Locale.ROOT)
-        val matchedTrackIds = LinkedHashSet<Int>()
-        val fallbackTrackIds = LinkedHashSet<Int>()
-
-        featured.forEachObject { pl ->
-            val plText = "${pl.str("name")} ${pl.str("description")}".lowercase(Locale.ROOT)
-            val plMatches = kwLower.isEmpty() || plText.contains(kwLower)
-            pl.optJSONArray("tracks")?.forEachObject { t ->
-                val tid = t.optInt("id")
-                if (tid > 0) {
-                    if (plMatches && matchedTrackIds.size < 60) matchedTrackIds.add(tid)
-                    if (fallbackTrackIds.size < 80) fallbackTrackIds.add(tid)
-                }
-            }
+    private fun fetchV3(clientId: String, path: String, query: String): List<JSONObject> {
+        val url = "https://api.jamendo.com/v3.0/$path/?client_id=${HttpClientFactory.urlEncode(clientId)}&format=json&$query"
+        val response = albumRequest(url) ?: return emptyList()
+        val headers = response.optJSONObject("headers")
+        if (headers != null && (headers.optInt("code") != 0 || !headers.str("status", "success").equals("success", true))) {
+            return emptyList()
         }
+        val results = response.optJSONArray("results") ?: return emptyList()
+        return List(results.length()) { results.optJSONObject(it) }.filterNotNull()
+    }
 
-        val candidateIds = (matchedTrackIds + fallbackTrackIds).toList()
-        if (candidateIds.isEmpty()) return emptyList()
-        val sliceStart = offset.coerceAtMost(candidateIds.size)
-        if (sliceStart >= candidateIds.size) return emptyList()
-        val batchIds = candidateIds.subList(sliceStart, minOf(candidateIds.size, sliceStart + maxOf(lim * 2, 24)))
-        val tracks = fetchTracksByIds(batchIds)
-        if (tracks.isEmpty()) return emptyList()
+    private fun albumFromV3(item: JSONObject): Playlist? {
+        val id = item.str("id").toLongOrNull()?.takeIf { it > 0 }?.toString() ?: return null
+        val name = item.str("name").ifBlank { return null }
+        return Playlist(
+            id = id,
+            name = name,
+            creator = item.str("artist_name"),
+            cover = item.str("image").ensureHttps(),
+            trackCount = item.optJSONArray("tracks")?.length() ?: 0,
+            description = item.str("releasedate").let { if (it.isEmpty()) "" else "发行日期 $it" },
+            source = source.id,
+            isAlbum = true,
+            link = item.str("shareurl").ifBlank { "https://www.jamendo.com/album/$id" },
+        )
+    }
 
-        val exactMatches = if (kwLower.isNotEmpty()) {
-            tracks.filter {
-                it.name.lowercase(Locale.ROOT).contains(kwLower) ||
-                    it.artist.lowercase(Locale.ROOT).contains(kwLower) ||
-                    it.album.lowercase(Locale.ROOT).contains(kwLower)
+    override fun getAlbumDetail(albumId: String): Pair<Playlist, List<Song>>? {
+        val id = albumId.trim().toLongOrNull()?.takeIf { it > 0 }?.toString() ?: return null
+        val clientId = extractV3ClientId()
+        if (clientId.isEmpty()) return webAlbums.get(id)
+        val item = fetchV3(clientId, "albums/tracks", "id=$id&order=track_position&limit=200&audioformat=mp32")
+            .firstOrNull { it.str("id") == id } ?: return null
+        val album = albumFromV3(item) ?: return null
+        val songs = tracksFromV3(item, album)
+        return album.copy(trackCount = songs.size) to songs
+    }
+
+    private fun tracksFromV3(item: JSONObject, album: Playlist? = null): List<Song> {
+        val tracks = item.optJSONArray("tracks") ?: return emptyList()
+        return List(tracks.length()) { tracks.optJSONObject(it) }.filterNotNull()
+            .sortedBy { it.optInt("position").takeIf { position -> position > 0 } ?: Int.MAX_VALUE }
+            .mapNotNull { trackFromV3(it, album) }.distinctBy { it.id }
+    }
+
+    private fun trackFromV3(track: JSONObject, album: Playlist? = null): Song? {
+        if (album != null && track.str("album_id", album.id) != album.id) return null
+        val id = track.str("id").toLongOrNull()?.takeIf { it > 0 }?.toString() ?: return null
+        return Song(
+            id = id,
+            name = track.str("name").ifBlank { return null },
+            artist = track.str("artist_name").ifBlank { album?.creator.orEmpty() },
+            album = album?.name ?: track.str("album_name"),
+            albumId = album?.id ?: track.str("album_id").takeIf { (it.toLongOrNull() ?: 0) > 0 }.orEmpty(),
+            duration = track.optInt("duration").coerceAtLeast(0),
+            source = source.id,
+            url = track.str("audio").ensureHttps(),
+            ext = "mp3",
+            cover = track.firstStr("image", "album_image").ensureHttps().ifBlank { album?.cover.orEmpty() },
+            link = track.str("shareurl").ifBlank { "https://www.jamendo.com/track/$id" },
+        )
+    }
+
+    @Synchronized
+    private fun indexWebAlbums(songs: List<Song>) {
+        songs.filter { it.source == source.id && (it.albumId.toLongOrNull() ?: 0) > 0 }
+            .groupBy { it.albumId }.forEach { (id, current) ->
+                val tracks = (webAlbums.get(id)?.second.orEmpty() + current).distinctBy { it.id }
+                val named = tracks.firstOrNull { it.album.isNotBlank() } ?: return@forEach
+                val album = Playlist(
+                    id = id,
+                    name = named.album,
+                    cover = tracks.firstOrNull { it.cover.isNotBlank() }?.cover.orEmpty(),
+                    creator = tracks.firstOrNull { it.artist.isNotBlank() }?.artist.orEmpty(),
+                    source = source.id,
+                    trackCount = tracks.size,
+                    description = "仅显示网页结果中已找到的曲目。配置 Jamendo client_id 后可查看完整专辑。",
+                    link = "https://www.jamendo.com/album/$id",
+                    isAlbum = true,
+                    extra = mapOf("partial" to "true"),
+                )
+                webAlbums.put(id, album to tracks)
             }
-        } else emptyList()
-
-        return (exactMatches + tracks).distinctBy { it.id }.take(lim)
     }
 
     override fun searchPlaylists(keyword: String, limit: Int, page: Int): List<Playlist> {
-        if (page > 1) return emptyList()
-        val featured = fetchFeaturedPlaylists() ?: return emptyList()
-        val kwLower = keyword.trim().lowercase(Locale.ROOT)
-        val all = mutableListOf<Playlist>()
-        featured.forEachObject { pl ->
-            val id = pl.str("id")
-            val name = HttpClientFactory.htmlUnescape(pl.str("name"))
-            if (id.isEmpty() || name.isEmpty()) return@forEachObject
-            val cover = extractJamendoCover(pl.optJSONObject("cover"))
-            all.add(
-                Playlist(
-                    id = id,
-                    name = name,
-                    cover = cover,
-                    trackCount = pl.optJSONArray("tracks")?.length() ?: 0,
-                    description = HttpClientFactory.stripHtmlTags(pl.str("description")),
-                    source = source.id,
-                    link = "https://www.jamendo.com/playlist/$id",
-                )
-            )
+        if (limit <= 0) return emptyList()
+        val size = limit.coerceAtMost(20)
+        val offset = (page.coerceAtLeast(1) - 1L) * size
+        val clientId = extractV3ClientId()
+        if (clientId.isNotEmpty()) {
+            val query = HttpClientFactory.urlEncode(keyword.trim())
+            return fetchV3(clientId, "playlists", "namesearch=$query&limit=$size&offset=$offset")
+                .mapNotNull(::parsePlaylist).distinctBy { it.id }.take(size)
         }
-        val filtered = if (kwLower.isNotEmpty()) {
-            all.filter {
-                it.name.lowercase(Locale.ROOT).contains(kwLower) ||
-                    it.description.lowercase(Locale.ROOT).contains(kwLower)
-            }
-        } else all
-        return (if (filtered.isNotEmpty()) filtered else all).take(limit.coerceIn(1, 20))
+        val featured = fetchFeaturedPlaylists() ?: return emptyList()
+        val matches = mutableListOf<Playlist>()
+        featured.forEachObject { row ->
+            val pl = parsePlaylist(row) ?: return@forEachObject
+            if (pl.name.contains(keyword.trim(), true) || pl.description.contains(keyword.trim(), true)) matches += pl
+        }
+        return matches.distinctBy { it.id }.drop(offset.coerceAtMost(matches.size.toLong()).toInt()).take(size)
+    }
+
+    private fun parsePlaylist(item: JSONObject): Playlist? {
+        val id = item.str("id").toLongOrNull()?.takeIf { it > 0 }?.toString() ?: return null
+        return Playlist(
+            id = id,
+            name = HttpClientFactory.htmlUnescape(item.str("name")).ifBlank { return null },
+            creator = item.str("user_name"),
+            cover = extractJamendoCover(item.optJSONObject("cover")),
+            trackCount = item.optJSONArray("tracks")?.length() ?: 0,
+            description = HttpClientFactory.stripHtmlTags(item.str("description")),
+            source = source.id,
+            link = "https://www.jamendo.com/playlist/$id",
+        )
     }
 
     override fun getPlaylistDetail(playlistId: String): Pair<Playlist, List<Song>>? {
-        val item = jamGetArray("/api/playlists", "id[]=${HttpClientFactory.urlEncode(playlistId)}&identities=www")
-            ?.optJSONObject(0) ?: return null
-        val ids = mutableListOf<Int>()
-        item.optJSONArray("tracks")?.forEachObject { t ->
-            val tid = t.optInt("id")
-            if (tid > 0) ids.add(tid)
+        val id = playlistId.trim().toLongOrNull()?.takeIf { it > 0 }?.toString() ?: return null
+        val clientId = extractV3ClientId()
+        val item = if (clientId.isNotEmpty()) {
+            val query = "id=$id&order=track_position&limit=200&track_type=single%20albumtrack&audioformat=mp32"
+            fetchV3(clientId, "playlists/tracks", query).firstOrNull { it.str("id") == id }
+        } else {
+            jamGetArray("/api/playlists", "id[]=$id&identities=www")?.optJSONObject(0)?.takeIf { it.str("id") == id }
+        } ?: return null
+        val playlist = parsePlaylist(item) ?: return null
+        val songs = if (clientId.isNotEmpty()) {
+            tracksFromV3(item)
+        } else {
+            val ids = mutableListOf<Int>()
+            item.optJSONArray("tracks")?.forEachObject { row ->
+                row.str("id").toIntOrNull()?.takeIf { it > 0 }?.let(ids::add)
+            }
+            fetchTracksByIds(ids.distinct().take(60))
         }
-        val songs = fetchTracksByIds(ids.take(60))
-        val pl = Playlist(
-            id = playlistId,
-            name = HttpClientFactory.htmlUnescape(item.str("name")).ifBlank { "Jamendo Playlist $playlistId" },
-            cover = extractJamendoCover(item.optJSONObject("cover")).ifBlank { songs.firstOrNull()?.cover.orEmpty() },
-            trackCount = ids.size.takeIf { it > 0 } ?: songs.size,
-            description = HttpClientFactory.stripHtmlTags(item.str("description")),
-            source = source.id,
-            link = "https://www.jamendo.com/playlist/$playlistId",
-        )
-        return pl to songs
+        if (songs.isEmpty()) return null
+        return playlist.copy(
+            cover = playlist.cover.ifBlank { songs.first().cover },
+            extra = if (songs.size < playlist.trackCount) mapOf("partial" to "true") else emptyMap(),
+        ) to songs
     }
 
     override fun getSongById(songId: String): Song? {
-        val idNum = songId.trim().toIntOrNull() ?: return null
-        return fetchTracksByIds(listOf(idNum)).firstOrNull()
+        val id = songId.trim().toIntOrNull()?.takeIf { it > 0 } ?: return null
+        val clientId = extractV3ClientId()
+        if (clientId.isNotEmpty()) {
+            val row = fetchV3(clientId, "tracks", "id=$id&audioformat=mp32").firstOrNull { it.str("id") == id.toString() }
+            return row?.let { trackFromV3(it) }
+        }
+        return fetchTracksByIds(listOf(id)).firstOrNull()
     }
 
     override fun getLyrics(song: Song): ParsedLyrics {
         val urlQuery = "id[]=${HttpClientFactory.urlEncode(song.id)}&identities=www"
-        val item = jamGetArray("/api/tracks", urlQuery)?.optJSONObject(0) ?: return ParsedLyrics()
-        val rawLyrics = item.str("lyrics")
-        if (rawLyrics.isBlank()) return ParsedLyrics()
-        val parsed = LyricParser.parseAuto(rawLyrics)
-        if (!parsed.isEmpty) return parsed
-        val plainLines = rawLyrics.lines().map { it.trim() }.filter { it.isNotEmpty() }
-        if (plainLines.isEmpty()) return ParsedLyrics()
-        val stepMs = ((song.duration.coerceAtLeast(60) * 1000L) / plainLines.size.coerceAtLeast(1)).coerceAtLeast(2000L)
-        return ParsedLyrics(
-            lines = plainLines.mapIndexed { idx, line ->
-                LyricLine(startMs = idx * stepMs, endMs = (idx + 1) * stepMs, text = line)
-            }
-        )
+        val rows = jamGetArray("/api/tracks", urlQuery) ?: return ParsedLyrics()
+        return parseJamendoLyrics(rows, song.id)
     }
+
+    internal fun parseJamendoLyrics(rows: JSONArray, songId: String): ParsedLyrics {
+        for (i in 0 until rows.length()) {
+            val item = rows.optJSONObject(i) ?: continue
+            if (item.str("id") != songId) continue
+            val parsed = parseJamendoLyrics(item.lyricText("lyrics"))
+            if (!parsed.isEmpty) return parsed
+        }
+        return ParsedLyrics()
+    }
+
+    internal fun parseJamendoLyrics(rawLyrics: String): ParsedLyrics = LyricParser.parseMusic(rawLyrics)
 
     override fun resolveStream(song: Song, quality: AudioQuality): ResolvedStream? =
         resolveStream(song, quality, forceRefresh = false)
@@ -1146,6 +1318,50 @@ class JamendoProvider(initialCookie: String = "") : MusicProvider {
         )
     }
 
+    /** Fetch a fresh, track-specific download grant. A stream or an imported URL is not a grant. */
+    override fun resolveDownload(song: Song, quality: AudioQuality): ResolvedStream? {
+        val id = song.id.toLongOrNull()?.takeIf { it > 0 }?.toString() ?: return null
+        val clientId = extractV3ClientId()
+        val format = when {
+            quality.rank >= AudioQuality.LOSSLESS.rank -> "flac"
+            quality == AudioQuality.LOW -> "mp31"
+            else -> "mp32"
+        }
+        val item = if (clientId.isNotBlank()) {
+            val endpoint = "https://api.jamendo.com/v3.0/tracks/?client_id=${HttpClientFactory.urlEncode(clientId)}" +
+                "&format=json&id=$id&audiodlformat=$format"
+            parseJsonObjectOrNull(HttpClientFactory.getString(endpoint))?.optJSONArray("results")?.optJSONObject(0)
+        } else {
+            jamGetArray("/api/tracks", "id[]=$id&identities=www")?.optJSONObject(0)
+        } ?: return null
+        if (item.str("id") != id) return null
+        return downloadFromTrack(item, format, v3 = clientId.isNotBlank())
+    }
+
+    internal fun downloadFromTrack(item: JSONObject, format: String, v3: Boolean): ResolvedStream? {
+        if ((v3 || item.has("audiodownload_allowed")) && !item.optBoolean("audiodownload_allowed")) return null
+        val (url, selected) = if (v3) {
+            item.str("audiodownload").ensureHttps() to format
+        } else {
+            val links = item.optJSONObject("download") ?: return null
+            val key = listOf(format, "mp32", "mp3", "mp31", "ogg").firstOrNull {
+                links.str(it).ensureHttps().startsWith("https://")
+            } ?: return null
+            links.str(key).ensureHttps() to key
+        }
+        if (!url.startsWith("https://")) return null
+        val ext = if (selected == "flac" || selected == "ogg") selected else "mp3"
+        return ResolvedStream(
+            url = url, ext = ext,
+            bitrate = when (selected) {
+                "flac" -> 900
+                "mp31" -> 96
+                else -> 0
+            },
+            headers = mapOf("Referer" to "https://www.jamendo.com/"),
+        )
+    }
+
     private fun fetchFeaturedPlaylists(): JSONArray? {
         val now = System.currentTimeMillis()
         featuredCache?.let { (ts, arr) ->
@@ -1164,7 +1380,8 @@ class JamendoProvider(initialCookie: String = "") : MusicProvider {
         for (chunk in ids.distinct().chunked(25)) {
             val q = chunk.joinToString("&") { "id[]=$it" } + "&identities=www"
             val arr = jamGetArray("/api/tracks", q) ?: continue
-            out.addAll(parseWebTracksWithArtists(arr))
+            val byId = parseWebTracksWithArtists(arr).associateBy { it.id }
+            out.addAll(chunk.mapNotNull { byId[it.toString()] })
         }
         return out
     }
@@ -1188,7 +1405,7 @@ class JamendoProvider(initialCookie: String = "") : MusicProvider {
         }
         val songs = mutableListOf<Song>()
         arr.forEachObject { item ->
-            val id = item.optInt("id").takeIf { it > 0 }?.toString() ?: return@forEachObject
+            val id = item.str("id").toIntOrNull()?.takeIf { it > 0 }?.toString() ?: return@forEachObject
             val name = HttpClientFactory.htmlUnescape(item.str("name"))
             if (name.isEmpty()) return@forEachObject
             val audioUrl = extractJamendoAudioUrl(item, AudioQuality.AUTO)
@@ -1200,8 +1417,11 @@ class JamendoProvider(initialCookie: String = "") : MusicProvider {
                     id = id,
                     name = name,
                     artist = HttpClientFactory.htmlUnescape(artistName),
-                    album = HttpClientFactory.htmlUnescape(item.optJSONObject("album")?.str("name").orEmpty()),
-                    albumId = item.optInt("albumId").takeIf { it > 0 }?.toString().orEmpty(),
+                    album = HttpClientFactory.htmlUnescape(
+                        item.optJSONObject("album")?.str("name").orEmpty().ifBlank { item.str("albumName") }
+                    ),
+                    albumId = item.optInt("albumId", item.optJSONObject("album")?.optInt("id") ?: 0)
+                        .takeIf { it > 0 }?.toString().orEmpty(),
                     duration = item.optInt("duration"),
                     bitrate = 192,
                     source = source.id,
@@ -1212,6 +1432,7 @@ class JamendoProvider(initialCookie: String = "") : MusicProvider {
                 )
             )
         }
+        if (extractV3ClientId().isEmpty()) indexWebAlbums(songs)
         return songs
     }
 
@@ -1220,7 +1441,9 @@ class JamendoProvider(initialCookie: String = "") : MusicProvider {
 
     internal fun extractJamendoAudioUrls(item: JSONObject, quality: AudioQuality): List<String> {
         val stream = item.optJSONObject("stream")
-        val dl = item.optJSONObject("download")
+        val dl = item.optJSONObject("download")?.takeIf {
+            !item.has("audiodownload_allowed") || item.optBoolean("audiodownload_allowed")
+        }
         val raw = if (quality == AudioQuality.LOW || quality == AudioQuality.STANDARD) {
             listOfNotNull(
                 stream?.str("mp3"),
@@ -1257,8 +1480,66 @@ class JamendoProvider(initialCookie: String = "") : MusicProvider {
 
 // --- 5. JOOX ---
 
-class JooxProvider(initialCookie: String = "") : MusicProvider {
+class JooxProvider(
+    initialCookie: String = "",
+    private val searchRequest: (String) -> JSONObject? = { parseJsonObjectOrNull(HttpClientFactory.getString(it)) },
+) : MusicProvider {
     override val source: MusicSource = MusicSource.JOOX
+
+    private val region = Locale.getDefault().country.lowercase(Locale.ROOT)
+        .takeIf { it in setOf("hk", "mo", "th", "my", "id") } ?: "hk"
+
+    private fun searchPublic(keyword: String): JSONObject? {
+        val query = HttpClientFactory.urlEncode(keyword.trim())
+        return searchRequest("https://cache.api.joox.com/openjoox/v3/search?country=$region&lang=zh_cn&keyword=$query")
+            ?.takeIf { it.optInt("error_code") == 0 }
+    }
+
+    // The public response is a bounded snapshot. Slice the distinct rows without repeating page 1.
+    private fun <T> List<T>.pageOf(limit: Int, page: Int): List<T> {
+        val size = limit.coerceIn(1, 30)
+        val offset = (page - 1L) * size
+        if (offset < 0 || offset >= this.size) return emptyList()
+        return drop(offset.toInt()).take(size)
+    }
+
+    override fun searchAlbums(keyword: String, limit: Int, page: Int) =
+        searchCollections(keyword, limit, page, album = true)
+
+    override fun searchPlaylists(keyword: String, limit: Int, page: Int) =
+        searchCollections(keyword, limit, page, album = false)
+
+    private fun searchCollections(keyword: String, limit: Int, page: Int, album: Boolean): List<Playlist> {
+        if (keyword.isBlank() || limit <= 0 || page < 1) return emptyList()
+        val response = searchPublic(keyword) ?: return emptyList()
+        return parseCollections(response, album).pageOf(limit, page)
+    }
+
+    internal fun parseCollections(response: JSONObject, album: Boolean): List<Playlist> {
+        val result = mutableListOf<Playlist>()
+        val key = if (album) "album" else "editor_playlist"
+        response.optJSONArray("section_list")?.forEachObject { section ->
+            section.optJSONArray("item_list")?.forEachObject row@{ row ->
+                val info = row.optJSONObject(key) ?: return@row
+                val ref = CollectionRef(source, "$region|${info.str("id")}", album)
+                val page = ref.page() ?: return@row
+                if (info.str("name").isBlank()) return@row
+                val artist = info.optJSONArray("artist_list")?.optJSONObject(0)?.str("name").orEmpty()
+                result += Playlist(
+                    ref.id, info.str("name"), source = source.id, link = page, creator = artist,
+                    cover = info.optJSONArray("images")?.optJSONObject(0)?.str("url").orEmpty().ensureHttps(),
+                    isAlbum = album,
+                )
+            }
+        }
+        return result.distinctBy { it.id }
+    }
+
+    override fun getPlaylistDetail(playlistId: String) =
+        PublicCollections.detail(CollectionRef(source, playlistId))
+
+    override fun getAlbumDetail(albumId: String) =
+        PublicCollections.detail(CollectionRef(source, if ('|' in albumId) albumId else "$region|$albumId", album = true))
 
     @Volatile
     private var cookie: String = initialCookie.trim().ifEmpty { DEFAULT_COOKIE }
@@ -1276,18 +1557,15 @@ class JooxProvider(initialCookie: String = "") : MusicProvider {
     )
 
     override fun searchSongs(keyword: String, limit: Int, page: Int): List<Song> {
-        if (page > 1) return emptyList()
-        val q = HttpClientFactory.urlEncode(keyword)
-        val url = "https://cache.api.joox.com/openjoox/v3/search?country=sg&lang=zh_cn&keyword=$q"
-        val sections = parseJsonObjectOrNull(HttpClientFactory.getString(url, headers = headers()))
-            ?.optJSONArray("section_list") ?: return emptyList()
+        if (keyword.isBlank() || limit <= 0 || page < 1) return emptyList()
+        val sections = searchPublic(keyword)?.optJSONArray("section_list") ?: return emptyList()
         val songs = mutableListOf<Song>()
         sections.forEachObject { sec ->
             sec.optJSONArray("item_list")?.forEachObject { items ->
-                items.optJSONArray("song")?.forEachObject { s ->
-                    val info = s.optJSONObject("song_info") ?: return@forEachObject
+                items.optJSONArray("song")?.forEachObject row@{ s ->
+                    val info = s.optJSONObject("song_info") ?: return@row
                     val id = info.str("id")
-                    if (id.isEmpty()) return@forEachObject
+                    if (!PublicCollections.validJooxId(id) || info.str("name").isBlank()) return@row
                     val ar = mutableListOf<String>()
                     info.optJSONArray("artist_list")?.forEachObject { a -> ar.add(a.str("name")) }
                     val cover = info.optJSONArray("images")?.optJSONObject(0)?.str("url").orEmpty().ensureHttps()
@@ -1297,20 +1575,21 @@ class JooxProvider(initialCookie: String = "") : MusicProvider {
                             name = info.str("name"),
                             artist = ar.joinToString(" / "),
                             album = info.str("album_name"),
+                            albumId = info.str("album_id"),
                             duration = info.optInt("play_duration"),
                             bitrate = 320,
                             source = source.id,
                             ext = "mp3",
                             cover = cover,
-                            link = "https://www.joox.com/hk/single/$id",
-                            extra = mapOf("songid" to id),
+                            link = "https://www.joox.com/$region/single/${HttpClientFactory.urlEncode(id)}",
+                            extra = mapOf("songid" to id, "country" to region),
                             isVip = info.optInt("vip_flag") != 0,
                         )
                     )
                 }
             }
         }
-        return songs.take(limit)
+        return songs.distinctBy { it.id }.pageOf(limit, page)
     }
 
     /** 调用 openjoox2 签名 track 接口，同时为取流、歌词、单曲详情复用。 */
@@ -1419,28 +1698,38 @@ class JooxProvider(initialCookie: String = "") : MusicProvider {
     internal fun decodeJooxLyric(raw: String): String {
         val t = raw.trim()
         if (t.isEmpty() || t.startsWith("[") || t.startsWith("{")) return t
-        return runCatching { String(CryptoUtils.base64Decode(t), Charsets.UTF_8) }.getOrDefault(t)
+        return runCatching {
+            val bytes = CryptoUtils.base64Decode(t.filterNot { it.isWhitespace() })
+            bytes.decodeToString(throwOnInvalidSequence = true).takeUnless { it.any { ch -> ch.isISOControl() && !ch.isWhitespace() } }
+        }.getOrNull() ?: t
+    }
+
+    internal fun parseJooxLyrics(data: JSONObject?): ParsedLyrics {
+        if (data == null || data.optInt("error_code", 0) != 0) return ParsedLyrics()
+        fun track(key: String) = LyricParser.parseMusic(decodeJooxLyric(data.lyricText(key)))
+        fun caption(vararg keys: String) = keys.firstNotNullOfOrNull { key ->
+            track(key).takeIf { it.isTimed && !it.isEmpty }?.lines
+        }.orEmpty()
+        return combineExtraLyrics(
+            track("lrc_content"), track("lyric"),
+            caption("trans_content", "trans", "translation"), caption("roma_content", "roma", "romaji"),
+        )
     }
 
     override fun getLyrics(song: Song): ParsedLyrics {
         val songId = song.extra["songid"]?.ifBlank { null } ?: song.id
         if (songId.isBlank()) return ParsedLyrics()
-        val lrcRaw = fetchOpenJooxTrack(songId)?.str("lrc_content").orEmpty()
-        if (lrcRaw.isNotBlank()) {
-            val parsed = runCatching { LyricParser.parseAuto(decodeJooxLyric(lrcRaw)) }.getOrNull()
-            if (parsed != null && !parsed.isEmpty) return parsed
-        }
+        val primary = runCatching { parseJooxLyrics(fetchOpenJooxTrack(songId)) }.getOrDefault(ParsedLyrics())
+        if (primary.isTimed && !primary.isEmpty) return primary
         return try {
             val raw = HttpClientFactory.getString(
                 "https://api.joox.com/web-fcgi-bin/web_lyric?musicid=${HttpClientFactory.urlEncode(songId)}&lang=zh_cn&country=sg",
                 headers = headers(),
             )
-            val b64 = parseJsonObjectOrNull(HttpClientFactory.unwrapJsonp(raw.trimEnd(';')))?.str("lyric").orEmpty()
-            if (b64.isEmpty()) return ParsedLyrics()
-            val decoded = String(CryptoUtils.base64Decode(b64), Charsets.UTF_8)
-            LyricParser.parseAuto(decoded)
+            val web = parseJsonObjectOrNull(HttpClientFactory.unwrapJsonp(raw.trimEnd(';')))
+            parseJooxLyrics(web).takeUnless { it.isEmpty } ?: primary
         } catch (_: Exception) {
-            ParsedLyrics()
+            primary
         }
     }
 
@@ -1501,8 +1790,36 @@ class JooxProvider(initialCookie: String = "") : MusicProvider {
 
 // --- 6. Apple Music ---
 
-class AppleProvider(initialCookie: String = "") : MusicProvider {
+class AppleProvider(
+    initialCookie: String = "",
+    private val lookup: (String) -> JSONArray? = { parseJsonObjectOrNull(HttpClientFactory.getString(it))?.optJSONArray("results") },
+) : MusicProvider {
     override val source: MusicSource = MusicSource.APPLE
+
+    // Preserve the storefront of a displayed result while keeping legacy numeric IDs intact.
+    private val storefronts = TimedLruCache<String, String>(512, 15 * 60_000L)
+    private val defaultCountries = listOf("cn", "hk", "us")
+
+    private fun countriesFor(id: String): List<String> =
+        (listOfNotNull(storefronts.get(id)) + defaultCountries).distinct()
+
+    private fun rememberRegion(song: Song) {
+        val country = song.extra["country"] ?: return
+        storefronts.put(song.id, country)
+        if (song.albumId.isNotEmpty()) storefronts.put(song.albumId, country)
+    }
+
+    override fun searchPlaylists(keyword: String, limit: Int, page: Int): List<Playlist> {
+        if (page < 1 || limit <= 0) return emptyList()
+        val size = limit.coerceAtMost(30)
+        val offset = (page - 1L) * size
+        if (offset >= 200) return emptyList()
+        val html = HttpClientFactory.getString("https://music.apple.com/cn/new/top-charts/playlists")
+        return PublicCollections.list(html, source, keyword, size, offset.toInt())
+    }
+
+    override fun getPlaylistDetail(playlistId: String) =
+        PublicCollections.detail(CollectionRef(source, playlistId))?.also { it.second.forEach(::rememberRegion) }
 
     @Volatile
     private var cookie: String = initialCookie.trim()
@@ -1512,23 +1829,22 @@ class AppleProvider(initialCookie: String = "") : MusicProvider {
     }
 
     override fun searchSongs(keyword: String, limit: Int, page: Int): List<Song> {
-        val q = HttpClientFactory.urlEncode(keyword)
-        val lim = limit.coerceIn(1, 30)
-        val offset = ((page - 1).coerceAtLeast(0)) * lim
+        if (keyword.isBlank() || limit <= 0 || page < 1) return emptyList()
+        val q = HttpClientFactory.urlEncode(keyword.trim())
+        val lim = limit.coerceAtMost(30)
+        val offset = (page - 1L) * lim
         val songs = mutableListOf<Song>()
         val seenIds = HashSet<String>()
 
         // Query CN first, then HK / US fallback so catalogs missing in CN storefront (e.g. Jay Chou) still resolve
-        val storefronts = listOf("cn", "hk", "us")
-        for (country in storefronts) {
+        for (country in defaultCountries) {
             if (songs.size >= lim) break
             val url = "https://itunes.apple.com/search?term=$q&media=music&entity=song&country=$country&limit=$lim&offset=$offset"
-            val arr = runCatching {
-                parseJsonObjectOrNull(HttpClientFactory.getString(url))?.optJSONArray("results")
-            }.getOrNull() ?: continue
+            val arr = runCatching { lookup(url) }.getOrNull() ?: continue
             arr.forEachObject { item ->
                 parseItunesSong(item, country)?.let { song ->
                     if (songs.size < lim && seenIds.add(song.id)) {
+                        rememberRegion(song)
                         songs.add(song)
                     }
                 }
@@ -1539,22 +1855,22 @@ class AppleProvider(initialCookie: String = "") : MusicProvider {
     }
 
     override fun searchAlbums(keyword: String, limit: Int, page: Int): List<Playlist> {
-        val q = HttpClientFactory.urlEncode(keyword)
-        val lim = limit.coerceIn(1, 20)
-        val offset = ((page - 1).coerceAtLeast(0)) * lim
+        if (keyword.isBlank() || limit <= 0 || page < 1) return emptyList()
+        val q = HttpClientFactory.urlEncode(keyword.trim())
+        val lim = limit.coerceAtMost(20)
+        val offset = (page - 1L) * lim
         val albums = mutableListOf<Playlist>()
         val seenIds = HashSet<String>()
 
-        for (country in listOf("cn", "hk", "us")) {
+        for (country in defaultCountries) {
             if (albums.size >= lim) break
             val url = "https://itunes.apple.com/search?term=$q&media=music&entity=album&country=$country&limit=$lim&offset=$offset"
-            val arr = runCatching {
-                parseJsonObjectOrNull(HttpClientFactory.getString(url))?.optJSONArray("results")
-            }.getOrNull() ?: continue
+            val arr = runCatching { lookup(url) }.getOrNull() ?: continue
             arr.forEachObject { item ->
                 val id = item.optLong("collectionId").takeIf { it > 0 }?.toString() ?: return@forEachObject
                 val name = item.str("collectionName")
-                if (name.isEmpty() || !seenIds.add(id)) return@forEachObject
+                if (albums.size >= lim || name.isEmpty() || !seenIds.add(id)) return@forEachObject
+                storefronts.put(id, country)
                 albums.add(
                     Playlist(
                         id = id,
@@ -1600,17 +1916,14 @@ class AppleProvider(initialCookie: String = "") : MusicProvider {
     }
 
     override fun getSongById(songId: String): Song? {
-        for (country in listOf("cn", "hk", "us")) {
-            val arr = runCatching {
-                parseJsonObjectOrNull(
-                    HttpClientFactory.getString("https://itunes.apple.com/lookup?id=${HttpClientFactory.urlEncode(songId)}&country=$country")
-                )?.optJSONArray("results")
-            }.getOrNull() ?: continue
+        val id = songId.trim().toLongOrNull()?.takeIf { it > 0 }?.toString() ?: return null
+        for (country in countriesFor(id)) {
+            val arr = runCatching { lookup("https://itunes.apple.com/lookup?id=$id&country=$country") }.getOrNull() ?: continue
             for (i in 0 until arr.length()) {
                 val item = arr.optJSONObject(i) ?: continue
                 if (item.str("wrapperType") == "track" || item.optLong("trackId") > 0L) {
                     val parsed = parseItunesSong(item, country)
-                    if (parsed != null) return parsed
+                    if (parsed?.id == id) return parsed.also(::rememberRegion)
                 }
             }
         }
@@ -1618,16 +1931,20 @@ class AppleProvider(initialCookie: String = "") : MusicProvider {
     }
 
     override fun getAlbumDetail(albumId: String): Pair<Playlist, List<Song>>? {
-        for (country in listOf("cn", "hk", "us")) {
+        val id = albumId.substringAfter('|').trim().toLongOrNull()?.takeIf { it > 0 }?.toString() ?: return null
+        val countries = if ('|' in albumId) {
+            if (CollectionRef(source, albumId, album = true).page() == null) return null
+            listOf(albumId.substringBefore('|'))
+        } else countriesFor(id)
+        for (country in countries) {
             val arr = runCatching {
-                parseJsonObjectOrNull(
-                    HttpClientFactory.getString("https://itunes.apple.com/lookup?id=${HttpClientFactory.urlEncode(albumId)}&entity=song&country=$country")
-                )?.optJSONArray("results")
+                lookup("https://itunes.apple.com/lookup?id=$id&entity=song&country=$country&limit=200")
             }.getOrNull() ?: continue
             if (arr.length() == 0) continue
             var colObj: JSONObject? = null
             val songs = mutableListOf<Song>()
             arr.forEachObject { item ->
+                if (item.str("collectionId") != id) return@forEachObject
                 when (item.str("wrapperType")) {
                     "collection" -> colObj = item
                     "track" -> parseItunesSong(item, country)?.let { songs.add(it) }
@@ -1635,17 +1952,19 @@ class AppleProvider(initialCookie: String = "") : MusicProvider {
             }
             if (songs.isNotEmpty()) {
                 val album = Playlist(
-                    id = albumId,
-                    name = colObj?.str("collectionName").orEmpty().ifBlank { songs.firstOrNull()?.album ?: "Apple Album $albumId" },
+                    id = id,
+                    name = colObj?.str("collectionName").orEmpty().ifBlank { songs.first().album },
                     cover = colObj?.str("artworkUrl100").orEmpty().replace("100x100bb", "500x500bb").ensureHttps()
                         .ifBlank { songs.firstOrNull()?.cover.orEmpty() },
                     trackCount = colObj?.optInt("trackCount")?.takeIf { it > 0 } ?: songs.size,
                     creator = colObj?.str("artistName").orEmpty().ifBlank { songs.firstOrNull()?.artist.orEmpty() },
                     source = source.id,
-                    link = colObj?.str("collectionViewUrl").orEmpty().ifBlank { "https://music.apple.com/$country/album/$albumId" },
+                    link = colObj?.str("collectionViewUrl").orEmpty().ifBlank { "https://music.apple.com/$country/album/$id" },
                     isAlbum = true,
+                    extra = mapOf("country" to country),
                 )
-                return album to songs
+                songs.forEach(::rememberRegion)
+                return album to songs.distinctBy { it.id }
             }
         }
         return null
@@ -1706,11 +2025,13 @@ class AppleProvider(initialCookie: String = "") : MusicProvider {
                 )
             )
         }
+        songs.forEach(::rememberRegion)
         return songs
     }
 
     private fun parseItunesSong(item: JSONObject, country: String): Song? {
-        val id = item.optLong("trackId").takeIf { it > 0 }?.toString() ?: return null
+        if (item.str("kind", "song") != "song") return null
+        val id = item.str("trackId").toLongOrNull()?.takeIf { it > 0 }?.toString() ?: return null
         val name = item.str("trackName")
         if (name.isEmpty()) return null
         val preview = item.str("previewUrl")

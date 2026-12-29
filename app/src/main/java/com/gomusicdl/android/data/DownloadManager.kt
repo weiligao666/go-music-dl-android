@@ -1,6 +1,5 @@
 package com.gomusicdl.android.data
 
-import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Context
 import android.net.ConnectivityManager
@@ -14,10 +13,12 @@ import com.gomusicdl.android.engine.CryptoUtils
 import com.gomusicdl.android.engine.HttpClientFactory
 import com.gomusicdl.android.engine.LyricParser
 import com.gomusicdl.android.engine.MusicAggregator
+import com.gomusicdl.android.engine.SeparateDownloadProvider
 import com.gomusicdl.android.model.AudioQuality
 import com.gomusicdl.android.model.DownloadDirMode
 import com.gomusicdl.android.model.DownloadStatus
 import com.gomusicdl.android.model.DownloadTask
+import com.gomusicdl.android.model.MusicSource
 import com.gomusicdl.android.model.Song
 import com.gomusicdl.android.model.WebDavConfig
 import com.gomusicdl.android.player.AudioCacheManager
@@ -77,7 +78,7 @@ class DownloadManager(
                 val keepIds = _tasks.value
                     .asSequence()
                     .filter { !it.status.isPlayable }
-                    .map { "${it.id}.part" }
+                    .flatMap { task -> checkpointFilesFor(task.id).map { it.name } }
                     .toSet()
                 val expireBefore = System.currentTimeMillis() - 24L * 60L * 60L * 1000L
                 tempDir.listFiles()?.forEach { f ->
@@ -96,7 +97,19 @@ class DownloadManager(
         }
     }
 
-    private fun partFileFor(taskId: String): File = File(tempDir, "${taskId}.part")
+    private fun partFileFor(taskId: String, preview: Boolean): File = File(tempDir, DownloadFiles.partName(taskId, preview))
+
+    private fun partFilesFor(taskId: String) = listOf(partFileFor(taskId, false), partFileFor(taskId, true))
+
+    private fun checkpointFilesFor(taskId: String) = partFilesFor(taskId).flatMap { listOf(it, DownloadFiles.markerFor(it)) }
+
+    private fun hasCheckpoint(taskId: String) = partFilesFor(taskId).any {
+        it.length() > 0L && DownloadFiles.markerFor(it).isFile
+    }
+
+    private fun deleteParts(taskId: String) {
+        checkpointFilesFor(taskId).forEach { runCatching { it.delete() } }
+    }
 
     private fun ensureNetworkCallbackRegistered() {
         synchronized(networkLock) {
@@ -225,7 +238,7 @@ class DownloadManager(
     fun cancel(taskId: String) {
         synchronized(queueLock) { pendingQueue.remove(taskId) }
         runningJobs.remove(taskId)?.cancel()
-        runCatching { partFileFor(taskId).delete() }
+        deleteParts(taskId)
         updateTask(taskId, persist = true) { it.copy(status = DownloadStatus.CANCELLED, message = "已取消") }
         unregisterNetworkCallbackIfIdle()
         pumpQueue()
@@ -236,7 +249,7 @@ class DownloadManager(
         val activeIds = _tasks.value.filter { it.status.isActive }.map { it.id }
         activeIds.forEach { id ->
             runningJobs.remove(id)?.cancel()
-            runCatching { partFileFor(id).delete() }
+            deleteParts(id)
         }
         _tasks.update { list ->
             list.map { if (it.status.isActive) it.copy(status = DownloadStatus.CANCELLED, message = "已取消") else it }
@@ -248,7 +261,7 @@ class DownloadManager(
     fun retry(taskId: String) {
         val task = _tasks.value.firstOrNull { it.id == taskId } ?: return
         if (task.status.isActive && task.status != DownloadStatus.WAITING_NETWORK) return
-        val hasPart = partFileFor(taskId).let { it.exists() && it.length() > 0L }
+        val hasPart = hasCheckpoint(taskId)
         updateTask(taskId, persist = true) {
             it.copy(
                 status = DownloadStatus.QUEUED,
@@ -277,7 +290,7 @@ class DownloadManager(
         _tasks.update { list ->
             list.map {
                 if (it.id in retryIds) {
-                    val hasPart = partFileFor(it.id).let { f -> f.exists() && f.length() > 0L }
+                    val hasPart = hasCheckpoint(it.id)
                     it.copy(
                         status = DownloadStatus.QUEUED,
                         progress = if (hasPart) it.progress.coerceIn(0f, 0.88f) else 0f,
@@ -298,14 +311,13 @@ class DownloadManager(
 
     fun removeTask(taskId: String) {
         cancel(taskId)
-        runCatching { partFileFor(taskId).delete() }
         _tasks.update { list -> list.filterNot { it.id == taskId } }
         persistHistoryAsync()
     }
 
     fun clearFinished() {
         val removed = _tasks.value.filterNot { it.status.isActive }
-        removed.forEach { runCatching { partFileFor(it.id).delete() } }
+        removed.forEach { deleteParts(it.id) }
         _tasks.update { list -> list.filter { it.status.isActive } }
         persistHistoryAsync()
     }
@@ -334,29 +346,31 @@ class DownloadManager(
     }
 
     private suspend fun executeDownload(taskId: String, song: Song, quality: AudioQuality) {
-        val tempPart = partFileFor(taskId)
+        var tempPart = partFileFor(taskId, preview = false)
         val tempDec = File(tempDir, "${taskId}.dec")
         val tempTagged = File(tempDir, "${taskId}.tag")
         var keepPartOnExit = false
 
         try {
             val settings = repository.settings.value
-            val baseName = formatFilename(settings.filenameTemplate, song)
+            val baseName = OfflinePlaybackMatcher.formatFilename(settings.filenameTemplate, song)
 
             // 1. Duplicate check before network resolution/download
             if (settings.skipExistingFiles) {
-                val existing = findExistingAudio(baseName, settings.downloadDirMode)
+                val existing = OfflinePlaybackMatcher.findExistingAudioInStorage(
+                    context, baseName, settings.downloadDirMode, DownloadFiles.previewUris(_tasks.value),
+                )
                 if (existing != null) {
-                    val (path, uri, existingExt, existingSize) = existing
                     updateTask(taskId, persist = true) {
                         it.copy(
                             status = DownloadStatus.SKIPPED,
                             progress = 1f,
-                            bytesDownloaded = existingSize,
-                            totalBytes = existingSize,
-                            savedPath = path,
-                            savedUri = uri,
-                            ext = existingExt,
+                            bytesDownloaded = existing.size,
+                            totalBytes = existing.size,
+                            savedPath = existing.path,
+                            savedUri = existing.uri,
+                            ext = existing.ext,
+                            isPreview = false,
                             message = "本地已存在同名音频，已自动跳过",
                         )
                     }
@@ -390,7 +404,7 @@ class DownloadManager(
                                 message = if (forceRefreshUrl) "链接已过期，正在刷新音质链接..." else "正在解析音质链接...",
                             )
                         }
-                        var fresh = aggregator.resolveStream(
+                        var fresh = aggregator.resolveDownload(
                             song = song,
                             quality = quality,
                             allowCrossSourceFallback = curSettings.autoSwitchSource && song.source != com.gomusicdl.android.model.MusicSource.PODCAST.id,
@@ -401,7 +415,7 @@ class DownloadManager(
                         if (fresh != null && (fresh.second.ext.equals("m3u8", ignoreCase = true) ||
                                 fresh.second.url.contains(".m3u8", ignoreCase = true))
                         ) {
-                            val directFallback = aggregator.resolveStream(
+                            val directFallback = aggregator.resolveDownload(
                                 song = song,
                                 quality = quality,
                                 allowCrossSourceFallback = false,
@@ -416,6 +430,12 @@ class DownloadManager(
                             if (!DownloadRetryPolicy.canDownloadOnTransport(postTransport, curSettings.wifiOnlyDownload)) {
                                 keepPartOnExit = true
                                 parkWaitingForNetwork(taskId, postTransport, curSettings.wifiOnlyDownload)
+                                return
+                            }
+                            if (song.source == com.gomusicdl.android.model.MusicSource.JAMENDO.id) {
+                                updateTask(taskId, persist = true) {
+                                    it.copy(status = DownloadStatus.FAILED, message = "Jamendo 未返回可用下载地址，请检查网络或在原平台确认下载权限")
+                                }
                                 return
                             }
                             if (attempt < DownloadRetryPolicy.MAX_TRANSIENT_RETRIES) {
@@ -443,10 +463,13 @@ class DownloadManager(
 
                     val (actualSong, stream) = resolvedPair!!
                     if (stream.isPreview && !curSettings.allowPreviewDownload) {
+                        // A temporary trial response must not erase an interrupted full download.
+                        keepPartOnExit = partFileFor(taskId, preview = false).length() > 0L
                         updateTask(taskId, persist = true) {
                             it.copy(
                                 status = DownloadStatus.FAILED,
                                 ext = stream.ext,
+                                isPreview = true,
                                 resolvedBitrate = stream.bitrate,
                                 resolvedSource = actualSong.source,
                                 message = "全网仅找到试听片段，已拦截未保存（可登录 VIP 账号或在设置开启「允许下载试听片段」）",
@@ -454,13 +477,17 @@ class DownloadManager(
                         }
                         return
                     }
+                    // A retry can resolve a different entitlement. Never append across sample/full files.
+                    tempPart = partFileFor(taskId, stream.isPreview)
+                    DownloadFiles.preparePart(tempPart, actualSong, stream)
                     warningParts = mutableListOf<String>().apply {
                         if (actualSong.source != song.source) add("已自动换源至 ${actualSong.sourceEnum().shortName}")
-                        if (stream.isPreview) add("当前为试听片段")
+                        if (stream.isPreview) add(DownloadFiles.PREVIEW_WARNING)
                     }
                     updateTask(taskId) {
                         it.copy(
                             ext = stream.ext.ifBlank { it.ext },
+                            isPreview = stream.isPreview,
                             resolvedBitrate = stream.bitrate,
                             resolvedSource = actualSong.source,
                         )
@@ -468,7 +495,8 @@ class DownloadManager(
 
                     // 3. Try reusing ExoPlayer disk cache when starting fresh (play-and-save zero re-download)
                     val cacheKey = AudioCacheManager.buildCacheKey(actualSong, stream.ext, stream.bitrate)
-                    if (!tempPart.exists() && stream.encryptedMode.isEmpty() &&
+                    if (aggregator.providerFor(actualSong.source) !is SeparateDownloadProvider &&
+                        !stream.isPreview && !tempPart.exists() && stream.encryptedMode.isEmpty() &&
                         AudioCacheManager.copyCompleteCachedToFile(context, cacheKey, tempPart)
                     ) {
                         reusedFromCache = true
@@ -480,7 +508,7 @@ class DownloadManager(
                                 bytesDownloaded = sz,
                                 totalBytes = sz,
                                 warning = warningParts.joinToString("；"),
-                                message = "已命中本地试听缓存，免流量保存...",
+                                message = "已命中完整播放缓存，免流量保存...",
                             )
                         }
                         break
@@ -619,7 +647,7 @@ class DownloadManager(
                             throw EOFException("连接提前断开，已保存 ${bytesOnDisk / 1024}KB 断点")
                         }
                         if (stream.encryptedMode.isEmpty() &&
-                            isSuspiciouslySmallFile(bytesOnDisk, stream.ext, song.duration, stream.isPreview)
+                            isSuspiciouslySmallFile(bytesOnDisk, stream.ext, song.duration, stream.isPreview, tempPart)
                         ) {
                             runCatching { tempPart.delete() }
                             if (attempt < DownloadRetryPolicy.MAX_TRANSIENT_RETRIES) {
@@ -746,7 +774,8 @@ class DownloadManager(
             }
 
             val ext = CryptoUtils.detectAudioExt(audioFile, stream.ext.ifBlank { "mp3" })
-            val finalFileName = "$baseName.$ext"
+            val outputStem = DownloadFiles.outputStem(baseName, stream.isPreview, _tasks.value)
+            val finalFileName = "$outputStem.$ext"
 
             // 6. Fetch lyrics once (shared between embedded audio metadata and .lrc sidecar)
             var lrcText = ""
@@ -762,7 +791,10 @@ class DownloadManager(
                         rawLyrics
                     }
                     if (!lyrics.isEmpty) {
-                        lrcText = LyricParser.exportStandardLrc(lyrics.lines, song.name, song.artist, song.album)
+                        val fileLyrics = if (stream.isPreview && actualSong.source == MusicSource.APPLE.id) {
+                            LyricParser.withoutTimeline(lyrics)
+                        } else lyrics
+                        lrcText = LyricParser.exportMusic(fileLyrics, song.name, song.artist, song.album)
                     }
                 }
             }
@@ -776,7 +808,7 @@ class DownloadManager(
                 }
                 val coverBytes = fetchCoverBytes(song.cover.ifBlank { actualSong.cover })
                 val meta = AudioTagMetadata(
-                    title = song.name,
+                    title = if (stream.isPreview) "${song.name} [试听]" else song.name,
                     artist = song.artist,
                     album = song.album,
                     lyrics = lrcText,
@@ -798,7 +830,7 @@ class DownloadManager(
             var lyricPath = ""
             if (settings.exportLyricsLrc && lrcText.isNotBlank()) {
                 runCatching {
-                    lyricPath = saveLyricFile("$baseName.lrc", lrcText, settings.downloadDirMode)
+                    lyricPath = saveLyricFile("$outputStem.lrc", lrcText, settings.downloadDirMode)
                 }
             }
 
@@ -824,6 +856,7 @@ class DownloadManager(
             updateTask(taskId, persist = true) {
                 it.copy(
                     status = finalStatus,
+                    isPreview = stream.isPreview,
                     progress = 1f,
                     bytesDownloaded = finalSize,
                     totalBytes = finalSize,
@@ -845,7 +878,7 @@ class DownloadManager(
             updateTask(taskId, persist = true) { it.copy(status = DownloadStatus.FAILED, message = e.message ?: "下载出错") }
         } finally {
             if (!keepPartOnExit) {
-                runCatching { tempPart.delete() }
+                deleteParts(taskId)
             }
             runCatching { tempDec.delete() }
             runCatching { tempTagged.delete() }
@@ -865,61 +898,6 @@ class DownloadManager(
                 if (bytes.size in 100..(4 * 1024 * 1024)) bytes else null
             }
         }.getOrNull()
-    }
-
-    private data class ExistingAudioInfo(val path: String, val uri: String, val ext: String, val size: Long)
-
-    private fun findExistingAudio(baseName: String, dirMode: DownloadDirMode): ExistingAudioInfo? {
-        val candidateExts = listOf("flac", "wav", "mp3", "m4a", "ogg")
-        val candidateNames = candidateExts.map { "$baseName.$it" }
-
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val (collection, relPath) = when (dirMode) {
-                DownloadDirMode.MUSIC -> MediaStore.Audio.Media.EXTERNAL_CONTENT_URI to "${Environment.DIRECTORY_MUSIC}/GoMusicDL/"
-                DownloadDirMode.DOWNLOADS -> MediaStore.Downloads.EXTERNAL_CONTENT_URI to "${Environment.DIRECTORY_DOWNLOADS}/GoMusicDL/"
-            }
-            val placeholders = candidateNames.joinToString(",") { "?" }
-            val selection = "${MediaStore.MediaColumns.DISPLAY_NAME} IN ($placeholders) AND ${MediaStore.MediaColumns.RELATIVE_PATH} LIKE ?"
-            val args = (candidateNames + "$relPath%").toTypedArray()
-            val projection = arrayOf(
-                MediaStore.MediaColumns._ID,
-                MediaStore.MediaColumns.DISPLAY_NAME,
-                MediaStore.MediaColumns.SIZE,
-            )
-            runCatching {
-                context.contentResolver.query(collection, projection, selection, args, null)?.use { c ->
-                    if (c.moveToFirst()) {
-                        val id = c.getLong(0)
-                        val name = c.getString(1).orEmpty()
-                        val size = c.getLong(2)
-                        if (size > 0L) {
-                            val uri = ContentUris.withAppendedId(collection, id).toString()
-                            val ext = name.substringAfterLast('.', "mp3").lowercase()
-                            return ExistingAudioInfo("${dirMode.displayPath}/$name", uri, ext, size)
-                        }
-                    }
-                }
-            }
-        }
-
-        // Check app external folder / legacy directory
-        val baseDir = when (dirMode) {
-            DownloadDirMode.MUSIC -> Environment.DIRECTORY_MUSIC
-            DownloadDirMode.DOWNLOADS -> Environment.DIRECTORY_DOWNLOADS
-        }
-        val legacyDir = File(context.getExternalFilesDir(baseDir), "GoMusicDL")
-        for (name in candidateNames) {
-            val f = File(legacyDir, name)
-            if (f.exists() && f.length() > 0L) {
-                return ExistingAudioInfo(
-                    path = f.absolutePath,
-                    uri = Uri.fromFile(f).toString(),
-                    ext = f.extension.lowercase(),
-                    size = f.length(),
-                )
-            }
-        }
-        return null
     }
 
     private fun saveAudioFileStreaming(
@@ -1047,15 +1025,6 @@ class DownloadManager(
         }.getOrNull()
     }
 
-    private fun formatFilename(template: String, song: Song): String {
-        val raw = template
-            .replace("{name}", song.name)
-            .replace("{artist}", song.artist.ifBlank { "Unknown" })
-            .replace("{album}", song.album.ifBlank { "Unknown" })
-            .replace("{source}", song.source)
-        return HttpClientFactory.sanitizeFilename(raw).take(120)
-    }
-
     suspend fun testWebDav(config: WebDavConfig): Result<String> = withContext(Dispatchers.IO) {
         runCatching {
             val base = config.url.trim().trimEnd('/')
@@ -1132,10 +1101,14 @@ class DownloadManager(
             ext: String,
             expectedDurationSec: Int,
             isPreview: Boolean,
+            file: File? = null,
         ): Boolean {
             if (fileBytes < 16 * 1024L) return true
             if (isPreview || expectedDurationSec < 60) return false
             val normExt = ext.trim().lowercase(java.util.Locale.ROOT)
+            if (normExt == "wav" && file != null) {
+                pcmDurationMs(file)?.let { return it + 2_000L < expectedDurationSec * 1_000L }
+            }
             val minBytesPerSec = if (normExt in LOSSLESS_EXTS) 25_000L else 5_000L
             return fileBytes < expectedDurationSec.toLong() * minBytesPerSec
         }

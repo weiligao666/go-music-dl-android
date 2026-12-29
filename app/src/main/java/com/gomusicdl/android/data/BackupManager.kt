@@ -6,7 +6,6 @@ import com.gomusicdl.android.model.ListeningStats
 import com.gomusicdl.android.model.LocalCollection
 import com.gomusicdl.android.model.LyricOverride
 import com.gomusicdl.android.model.MusicSource
-import com.gomusicdl.android.model.PlatformListenSyncStatus
 import com.gomusicdl.android.model.Playlist
 import com.gomusicdl.android.model.Song
 import com.gomusicdl.android.model.WebDavConfig
@@ -24,7 +23,8 @@ import java.util.Date
 import java.util.Locale
 
 enum class RestoreMergeMode(val label: String) {
-    MERGE("合并恢复（保留本机已有数据）"),
+    LIBRARY("只合并音乐库"),
+    MERGE("合并数据并应用备份设置"),
     OVERWRITE("覆盖恢复（以备份为准）"),
 }
 
@@ -47,6 +47,8 @@ data class AppBackupPayload(
     val lyricOverrides: Map<String, LyricOverride> = emptyMap(),
     val settings: AppSettings? = null,
     val cookies: Map<String, String> = emptyMap(),
+    val libraryOnly: Boolean = false,
+    val canOverwrite: Boolean = !libraryOnly,
 ) {
     fun summarize(): BackupSummary = BackupSummary(
         exportedAtMs = exportedAtMs,
@@ -94,11 +96,12 @@ object BackupManager {
         repository: AppRepository,
         appVersion: String,
         includeSensitive: Boolean = false,
+        libraryOnly: Boolean = false,
     ): AppBackupPayload {
         val collections = repository.collections.value.map { meta ->
             CollectionBackup(meta = meta, songs = repository.getCollectionSongs(meta.id))
         }
-        return AppBackupPayload(
+        val library = AppBackupPayload(
             schemaVersion = AppBackupPayload.CURRENT_SCHEMA_VERSION,
             appVersion = appVersion,
             exportedAtMs = System.currentTimeMillis(),
@@ -106,6 +109,10 @@ object BackupManager {
             recentPlayed = repository.recentPlayed.value,
             collections = collections,
             boundPlaylists = repository.boundPlaylists.value,
+            libraryOnly = libraryOnly,
+        )
+        if (libraryOnly) return library
+        return library.copy(
             listeningStats = repository.listeningStats.value,
             searchHistory = repository.searchHistory.value,
             lyricOffsets = repository.lyricOffsets.value,
@@ -142,6 +149,10 @@ object BackupManager {
             put("boundPlaylists", JSONArray().apply {
                 payload.boundPlaylists.forEach { put(AppRepository.playlistToJson(it)) }
             })
+            if (payload.libraryOnly) {
+                put("libraryOnly", true)
+                return@apply
+            }
             put("listeningStats", AppRepository.listeningStatsToJson(payload.listeningStats))
             put("searchHistory", JSONArray(payload.searchHistory))
             put("lyricOffsets", JSONObject().apply {
@@ -176,9 +187,16 @@ object BackupManager {
         val trimmed = rawJson.trim().removePrefix("\uFEFF")
         require(trimmed.startsWith("{")) { "备份文件格式无效（非 JSON 对象）" }
         val root = JSONObject(trimmed)
-        val hasKnownSection = root.has("favorites") || root.has("collections") ||
+        val hasKnownSection = root.has("favorites") || root.has("collections") || root.has("recentPlayed") ||
             root.has("listeningStats") || root.has("settings") || root.has("boundPlaylists")
         require(hasKnownSection) { "未识别到 Go Music 备份数据字段" }
+        val libraryOnly = root.optBoolean("libraryOnly") ||
+            (root.optJSONObject("settings") == null && root.optJSONObject("listeningStats") == null)
+        val librarySections = listOf("favorites", "recentPlayed", "collections", "boundPlaylists")
+        if (libraryOnly) require(librarySections.any { root.optJSONArray(it) != null }) { "音乐库备份格式无效" }
+        // A missing section is unknown, not an instruction to erase that list.
+        val complete = !libraryOnly && (librarySections + "searchHistory").all { root.optJSONArray(it) != null } &&
+            listOf("listeningStats", "lyricOffsets", "lyricOverrides").all { root.optJSONObject(it) != null }
 
         fun parseSongs(arr: JSONArray?): List<Song> {
             if (arr == null) return emptyList()
@@ -270,6 +288,8 @@ object BackupManager {
             lyricOverrides = lyricOverrides,
             settings = settings,
             cookies = cookies,
+            libraryOnly = libraryOnly,
+            canOverwrite = complete,
         )
     }
 
@@ -279,38 +299,45 @@ object BackupManager {
         mode: RestoreMergeMode,
         restoreCookies: Boolean = false,
     ): BackupSummary {
+        require(!payload.libraryOnly || mode == RestoreMergeMode.LIBRARY) { "音乐库文件只能合并，不能覆盖本机数据" }
+        require(payload.canOverwrite || mode != RestoreMergeMode.OVERWRITE) { "备份缺少部分数据，请选择合并" }
+        val accounts = repository.cookies.value
+        val localStats = repository.listeningStats.value
+        val incoming = payload.listeningStats
         when (mode) {
             RestoreMergeMode.OVERWRITE -> {
                 repository.replaceFavorites(payload.favorites)
                 repository.replaceRecentPlayed(payload.recentPlayed)
                 repository.replaceCollections(payload.collections.map { it.meta to it.songs })
                 repository.replaceBoundPlaylists(payload.boundPlaylists)
-                repository.replaceListeningStats(payload.listeningStats)
                 repository.replaceSearchHistory(payload.searchHistory)
                 repository.replaceLyricOffsets(payload.lyricOffsets)
                 repository.replaceLyricOverrides(payload.lyricOverrides)
-                payload.settings?.let { repository.applyRestoredSettings(it) }
-                if (restoreCookies && payload.cookies.isNotEmpty()) {
-                    repository.applyRestoredCookies(payload.cookies, overwrite = true)
-                }
             }
-            RestoreMergeMode.MERGE -> {
+            RestoreMergeMode.MERGE, RestoreMergeMode.LIBRARY -> {
                 repository.replaceFavorites(mergeSongLists(repository.favorites.value, payload.favorites))
-                repository.replaceRecentPlayed(mergeSongLists(repository.recentPlayed.value, payload.recentPlayed))
+                repository.mergeRecentPlayed(payload.recentPlayed)
                 val localCols = repository.collections.value.map { CollectionBackup(it, repository.getCollectionSongs(it.id)) }
                 val mergedCols = mergeCollections(localCols, payload.collections)
                 repository.replaceCollections(mergedCols.map { it.meta to it.songs })
                 repository.replaceBoundPlaylists(mergePlaylists(repository.boundPlaylists.value, payload.boundPlaylists))
-                repository.replaceListeningStats(mergeListeningStats(repository.listeningStats.value, payload.listeningStats))
+                if (mode == RestoreMergeMode.LIBRARY) return payload.summarize()
                 repository.replaceSearchHistory((repository.searchHistory.value + payload.searchHistory).distinct().take(20))
                 repository.replaceLyricOffsets(payload.lyricOffsets + repository.lyricOffsets.value)
                 repository.replaceLyricOverrides(payload.lyricOverrides + repository.lyricOverrides.value)
-                payload.settings?.let { repository.applyRestoredSettings(it) }
-                if (restoreCookies && payload.cookies.isNotEmpty()) {
-                    repository.applyRestoredCookies(payload.cookies, overwrite = false)
-                }
             }
         }
+        val overwrite = mode == RestoreMergeMode.OVERWRITE
+        payload.settings?.let {
+            repository.applyRestoredSettings(if (restoreCookies) it else it.copy(webDav = repository.settings.value.webDav))
+        }
+        if (restoreCookies && payload.cookies.isNotEmpty()) {
+            repository.applyRestoredCookies(payload.cookies, overwrite = overwrite)
+        }
+        val stats = if (overwrite) incoming else mergeListeningStats(localStats, incoming)
+        repository.replaceListeningStats(stats.copy(platforms = platformsForRestore(
+            localStats, incoming, accounts, payload.cookies, restoreCookies, overwrite,
+        )))
         return payload.summarize()
     }
 
@@ -373,43 +400,35 @@ object BackupManager {
         incoming.localBySourceSeconds.forEach { (src, secs) ->
             mergedBySource[src] = maxOf(mergedBySource[src] ?: 0L, secs)
         }
-        val mergedPlatforms = ListeningStats.defaultPlatforms().toMutableMap()
-        ListeningStats.SYNCED_LISTEN_SOURCES.forEach { src ->
-            val a = local.platforms[src.id]
-            val b = incoming.platforms[src.id]
-            if (a != null && b != null) {
-                val manual = when {
-                    a.isManualOverride && b.isManualOverride -> maxOf(a.manualSeconds, b.manualSeconds)
-                    a.isManualOverride -> a.manualSeconds
-                    b.isManualOverride -> b.manualSeconds
-                    else -> -1L
-                }
-                val preferB = b.syncedSeconds > a.syncedSeconds || (b.syncedSeconds == a.syncedSeconds && b.lastSyncedAtMs > a.lastSyncedAtMs)
-                val primary = if (preferB) b else a
-                val secondary = if (preferB) a else b
-                mergedPlatforms[src.id] = primary.copy(
-                    syncedSeconds = maxOf(a.syncedSeconds, b.syncedSeconds),
-                    manualSeconds = manual,
-                    includeInTotal = a.includeInTotal,
-                    listenSongsCount = maxOf(a.listenSongsCount, b.listenSongsCount),
-                    levelText = primary.levelText.ifBlank { secondary.levelText },
-                    accountName = primary.accountName.ifBlank { secondary.accountName },
-                    status = if (primary.status == PlatformListenSyncStatus.IDLE) secondary.status else primary.status,
-                )
-            } else if (a != null) {
-                mergedPlatforms[src.id] = a
-            } else if (b != null) {
-                mergedPlatforms[src.id] = b
-            }
-        }
         return ListeningStats(
             localTotalSeconds = maxOf(local.localTotalSeconds, incoming.localTotalSeconds),
             todayDate = today,
             todayLocalSeconds = maxOf(localToday, incToday),
             localBySourceSeconds = mergedBySource,
             includeLocalInTotal = local.includeLocalInTotal,
-            platforms = mergedPlatforms,
+            platforms = local.platforms,
         )
+    }
+
+    // Treat account data as one snapshot. A larger duration or matching display name proves no identity.
+    internal fun platformsForRestore(
+        local: ListeningStats,
+        incoming: ListeningStats,
+        accounts: Map<String, String>,
+        savedAccounts: Map<String, String>,
+        restoreAccounts: Boolean,
+        overwrite: Boolean,
+    ) = ListeningStats.defaultPlatforms().mapValues { (id, empty) ->
+        val current = local.platforms[id] ?: empty
+        val saved = incoming.platforms[id] ?: empty
+        val active = accounts[id].orEmpty()
+        val savedAccount = savedAccounts[id].orEmpty()
+        when {
+            restoreAccounts && savedAccount.isNotBlank() && (overwrite || active.isBlank()) -> saved
+            active.isNotBlank() && active != savedAccount -> current
+            overwrite || current == empty -> saved
+            else -> current
+        }
     }
 
     // ==================== M3U8 Playlist Export / Import ====================

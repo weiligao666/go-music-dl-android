@@ -29,14 +29,14 @@ class MiguProvider(initialCookie: String = "") : MusicProvider {
     override fun searchSongs(keyword: String, limit: Int, page: Int): List<Song> {
         val q = HttpClientFactory.urlEncode(keyword)
         val sw = HttpClientFactory.urlEncode("""{"song":1,"album":0,"singer":0,"tagSong":0,"mvSong":0,"songlist":0,"bestShow":1}""")
-        val url = "http://pd.musicapp.migu.cn/MIGUM2.0/v1.0/content/search_all.do?ua=Android_migu&version=5.0.1&text=$q&pageNo=${page.coerceAtLeast(1)}&pageSize=${limit.coerceIn(1, 30)}&searchSwitch=$sw"
+        val url = "https://pd.musicapp.migu.cn/MIGUM2.0/v1.0/content/search_all.do?ua=Android_migu&version=5.0.1&text=$q&pageNo=${page.coerceAtLeast(1)}&pageSize=${limit.coerceIn(1, 30)}&searchSwitch=$sw"
         val arr = JSONObject(HttpClientFactory.getString(url, headers = headers()))
             .optJSONObject("songResultData")?.optJSONArray("result") ?: return emptyList()
         val songs = mutableListOf<Song>()
         arr.forEachObject { item ->
             convertSongItem(item)?.let { songs.add(it) }
         }
-        return songs
+        return songs.distinctBy { it.id.substringBefore('|') }.take(limit.coerceIn(1, 30))
     }
 
     override fun searchPlaylists(keyword: String, limit: Int, page: Int): List<Playlist> {
@@ -189,33 +189,79 @@ class MiguProvider(initialCookie: String = "") : MusicProvider {
     }
 
     override fun getLyrics(song: Song): ParsedLyrics {
-        val contentId = song.extra["content_id"]?.ifBlank { null } ?: song.id.substringBefore('|')
-        if (contentId.isBlank()) return ParsedLyrics()
+        val contentId = detailContentId(song.extra["content_id"].orEmpty()) ?: detailContentId(song.id)
+            ?: return ParsedLyrics()
         val info = JSONObject(
             HttpClientFactory.getString(
-                "http://c.musicapp.migu.cn/MIGUM2.0/v1.0/content/resourceinfo.do?resourceId=$contentId&resourceType=2",
+                "https://c.musicapp.migu.cn/MIGUM2.0/v1.0/content/resourceinfo.do?resourceId=$contentId&resourceType=2",
                 headers = headers(),
             )
         )
-        val res = info.optJSONArray("resource")?.optJSONObject(0) ?: return ParsedLyrics()
-        val lrcUrl = res.firstStr("lrcUrl", "lyricUrl").ensureHttps()
-        if (lrcUrl.isEmpty()) return ParsedLyrics()
-        val lrc = HttpClientFactory.getString(
-            lrcUrl,
-            headers = mapOf("User-Agent" to HttpClientFactory.UA_CHROME, "Referer" to "https://y.migu.cn/"),
-        )
-        return LyricParser.parseAuto(lrc)
+        return readMiguLyrics(contentId, info) { url ->
+            HttpClientFactory.getString(
+                url,
+                headers = mapOf("User-Agent" to HttpClientFactory.UA_CHROME, "Referer" to "https://y.migu.cn/"),
+            )
+        }
+    }
+
+    internal fun readMiguLyrics(contentId: String, info: JSONObject, load: (String) -> String): ParsedLyrics {
+        val resources = info.optJSONArray("resource") ?: return ParsedLyrics()
+        val rows = (0 until resources.length()).mapNotNull { resources.optJSONObject(it) }
+        val tried = mutableSetOf<String>()
+        var fallback = ParsedLyrics()
+        for (row in rows) {
+            val id = row.firstStr("contentId", "resourceId", "songId", "id")
+            // Only a single-resource response can be unambiguous without a returned ID.
+            if (id != contentId && !(id.isBlank() && rows.size == 1)) continue
+
+            fun withCaptions(main: ParsedLyrics): ParsedLyrics {
+                val translation = LyricParser.parseAuto(row.firstStr("translatedLyric", "transLyric", "tlyric"))
+                val romaji = LyricParser.parseAuto(row.firstStr("romaji", "romaLyric", "romalrc"))
+                return LyricParser.mergeTracks(main.lines, translation.lines, romaji.lines)
+            }
+
+            // Prefer word timing. An empty/broken TRC must not hide an ordinary LRC.
+            for (key in listOf("trc", "trcUrl", "lrc", "lyric", "lrcUrl", "lyricUrl")) {
+                val value = (row.opt(key) as? String)?.trim() ?: continue
+                if (value.isBlank()) continue
+                val raw = if (key.endsWith("Url")) {
+                    val url = value.ensureHttps()
+                    if (!url.startsWith("https://") || tried.size >= 3 || !tried.add(url)) continue
+                    if (Thread.currentThread().isInterrupted) return fallback
+                    try { load(url) } catch (_: Exception) { continue }
+                } else value
+                val parsed = LyricParser.parseMusic(raw)
+                if (parsed.isEmpty) continue
+                if (parsed.isTimed) return withCaptions(parsed)
+                if (fallback.isEmpty) fallback = parsed
+            }
+        }
+        return fallback
+    }
+
+    // Search rows encode the resource type and quality alongside the public content ID.
+    internal fun detailContentId(songId: String): String? = songId.substringBefore('|')
+        .takeIf { it.matches(Regex("[0-9]{1,24}")) }
+
+    internal fun readSongDetail(contentId: String, info: JSONObject): Song? {
+        val resources = info.optJSONArray("resource") ?: return null
+        for (i in 0 until resources.length()) {
+            val entry = resources.optJSONObject(i) ?: continue
+            if (entry.firstStr("contentId", "songId", "id") == contentId) return convertSongItem(entry)
+        }
+        return null
     }
 
     override fun getSongById(songId: String): Song? {
+        val contentId = detailContentId(songId) ?: return null
         val info = JSONObject(
             HttpClientFactory.getString(
-                "http://c.musicapp.migu.cn/MIGUM2.0/v1.0/content/resourceinfo.do?resourceId=$songId&resourceType=2",
+                "https://c.musicapp.migu.cn/MIGUM2.0/v1.0/content/resourceinfo.do?resourceId=$contentId&resourceType=2",
                 headers = headers(),
             )
         )
-        val res = info.optJSONArray("resource")?.optJSONObject(0) ?: return null
-        return convertSongItem(res)
+        return readSongDetail(contentId, info)
     }
 
     override fun getPlaylistDetail(playlistId: String): Pair<Playlist, List<Song>>? {

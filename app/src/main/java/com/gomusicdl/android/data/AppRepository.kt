@@ -10,6 +10,7 @@ import com.gomusicdl.android.model.DownloadTask
 import com.gomusicdl.android.model.EqPreset
 import com.gomusicdl.android.model.ListeningStats
 import com.gomusicdl.android.model.LocalCollection
+import com.gomusicdl.android.model.LyricHighlightMode
 import com.gomusicdl.android.model.LyricOverride
 import com.gomusicdl.android.model.LyricSecondaryMode
 import com.gomusicdl.android.model.MusicSource
@@ -21,6 +22,8 @@ import com.gomusicdl.android.model.Song
 import com.gomusicdl.android.model.SplashCoverMode
 import com.gomusicdl.android.model.SurroundPreset
 import com.gomusicdl.android.model.ThemeMode
+import com.gomusicdl.android.model.WaveformMode
+import com.gomusicdl.android.model.WaveformStyle
 import com.gomusicdl.android.model.WebDavConfig
 import com.gomusicdl.android.player.DesktopLyricsCycle
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -37,6 +40,7 @@ class AppRepository(private val context: Context) {
     private val prefs = context.getSharedPreferences("go_music_dl_prefs", Context.MODE_PRIVATE)
     private val legacyCookiePrefs = context.getSharedPreferences("go_music_dl_cookies", Context.MODE_PRIVATE)
     private val legacyDataDir: File by lazy { File(context.filesDir, "library") }
+    internal val importedLyrics by lazy { ImportedLyricStore(File(context.noBackupFilesDir, "imported_lyrics")) }
 
     // Hardware-backed AndroidKeyStore AES-256-GCM vault (auto-migrates & scrubs legacy plaintext secrets)
     private val credentialVault = CredentialVault(
@@ -134,7 +138,7 @@ class AppRepository(private val context: Context) {
 
     private fun normalizeSettingsRelations(updated: AppSettings): AppSettings {
         return updated.copy(
-            audioCacheMaxMb = updated.audioCacheMaxMb.coerceIn(128, 4096),
+            audioCacheMaxMb = AppSettings.normalizeCacheLimitMb(updated.audioCacheMaxMb),
             bassBoostStrength = updated.bassBoostStrength.coerceIn(0, 1000),
             crossfadeDurationSec = updated.crossfadeDurationSec.coerceIn(0, 10),
             eqBandLevelsMb = updated.normalizedEqBands,
@@ -183,6 +187,17 @@ class AppRepository(private val context: Context) {
             ?.takeIf { it.size == 5 }
             ?: eqPreset.bandLevelsMb
 
+        val savedStyle = prefs.getString("waveform_style", null)
+        val savedMode = prefs.getString("waveform_mode", null)
+        val waveformStyle = WaveformStyle.fromPreferences(savedStyle, savedMode)
+        val waveformMode = WaveformMode.fromId(savedMode)
+        if (savedMode == null && savedStyle != null) {
+            prefs.edit()
+                .putString("waveform_style", waveformStyle.id)
+                .putString("waveform_mode", waveformMode.id)
+                .apply()
+        }
+
         // Sensitive secrets are loaded exclusively from AndroidKeyStore AES-256-GCM CredentialVault
         val encryptedWebDavPass = credentialVault.getSecret(CredentialVault.KEY_WEBDAV_PASSWORD)
         val encryptedSodaToken = credentialVault.getSecret(CredentialVault.KEY_SODA_SIGNER_TOKEN)
@@ -194,7 +209,9 @@ class AppRepository(private val context: Context) {
             wifiPlayQuality = AudioQuality.normalize(prefs.getString("wifi_play_quality", "auto")),
             cellularPlayQuality = AudioQuality.normalize(prefs.getString("cellular_play_quality", "standard")),
             wifiOnlyDownload = prefs.getBoolean("wifi_only_download", false),
-            audioCacheMaxMb = prefs.getInt("audio_cache_max_mb", 256).coerceIn(128, 4096),
+            audioCacheMaxMb = AppSettings.normalizeCacheLimitMb(
+                prefs.getInt("audio_cache_max_mb", AppSettings.DEFAULT_CACHE_LIMIT_MB)
+            ),
             filenameTemplate = prefs.getString("filename_template", "{artist} - {name}") ?: "{artist} - {name}",
             exportLyricsLrc = prefs.getBoolean("export_lyrics_lrc", true),
             embedMetadata = prefs.getBoolean("embed_metadata", true),
@@ -208,7 +225,11 @@ class AppRepository(private val context: Context) {
             filterShortTracks = prefs.getBoolean("filter_short_tracks", false),
             maxConcurrentDownloads = prefs.getInt("max_concurrent_downloads", 3).coerceIn(1, 5),
             lyricFontSizeSp = prefs.getInt("lyric_font_size", 18).coerceIn(14, 28),
+            lyricHighlightMode = LyricHighlightMode.fromValue(prefs.getString("lyric_highlight_mode", null)),
             lyricSecondaryMode = LyricSecondaryMode.fromValue(prefs.getString("lyric_secondary_mode", "translation")),
+            waveformStyle = waveformStyle,
+            waveformMode = waveformMode,
+            waveformEnabled = prefs.getBoolean("waveform_enabled", true),
             desktopLyricsEnabled = lyricsEnabled,
             desktopLyricsLocked = lyricsLocked,
             desktopLyricsCloseOnNextTap = lyricsCloseNext,
@@ -273,7 +294,11 @@ class AppRepository(private val context: Context) {
             .putBoolean("filter_short_tracks", s.filterShortTracks)
             .putInt("max_concurrent_downloads", s.maxConcurrentDownloads)
             .putInt("lyric_font_size", s.lyricFontSizeSp)
+            .putString("lyric_highlight_mode", s.lyricHighlightMode.value)
             .putString("lyric_secondary_mode", s.lyricSecondaryMode.value)
+            .putString("waveform_style", s.waveformStyle.id)
+            .putString("waveform_mode", s.waveformMode.id)
+            .putBoolean("waveform_enabled", s.waveformEnabled)
             .putBoolean("desktop_lyrics_enabled", s.desktopLyricsEnabled)
             .putBoolean("desktop_lyrics_locked", s.desktopLyricsLocked)
             .putBoolean("desktop_lyrics_close_next", s.desktopLyricsCloseOnNextTap)
@@ -311,8 +336,10 @@ class AppRepository(private val context: Context) {
             .apply()
     }
 
+    @Synchronized
     fun setCookie(sourceId: String, cookie: String) {
         val cleaned = cookie.trim()
+        val changed = cleaned != _cookies.value[sourceId].orEmpty()
         if (cleaned.isEmpty()) {
             _cookies.value = _cookies.value - sourceId
         } else {
@@ -320,6 +347,9 @@ class AppRepository(private val context: Context) {
         }
         enqueueWrite("setCookie") {
             credentialVault.setCookie(sourceId, cleaned)
+        }
+        if (changed && sourceId in _listeningStats.value.platforms) {
+            replaceListeningStats(_listeningStats.value.withoutRemoteAccount(sourceId))
         }
     }
 
@@ -381,11 +411,13 @@ class AppRepository(private val context: Context) {
         return _favorites.value.any { it.uniqueKey == song.uniqueKey }
     }
 
+    @Synchronized
     fun recordPlayed(song: Song) {
-        val next = (listOf(song) + _recentPlayed.value.filterNot { it.uniqueKey == song.uniqueKey }).take(100)
+        val played = song.withPlayedAt(System.currentTimeMillis())
+        val next = (listOf(played) + _recentPlayed.value.filterNot { it.uniqueKey == song.uniqueKey }).take(100)
         _recentPlayed.value = next
         enqueueWrite("recordPlayed") {
-            database.prependSongs(LibraryDatabase.LIST_RECENT, listOf(song), maxCap = 100)
+            database.prependSongs(LibraryDatabase.LIST_RECENT, listOf(played), maxCap = 100)
         }
     }
 
@@ -765,6 +797,12 @@ class AppRepository(private val context: Context) {
         }
     }
 
+    @Synchronized
+    fun mergeRecentPlayed(incoming: List<Song>) {
+        replaceRecentPlayed(mergePlaybackHistory(_recentPlayed.value, incoming))
+    }
+
+    @Synchronized
     fun replaceRecentPlayed(songs: List<Song>) {
         val capped = songs.take(100)
         _recentPlayed.value = capped
@@ -1087,7 +1125,11 @@ class AppRepository(private val context: Context) {
             put("filterShortTracks", s.filterShortTracks)
             put("maxConcurrentDownloads", s.maxConcurrentDownloads)
             put("lyricFontSizeSp", s.lyricFontSizeSp)
+            put("lyricHighlightMode", s.lyricHighlightMode.value)
             put("lyricSecondaryMode", s.lyricSecondaryMode.value)
+            put("waveformStyle", s.waveformStyle.id)
+            put("waveformMode", s.waveformMode.id)
+            put("waveformEnabled", s.waveformEnabled)
             put("desktopLyricsFontSizeSp", s.desktopLyricsFontSizeSp)
             put("desktopLyricsColor", s.desktopLyricsColor)
             put("desktopLyricsShowTranslation", s.desktopLyricsShowTranslation)
@@ -1162,7 +1204,9 @@ class AppRepository(private val context: Context) {
                 wifiPlayQuality = if (obj.has("wifiPlayQuality")) AudioQuality.normalize(obj.optString("wifiPlayQuality")) else fallback.wifiPlayQuality,
                 cellularPlayQuality = if (obj.has("cellularPlayQuality")) AudioQuality.normalize(obj.optString("cellularPlayQuality")) else fallback.cellularPlayQuality,
                 wifiOnlyDownload = obj.optBoolean("wifiOnlyDownload", fallback.wifiOnlyDownload),
-                audioCacheMaxMb = obj.optInt("audioCacheMaxMb", fallback.audioCacheMaxMb).coerceIn(128, 4096),
+                audioCacheMaxMb = AppSettings.normalizeCacheLimitMb(
+                    obj.optInt("audioCacheMaxMb", fallback.audioCacheMaxMb)
+                ),
                 filenameTemplate = obj.optString("filenameTemplate", fallback.filenameTemplate).ifBlank { fallback.filenameTemplate },
                 exportLyricsLrc = obj.optBoolean("exportLyricsLrc", fallback.exportLyricsLrc),
                 embedMetadata = obj.optBoolean("embedMetadata", fallback.embedMetadata),
@@ -1175,7 +1219,13 @@ class AppRepository(private val context: Context) {
                 filterShortTracks = obj.optBoolean("filterShortTracks", fallback.filterShortTracks),
                 maxConcurrentDownloads = obj.optInt("maxConcurrentDownloads", fallback.maxConcurrentDownloads).coerceIn(1, 5),
                 lyricFontSizeSp = obj.optInt("lyricFontSizeSp", fallback.lyricFontSizeSp).coerceIn(14, 28),
+                lyricHighlightMode = if (obj.has("lyricHighlightMode")) {
+                    LyricHighlightMode.fromValue(obj.optString("lyricHighlightMode"))
+                } else fallback.lyricHighlightMode,
                 lyricSecondaryMode = if (obj.has("lyricSecondaryMode")) LyricSecondaryMode.fromValue(obj.optString("lyricSecondaryMode")) else fallback.lyricSecondaryMode,
+                waveformStyle = if (obj.has("waveformStyle")) WaveformStyle.fromId(obj.optString("waveformStyle")) else fallback.waveformStyle,
+                waveformMode = if (obj.has("waveformMode")) WaveformMode.fromId(obj.optString("waveformMode")) else fallback.waveformMode,
+                waveformEnabled = obj.optBoolean("waveformEnabled", fallback.waveformEnabled),
                 desktopLyricsFontSizeSp = obj.optInt("desktopLyricsFontSizeSp", fallback.desktopLyricsFontSizeSp).coerceIn(14, 32),
                 desktopLyricsColor = obj.optLong("desktopLyricsColor", fallback.desktopLyricsColor),
                 desktopLyricsShowTranslation = obj.optBoolean("desktopLyricsShowTranslation", fallback.desktopLyricsShowTranslation),

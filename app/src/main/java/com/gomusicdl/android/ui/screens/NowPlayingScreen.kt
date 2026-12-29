@@ -11,6 +11,8 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.collectIsDraggedAsState
@@ -53,6 +55,8 @@ import androidx.compose.material.icons.filled.DragHandle
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.FavoriteBorder
 import androidx.compose.material.icons.filled.GraphicEq
+import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.MoreHoriz
@@ -123,6 +127,8 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.changedToUp
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalConfiguration
@@ -131,21 +137,28 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
 import coil.compose.AsyncImage
 import com.gomusicdl.android.model.AppSettings
+import com.gomusicdl.android.model.WaveformMode
 import com.gomusicdl.android.model.AudioQuality
+import com.gomusicdl.android.model.LyricHighlightMode
 import com.gomusicdl.android.model.LyricLine
 import com.gomusicdl.android.model.LyricSecondaryMode
 import com.gomusicdl.android.model.MusicSource
@@ -159,6 +172,8 @@ import com.gomusicdl.android.ui.AppViewModel
 import com.gomusicdl.android.ui.components.CoverArt
 import com.gomusicdl.android.ui.components.LyricsToolsBottomSheet
 import com.gomusicdl.android.ui.components.PaceMark
+import com.gomusicdl.android.ui.components.PlaybackWaveformView
+import com.gomusicdl.android.ui.components.WaveformStyleButton
 import com.gomusicdl.android.ui.components.SourcePill
 import com.gomusicdl.android.ui.components.SurroundHighlightCard
 import com.gomusicdl.android.ui.components.TagPill
@@ -509,7 +524,11 @@ fun NowPlayingFullScreen(
                     IconButton(onClick = onClose) {
                         Icon(Icons.Default.KeyboardArrowDown, contentDescription = "返回发现页", modifier = Modifier.size(30.dp))
                     }
-                    Column(Modifier.weight(1f).padding(end = 6.dp)) {
+                    Column(
+                        Modifier.weight(1f)
+                            .clickable(role = Role.Button, onClickLabel = "查看单曲详情") { vm.openSongDetails(song) }
+                            .padding(end = 6.dp),
+                    ) {
                         Text(
                             song.name, style = if (workout) MaterialTheme.typography.titleLarge else MaterialTheme.typography.titleMedium,
                             maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.semantics { heading() },
@@ -632,27 +651,38 @@ private fun PlayerStage(
     val colors = MaterialTheme.colorScheme
     val isPodcast = song.source == MusicSource.PODCAST.id
     val isUntimedNotes = !state.lyrics.isEmpty && !state.lyrics.isTimed
+    val untimedLabel = if (isPodcast) "节目导读" else "纯文本歌词"
     val hasTranslation = remember(state.lyrics) { state.lyrics.lines.any { it.translation.isNotBlank() } }
     val hasRomaji = remember(state.lyrics) { state.lyrics.lines.any { it.romaji.isNotBlank() } }
-    val hasWords = remember(state.lyrics) { state.lyrics.lines.any { it.words.isNotEmpty() } }
     val effectiveSecondaryMode = remember(settings.lyricSecondaryMode, hasTranslation, hasRomaji) {
         resolveEffectiveSecondaryMode(settings.lyricSecondaryMode, hasTranslation, hasRomaji)
     }
     val activeIdx = state.lyrics.activeLineIndex(state.effectiveLyricPositionMs)
+    val displayIdx = activeIdx.coerceAtLeast(0)
+    val displayLine = if (state.lyrics.isTimed) state.lyrics.lines.getOrNull(displayIdx) else null
+    var expandedWaveform by rememberSaveable { mutableStateOf(false) }
+    fun returnToCover() {
+        expandedWaveform = false
+        onToggleView()
+    }
+    val toolScroll = rememberScrollState()
+    LaunchedEffect(lyricsVisible) {
+        if (lyricsVisible) toolScroll.scrollTo(0)
+    }
     Column(modifier, horizontalAlignment = Alignment.CenterHorizontally) {
         Row(
-            modifier = Modifier.horizontalScroll(rememberScrollState()),
+            modifier = Modifier.horizontalScroll(toolScroll),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             FilterChip(
                 selected = lyricsVisible,
-                onClick = onToggleView,
+                onClick = { if (lyricsVisible) returnToCover() else onToggleView() },
                 label = {
                     Text(
                         when {
                             lyricsVisible -> "返回封面"
-                            isUntimedNotes -> "节目导读"
+                            isUntimedNotes -> untimedLabel
                             isPodcast -> "同步字幕"
                             else -> "全屏歌词"
                         }
@@ -660,6 +690,15 @@ private fun PlayerStage(
                 },
                 shape = CircleShape,
             )
+            if (lyricsVisible && displayLine != null) {
+                LyricHighlightMenu(settings.lyricHighlightMode, displayLine) { mode ->
+                    vm.updateSettings { it.copy(lyricHighlightMode = mode) }
+                }
+            }
+            WaveformStyleButton(settings) { style, mode, enabled ->
+                if (!enabled) expandedWaveform = false
+                vm.updateSettings { it.copy(waveformStyle = style, waveformMode = mode, waveformEnabled = enabled) }
+            }
             if (hasTranslation || hasRomaji) {
                 FilterChip(
                     selected = effectiveSecondaryMode != LyricSecondaryMode.OFF,
@@ -678,11 +717,24 @@ private fun PlayerStage(
                 label = { Text("调词") },
                 shape = CircleShape,
             )
+            val selected = state.selectedSourceSong
+            val actual = state.actualSong
+            if (selected != null) {
+                TagPill("手选 ${selected.sourceEnum().shortName}", colors.primary)
+                TextButton(
+                    onClick = { vm.playerController.playSelectedSource(song, song) },
+                    contentPadding = PaddingValues(horizontal = 6.dp),
+                ) {
+                    Text(if (song.isLocal) "恢复本地播放" else "恢复自动选源", maxLines = 1)
+                }
+            } else if (!state.isPlayingOfflineLocal && actual != null && actual.source != song.source) {
+                TagPill("实播 ${actual.sourceEnum().shortName}", colors.primary)
+            }
             SourcePill(song.source)
-            if (state.isPlayingOfflineLocal && !song.isLocal) TagPill("离线", colors.positive)
-            if (isPodcast && !state.lyrics.isEmpty && state.lyrics.isTimed) TagPill("逐句字幕", colors.positive)
+            if (state.isPlayingOfflineLocal && (!song.isLocal || selected != null)) TagPill("本地播放", colors.positive)
+            if (isPodcast && displayLine != null) TagPill("同步字幕", colors.positive)
             if (isPodcast && isUntimedNotes) TagPill("导读", colors.onSurfaceVariant)
-            if (hasWords) TagPill("逐字", colors.secondary)
+            if (!lyricsVisible && displayLine != null) TagPill(settings.lyricHighlightMode.statusLabel(displayLine), colors.secondary)
         }
         val notice = state.errorMessage.ifEmpty { state.statusNotice.ifEmpty { state.heartNotice } }
         if (notice.isNotEmpty()) {
@@ -695,7 +747,7 @@ private fun PlayerStage(
         if (lyricsVisible) {
             Surface(
                 shape = MaterialTheme.shapes.extraLarge, color = colors.surface.copy(alpha = .94f),
-                modifier = Modifier.fillMaxSize().padding(vertical = 4.dp),
+                modifier = Modifier.fillMaxSize().lyricTap(::returnToCover).padding(vertical = 4.dp),
             ) {
                 if (state.lyrics.isEmpty) {
                     Column(
@@ -704,14 +756,18 @@ private fun PlayerStage(
                         verticalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterVertically),
                     ) {
                         if (state.isLoadingLyrics) {
-                            CircularProgressIndicator(modifier = Modifier.size(26.dp), strokeWidth = 2.5.dp)
+                            CircularProgressIndicator(modifier = Modifier.size(26.dp).lyricTap({}), strokeWidth = 2.5.dp)
                             Text(
                                 if (isPodcast) "正在加载英文原文与中文翻译…" else "正在加载歌词…",
+                                modifier = Modifier.lyricTap({}),
                                 color = colors.onSurfaceVariant,
                             )
                         } else {
-                            Text(if (isPodcast) "暂无本集英文字幕" else "暂无歌词", color = colors.onSurfaceVariant)
+                            Text(if (isPodcast) "暂无本集英文字幕" else "暂未匹配到歌词", modifier = Modifier.lyricTap({}), color = colors.onSurfaceVariant)
                             if (!isPodcast) {
+                                TextButton(onClick = { vm.playerController.reloadImportedLyrics(song.uniqueKey) }) {
+                                    Text("重新加载歌词")
+                                }
                                 OutlinedButton(onClick = onTools) { Text("手动搜词匹配") }
                             }
                         }
@@ -726,7 +782,7 @@ private fun PlayerStage(
             Column(
                 modifier = Modifier.fillMaxSize().clickable(
                     role = Role.Button,
-                    onClickLabel = if (isUntimedNotes) "查看节目导读" else "查看同步歌词",
+                    onClickLabel = if (isUntimedNotes) "查看$untimedLabel" else "查看同步歌词",
                     onClick = onToggleView,
                 ),
                 horizontalAlignment = Alignment.CenterHorizontally,
@@ -735,24 +791,48 @@ private fun PlayerStage(
                     targetValue = if (state.isPlaying) 1f else .94f,
                     animationSpec = spring(stiffness = Spring.StiffnessLow), label = "cover_scale",
                 )
-                Box(Modifier.weight(1f).fillMaxWidth(.85f).padding(vertical = 10.dp), contentAlignment = Alignment.Center) {
-                    CoverArt(
-                        url = song.cover,
-                        modifier = Modifier.widthIn(max = 420.dp).aspectRatio(1f)
-                            .scale(scale)
-                            .shadow(
-                                elevation = if (state.isPlaying) 18.dp else 6.dp,
-                                shape = RoundedCornerShape(28.dp), ambientColor = coverColor, spotColor = coverColor,
-                            ),
-                        cornerRadius = 28,
-                    )
+                BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
+                    val expanded = settings.waveformEnabled && expandedWaveform
+                    val stripHeight = if (settings.waveformMode == WaveformMode.RIPPLE) {
+                        (maxHeight * .42f).coerceIn(62.dp, 148.dp)
+                    } else (maxHeight * .22f).coerceIn(40.dp, 82.dp)
+                    Column(Modifier.fillMaxSize(), horizontalAlignment = Alignment.CenterHorizontally) {
+                        if (!expanded) {
+                            Box(Modifier.weight(1f).fillMaxWidth(.85f).padding(vertical = 10.dp), contentAlignment = Alignment.Center) {
+                                CoverArt(
+                                    url = song.cover,
+                                    modifier = Modifier.widthIn(max = 420.dp).aspectRatio(1f)
+                                        .scale(scale)
+                                        .shadow(
+                                            elevation = if (state.isPlaying) 18.dp else 6.dp,
+                                            shape = RoundedCornerShape(28.dp), ambientColor = coverColor, spotColor = coverColor,
+                                        ),
+                                    cornerRadius = 28,
+                                )
+                            }
+                        }
+                        if (settings.waveformEnabled) {
+                            PlaybackWaveformView(
+                                style = settings.waveformStyle,
+                                mode = settings.waveformMode,
+                                trackKey = (state.actualSong ?: song).uniqueKey,
+                                playing = state.isPlaying,
+                                positionMs = state.positionMs,
+                                expanded = expanded,
+                                onToggle = { expandedWaveform = !expanded },
+                                modifier = Modifier.fillMaxWidth().then(
+                                    if (expanded) Modifier.weight(1f) else Modifier.height(stripHeight)
+                                ),
+                            )
+                        }
+                    }
                 }
                 if (isUntimedNotes) {
                     Text(
                         text = if (state.isLoadingLyrics) {
-                            "节目导读 · 正在补充中文译文，轻触封面查看"
+                            "$untimedLabel · 正在补充中文译文，轻触封面查看"
                         } else {
-                            "本源未提供逐句时间轴字幕 · 轻触封面查看节目导读"
+                            "暂无时间轴 · 轻触封面查看$untimedLabel"
                         },
                         style = MaterialTheme.typography.bodySmall,
                         color = colors.onSurfaceVariant,
@@ -761,13 +841,13 @@ private fun PlayerStage(
                         overflow = TextOverflow.Ellipsis,
                     )
                 } else {
-                    val displayIdx = if (activeIdx >= 0) activeIdx else 0
-                    val line = state.lyrics.lines.getOrNull(displayIdx)
+                    val line = displayLine
                     if (line == null) {
                         Text(
                             text = when {
                                 state.isLoadingLyrics && isPodcast -> "正在加载官方逐句字幕与中文翻译…"
                                 state.isLoadingLyrics -> "正在加载同步歌词…"
+                                expandedWaveform && settings.waveformEnabled -> "轻触音纹返回封面"
                                 isPodcast -> "本集暂无逐句时间轴字幕"
                                 else -> "轻触封面查看同步歌词"
                             },
@@ -777,6 +857,7 @@ private fun PlayerStage(
                     } else {
                         KaraokeLyricLine(
                             line, state.effectiveLyricPositionMs, true, settings.lyricFontSizeSp,
+                            highlightMode = settings.lyricHighlightMode,
                             activeColor = colors.primary, inactiveColor = colors.onSurfaceVariant, maxLines = 2,
                         )
                         val secondary = when (effectiveSecondaryMode) {
@@ -820,6 +901,32 @@ private fun PlayerStage(
 }
 
 @Composable
+private fun LyricHighlightMenu(mode: LyricHighlightMode, line: LyricLine, onSelect: (LyricHighlightMode) -> Unit) {
+    var expanded by remember { mutableStateOf(false) }
+    Box {
+        FilterChip(
+            selected = mode != LyricHighlightMode.AUTO,
+            onClick = { expanded = true },
+            label = { Text(mode.statusLabel(line)) },
+            trailingIcon = { Icon(Icons.Default.KeyboardArrowDown, "选择歌词高亮方式", Modifier.size(16.dp)) },
+            shape = CircleShape,
+        )
+        DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+            LyricHighlightMode.entries.forEach { option ->
+                DropdownMenuItem(
+                    text = { Text(option.label) },
+                    trailingIcon = { if (option == mode) Icon(Icons.Default.Check, "已选中") },
+                    onClick = {
+                        expanded = false
+                        onSelect(option)
+                    },
+                )
+            }
+        }
+    }
+}
+
+@Composable
 private fun UntimedShowNotesView(
     state: PlaybackUiState,
     settings: AppSettings,
@@ -837,10 +944,16 @@ private fun UntimedShowNotesView(
             Surface(
                 color = colors.secondaryContainer.copy(alpha = 0.65f),
                 shape = MaterialTheme.shapes.medium,
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier.fillMaxWidth().lyricTap({}),
             ) {
                 Text(
-                    text = "节目导读 · 该播客源未提供逐句时间轴字幕，仅作静态阅读参考（推荐收听 TED Talks Daily 或「原生逐句字幕」分类体验毫秒级双语同步）",
+                    text = if (state.currentSong?.source == MusicSource.PODCAST.id) {
+                        "节目导读 · 该播客源未提供逐句时间轴字幕，仅作静态阅读参考（推荐收听 TED Talks Daily 或「原生逐句字幕」分类体验毫秒级双语同步）"
+                    } else if (state.resolvedStream?.isPreview == true) {
+                        "试听片段 · 暂无对应时间轴，可上下滑动查看歌词"
+                    } else {
+                        "纯文本歌词 · 暂无时间轴，可上下滑动查看"
+                    },
                     style = MaterialTheme.typography.labelMedium,
                     color = colors.onSecondaryContainer,
                     modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
@@ -852,15 +965,31 @@ private fun UntimedShowNotesView(
                 modifier = Modifier.fillMaxWidth(),
                 verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
-                Text(
-                    text = line.text,
+                LyricText(
+                    text = AnnotatedString(line.text),
+                    textAlign = TextAlign.Start,
+                    onTap = {},
                     fontSize = (settings.lyricFontSizeSp - 1).coerceAtLeast(14).sp,
                     lineHeight = ((settings.lyricFontSizeSp - 1).coerceAtLeast(14) * 1.45f).sp,
                     color = colors.onSurface,
                 )
+                val showReading = effectiveSecondaryMode == LyricSecondaryMode.ROMAJI ||
+                    effectiveSecondaryMode == LyricSecondaryMode.BOTH
+                if (showReading && line.romaji.isNotBlank()) {
+                    LyricText(
+                        text = AnnotatedString(line.romaji),
+                        textAlign = TextAlign.Start,
+                        onTap = {},
+                        fontSize = (settings.lyricFontSizeSp - 3).coerceAtLeast(13).sp,
+                        lineHeight = ((settings.lyricFontSizeSp - 3).coerceAtLeast(13) * 1.42f).sp,
+                        color = colors.onSurfaceVariant,
+                    )
+                }
                 if (showTrans && line.translation.isNotBlank()) {
-                    Text(
-                        text = line.translation,
+                    LyricText(
+                        text = AnnotatedString(line.translation),
+                        textAlign = TextAlign.Start,
+                        onTap = {},
                         fontSize = (settings.lyricFontSizeSp - 3).coerceAtLeast(13).sp,
                         lineHeight = ((settings.lyricFontSizeSp - 3).coerceAtLeast(13) * 1.42f).sp,
                         color = colors.onSurfaceVariant,
@@ -952,7 +1081,13 @@ private fun SyncedLyrics(
                             preview -> colors.secondaryContainer
                             else -> Color.Transparent
                         })
-                        .clickable(role = Role.Button, onClickLabel = "从此句播放") { seekLine(line) }
+                        .semantics(mergeDescendants = true) {
+                            role = Role.Button
+                            onClick("从此句播放") {
+                                seekLine(line)
+                                true
+                            }
+                        }
                         .heightIn(min = 48.dp)
                         .padding(horizontal = 12.dp, vertical = 10.dp)
                         .scale(lineScale),
@@ -962,8 +1097,10 @@ private fun SyncedLyrics(
                         positionMs = if (active) state.effectiveLyricPositionMs else 0L,
                         isActive = active,
                         fontSizeSp = if (active) settings.lyricFontSizeSp + 2 else settings.lyricFontSizeSp,
+                        highlightMode = settings.lyricHighlightMode,
                         activeColor = colors.primary,
                         inactiveColor = colors.onSurfaceVariant,
+                        onSeek = { seekLine(line) },
                     )
                     SecondaryLyricLines(
                         line = line,
@@ -971,10 +1108,12 @@ private fun SyncedLyrics(
                         fontSizeSp = (settings.lyricFontSizeSp - 4).coerceAtLeast(12),
                         isActive = active,
                         compactMaxLines = Int.MAX_VALUE,
+                        onSeek = { seekLine(line) },
                     )
                 }
             }
-            item { Spacer(Modifier.height(height * .6f)) }
+            // Only free browsing needs enough space to drag the last line to the seek marker.
+            item { Spacer(Modifier.height(height * if (lyricFollowState.isUserBrowsing) .6f else .12f)) }
         }
         val previewLine = if (lyricFollowState.isUserBrowsing) centeredLyricIdx?.let(state.lyrics.lines::getOrNull) else null
         androidx.compose.animation.AnimatedVisibility(
@@ -1030,9 +1169,13 @@ private fun PlaybackDeck(
     val player = vm.playerController
     val colors = MaterialTheme.colorScheme
     val normal = colors.onSurfaceVariant
+    val localSource = (state.selectedSourceSong ?: song).isLocal
     val hasEffect = settings.surroundEnabled || settings.eqEnabled || settings.volumeLevelingEnabled
-    val actions = remember(song, hasEffect, state.isSleepTimerActive, state.playbackSpeed, colors, onTimer, onSpeed) {
+    val shareSong = state.actualSong ?: state.selectedSourceSong ?: song
+    val actions = remember(song, shareSong, hasEffect, state.isSleepTimerActive, state.playbackSpeed, colors, onTimer, onSpeed) {
         buildList {
+            add(PlaybackAction("分享音乐", Icons.Default.Share, normal) { vm.openSongShare(shareSong) })
+            add(PlaybackAction("单曲详情", Icons.Default.Info, normal) { vm.openSongDetails(song) })
             if (!song.isLocal) add(PlaybackAction("下载歌曲", Icons.Default.Download, normal) { vm.downloadSong(song) })
             add(PlaybackAction("均衡器与音效", Icons.Default.GraphicEq, if (hasEffect) colors.primary else normal) {
                 vm.setShowEqualizerSheet(true)
@@ -1045,8 +1188,8 @@ private fun PlaybackDeck(
             add(PlaybackAction("收藏到歌单", Icons.AutoMirrored.Filled.PlaylistAdd, normal) { vm.openAddToCollection(song) })
         }
     }
-    val quality = remember(song.isLocal, state.resolvedStream) {
-        if (song.isLocal) "5.1 环绕" else state.resolvedStream?.let { stream ->
+    val quality = remember(localSource, state.resolvedStream) {
+        if (localSource) "5.1 环绕" else state.resolvedStream?.let { stream ->
             when (AudioQuality.inferFromStream(stream.ext, stream.bitrate, stream.isPreview)) {
                 AudioQuality.MASTER -> "母带"
                 AudioQuality.HIRES -> "Hi-Res"
@@ -1090,9 +1233,9 @@ private fun PlaybackDeck(
                     )
                 }
                 TextButton(
-                    onClick = { if (song.isLocal) vm.setShowSurroundSheet(true) else onQuality() },
+                    onClick = { if (localSource) vm.setShowSurroundSheet(true) else onQuality() },
                     modifier = Modifier.widthIn(max = 88.dp).heightIn(min = 48.dp).semantics {
-                        contentDescription = if (song.isLocal) "5.1 沉浸环绕声" else "音质与环绕声"
+                        contentDescription = if (localSource) "5.1 沉浸环绕声" else "音质与环绕声"
                     },
                     contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
                 ) {
@@ -1212,30 +1355,88 @@ private fun PlaybackTimeline(state: PlaybackUiState, player: PlayerController) {
     }
 }
 
-/**
- * Renders word-by-word karaoke sweep when [LyricLine.words] timestamps are present,
- * or smooth highlighted text for standard line-based LRC.
- */
+// Text and buttons receive the Main pass first. Only an unclaimed tap can reach the background.
+@Composable
+private fun Modifier.lyricTap(onTap: () -> Unit, hit: ((Offset) -> Boolean)? = null): Modifier {
+    val action by rememberUpdatedState(onTap)
+    return pointerInput(Unit) {
+        awaitEachGesture {
+            val down = awaitFirstDown(requireUnconsumed = false)
+            if (down.isConsumed || currentEvent.changes.size != 1) return@awaitEachGesture
+            val start = down.position
+            // Ignore expanded minimum touch targets outside the actual text or panel.
+            if (start.x !in 0f..size.width.toFloat() || start.y !in 0f..size.height.toFloat() ||
+                hit?.invoke(start) == false
+            ) return@awaitEachGesture
+            down.consume()
+            while (true) {
+                val change = awaitPointerEvent().changes.singleOrNull() ?: break
+                if (change.isConsumed || change.id != down.id ||
+                    (change.position - start).getDistance() > viewConfiguration.touchSlop ||
+                    change.uptimeMillis - down.uptimeMillis >= viewConfiguration.longPressTimeoutMillis
+                ) break
+                if (change.changedToUp()) {
+                    change.consume()
+                    action()
+                    break
+                }
+                // A LazyColumn can claim the drag after its child receives the move.
+                if (awaitPointerEvent(PointerEventPass.Final).changes.any { it.isConsumed }) break
+            }
+        }
+    }
+}
+
+@Composable
+private fun LyricText(
+    text: AnnotatedString,
+    fontSize: TextUnit,
+    lineHeight: TextUnit,
+    onTap: (() -> Unit)?,
+    color: Color = Color.Unspecified,
+    fontWeight: FontWeight? = null,
+    textAlign: TextAlign = TextAlign.Center,
+    maxLines: Int = Int.MAX_VALUE,
+) {
+    var bounds by remember { mutableStateOf<TextLayoutResult?>(null) }
+    val target = if (onTap == null) Modifier else Modifier.lyricTap(onTap) { point ->
+        val layout = bounds ?: return@lyricTap false
+        val row = layout.getLineForVerticalPosition(point.y)
+        // A short last row of a wrapped verse has its own left and right whitespace.
+        point.x >= layout.getLineLeft(row) && point.x < layout.getLineRight(row) &&
+            point.y >= layout.getLineTop(row) && point.y < layout.getLineBottom(row)
+    }
+    Text(
+        text = text, modifier = target, fontSize = fontSize, lineHeight = lineHeight,
+        color = color, fontWeight = fontWeight, textAlign = textAlign,
+        maxLines = maxLines, overflow = TextOverflow.Ellipsis,
+        onTextLayout = { if (onTap != null) bounds = it },
+    )
+}
+
+/** Only sweep the active line when the selected mode and its own timestamps allow it. */
 @Composable
 private fun KaraokeLyricLine(
     line: LyricLine,
     positionMs: Long,
     isActive: Boolean,
     fontSizeSp: Int,
+    highlightMode: LyricHighlightMode,
     activeColor: Color,
     inactiveColor: Color,
     maxLines: Int = Int.MAX_VALUE,
+    onSeek: (() -> Unit)? = null,
 ) {
-    if (!isActive || line.words.isEmpty()) {
-        Text(
-            text = line.text,
+    if (!isActive || highlightMode.effectiveFor(line) == LyricHighlightMode.LINE) {
+        LyricText(
+            text = AnnotatedString(line.text),
+            onTap = onSeek,
             fontSize = fontSizeSp.sp,
             lineHeight = (fontSizeSp * 1.38f).sp,
             fontWeight = if (isActive) FontWeight.Bold else FontWeight.Normal,
             color = if (isActive) activeColor else inactiveColor,
             textAlign = TextAlign.Center,
             maxLines = maxLines,
-            overflow = TextOverflow.Ellipsis,
         )
         return
     }
@@ -1276,13 +1477,13 @@ private fun KaraokeLyricLine(
         }
     }
 
-    Text(
+    LyricText(
         text = annotated,
+        onTap = onSeek,
         fontSize = fontSizeSp.sp,
         lineHeight = (fontSizeSp * 1.38f).sp,
         textAlign = TextAlign.Center,
         maxLines = maxLines,
-        overflow = TextOverflow.Ellipsis,
     )
 }
 
@@ -1293,31 +1494,32 @@ private fun SecondaryLyricLines(
     fontSizeSp: Int,
     isActive: Boolean,
     compactMaxLines: Int = Int.MAX_VALUE,
+    onSeek: (() -> Unit)? = null,
 ) {
     val showRoma = (mode == LyricSecondaryMode.ROMAJI || mode == LyricSecondaryMode.BOTH) && line.romaji.isNotBlank()
     val showTrans = (mode == LyricSecondaryMode.TRANSLATION || mode == LyricSecondaryMode.BOTH) && line.translation.isNotBlank()
     if (showRoma) {
         Spacer(Modifier.height(2.dp))
-        Text(
-            text = line.romaji,
+        LyricText(
+            text = AnnotatedString(line.romaji),
+            onTap = onSeek,
             fontSize = (fontSizeSp - 1).coerceAtLeast(12).sp,
             lineHeight = (fontSizeSp * 1.35f).sp,
             color = if (isActive) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurfaceVariant,
             textAlign = TextAlign.Center,
             maxLines = compactMaxLines,
-            overflow = TextOverflow.Ellipsis,
         )
     }
     if (showTrans) {
         Spacer(Modifier.height(2.dp))
-        Text(
-            text = line.translation,
+        LyricText(
+            text = AnnotatedString(line.translation),
+            onTap = onSeek,
             fontSize = fontSizeSp.sp,
             lineHeight = (fontSizeSp * 1.38f).sp,
             color = if (isActive) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.onSurfaceVariant,
             textAlign = TextAlign.Center,
             maxLines = compactMaxLines,
-            overflow = TextOverflow.Ellipsis,
         )
     }
 }

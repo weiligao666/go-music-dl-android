@@ -64,9 +64,10 @@ object OfflinePlaybackMatcher {
 
         val dirModes = listOf(settings.downloadDirMode) +
             DownloadDirMode.entries.filter { it != settings.downloadDirMode }
+        val previewUris = DownloadFiles.previewUris(downloadTasks)
         for (mode in dirModes) {
             for (baseName in candidateBaseNames) {
-                val found = findExistingAudioInStorage(context, baseName, mode)
+                val found = findExistingAudioInStorage(context, baseName, mode, previewUris)
                 if (found != null && isUriReadable(context, found.uri)) {
                     val bitrate = estimateBitrateKbps(found.size, song.duration)
                     return found.copy(bitrate = bitrate)
@@ -88,7 +89,7 @@ object OfflinePlaybackMatcher {
         downloadTasks: List<DownloadTask>,
         exactOnly: Boolean,
     ): DownloadTask? {
-        val playable = downloadTasks.filter { it.status.isPlayable && it.savedUri.isNotBlank() }
+        val playable = downloadTasks.filter { it.status.isPlayable && !it.isPreview && it.savedUri.isNotBlank() }
         if (playable.isEmpty()) return null
 
         playable.firstOrNull { it.song.uniqueKey == song.uniqueKey }?.let { return it }
@@ -143,9 +144,10 @@ object OfflinePlaybackMatcher {
         context: Context,
         baseName: String,
         dirMode: DownloadDirMode,
+        previewUris: Set<String> = emptySet(),
     ): LocalAudioMatch? {
         if (baseName.isBlank()) return null
-        val candidateNames = AUDIO_EXTS.map { "$baseName.$it" }
+        val candidateNames = DownloadFiles.fullStems(baseName).flatMap { stem -> AUDIO_EXTS.map { "$stem.$it" } }
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val (collection, relPath) = when (dirMode) {
@@ -169,6 +171,7 @@ object OfflinePlaybackMatcher {
                         val size = c.getLong(2)
                         if (size <= 0L) continue
                         val uri = ContentUris.withAppendedId(collection, id).toString()
+                        if (DownloadFiles.isPreviewUri(uri, previewUris)) continue
                         val ext = name.substringAfterLast('.', "mp3").lowercase(Locale.ROOT)
                         val candidate = LocalAudioMatch(
                             uri = uri,
@@ -193,9 +196,11 @@ object OfflinePlaybackMatcher {
         for (name in candidateNames) {
             val f = File(legacyDir, name)
             if (f.exists() && f.length() > 0L) {
-                val lrc = File(legacyDir, "$baseName.lrc").takeIf { it.exists() }?.absolutePath.orEmpty()
+                val uri = Uri.fromFile(f).toString()
+                if (DownloadFiles.isPreviewUri(uri, previewUris)) continue
+                val lrc = File(legacyDir, "${f.nameWithoutExtension}.lrc").takeIf { it.exists() }?.absolutePath.orEmpty()
                 return LocalAudioMatch(
-                    uri = Uri.fromFile(f).toString(),
+                    uri = uri,
                     path = f.absolutePath,
                     ext = f.extension.lowercase(Locale.ROOT),
                     size = f.length(),

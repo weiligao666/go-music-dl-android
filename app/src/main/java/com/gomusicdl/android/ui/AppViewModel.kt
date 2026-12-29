@@ -41,6 +41,7 @@ import com.gomusicdl.android.data.PinShortcutResult
 import com.gomusicdl.android.data.ReleaseUpdateInfo
 import com.gomusicdl.android.data.RestoreMergeMode
 import com.gomusicdl.android.engine.CryptoUtils
+import com.gomusicdl.android.engine.CollectionRef
 import com.gomusicdl.android.engine.ParsedLinkResult
 import com.gomusicdl.android.player.AudioCacheManager
 import com.gomusicdl.android.player.DesktopLyricsService
@@ -76,6 +77,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -195,6 +198,8 @@ data class MainUiState(
     val showSurroundSheet: Boolean = false,
     val songsForCollectionDialog: List<Song> = emptyList(),
     val songForSwitchSource: Song? = null,
+    val songDetails: Song? = null,
+    val songToShare: Song? = null,
     val alternativeSources: List<Song> = emptyList(),
     val isLoadingAlternatives: Boolean = false,
     val lyricSearchCandidates: List<Song> = emptyList(),
@@ -233,6 +238,8 @@ class AppViewModel(
 
     private var qrPollJob: Job? = null
     private var searchJob: Job? = null
+    private var switchSourceJob: Job? = null
+    private var lyricSearchJob: Job? = null
     private var detailRequestSeq: Long = 0L
     private var discoverLoadedOnce: Boolean = false
     private var podcastPrewarmJob: Job? = null
@@ -259,8 +266,15 @@ class AppViewModel(
         viewModelScope.launch {
             delay(750L)
             scanLocalMusic()
-            refreshCacheSize()
             refreshDiagnosticSummary()
+        }
+        // Apply selections and restored limits in order, keeping potentially large evictions off the UI thread.
+        viewModelScope.launch(Dispatchers.IO) {
+            delay(750L)
+            repository.settings.map { it.audioCacheMaxMb }.distinctUntilChanged().collect { limit ->
+                AudioCacheManager.updateCacheLimitMb(limit)
+                readCacheSize()
+            }
         }
         viewModelScope.launch {
             delay(2_200L)
@@ -466,31 +480,26 @@ class AppViewModel(
     }
 
     fun refreshCacheSize() {
-        viewModelScope.launch(Dispatchers.IO) {
-            val bytes = AudioCacheManager.getCacheSizeBytes(app)
-            _ui.update { it.copy(audioCacheBytes = bytes) }
-        }
+        viewModelScope.launch(Dispatchers.IO) { readCacheSize() }
+    }
+
+    private fun readCacheSize() {
+        val bytes = AudioCacheManager.getCacheSizeBytes(app)
+        _ui.update { it.copy(audioCacheBytes = bytes) }
     }
 
     fun clearAudioCache() {
         viewModelScope.launch(Dispatchers.IO) {
             AudioCacheManager.clearAllCache(app)
-            val bytes = AudioCacheManager.getCacheSizeBytes(app)
-            _ui.update { it.copy(audioCacheBytes = bytes) }
-            showToast("已清理试听磁盘缓存")
+            readCacheSize()
+            showToast("已清理音频缓存")
         }
     }
 
     fun setAudioCacheMaxMb(maxMb: Int) {
-        val clamped = maxMb.coerceIn(128, 4096)
-        repository.updateSettings { it.copy(audioCacheMaxMb = clamped) }
-        viewModelScope.launch(Dispatchers.IO) {
-            AudioCacheManager.updateCacheLimitMb(app, clamped)
-            val bytes = AudioCacheManager.getCacheSizeBytes(app)
-            _ui.update { it.copy(audioCacheBytes = bytes) }
-        }
-        val label = if (clamped >= 1024) "${clamped / 1024} GB" else "$clamped MB"
-        showToast("试听缓存上限已调整为 $label")
+        repository.updateSettings { it.copy(audioCacheMaxMb = maxMb) }
+        val limit = repository.settings.value.audioCacheMaxMb
+        showToast("音频缓存上限已调整为 ${AppSettings.cacheLimitLabel(limit)}")
     }
 
     fun showToast(msg: String) {
@@ -512,6 +521,10 @@ class AppViewModel(
         if (_ui.value.query.isNotBlank() && !aggregator.looksLikeLink(_ui.value.query)) {
             performSearch(_ui.value.query)
         }
+    }
+
+    fun selectAllMusicSources() {
+        repository.updateSettings { it.copy(selectedSearchSources = MusicSource.onlineSources.map { src -> src.id }.toSet()) }
     }
 
     fun toggleSearchSource(sourceId: String) {
@@ -545,7 +558,22 @@ class AppViewModel(
 
         searchJob = viewModelScope.launch {
             if (aggregator.looksLikeLink(text)) {
-                val parsed = aggregator.parseLink(text)
+                CollectionRef.parse(aggregator.firstLink(text))?.let { ref ->
+                    _ui.update { it.copy(isSearching = false) }
+                    openPlaylistOrAlbum(Playlist(
+                        ref.id, ref.source.displayName + if (ref.album) "专辑" else "歌单",
+                        source = ref.source.id, isAlbum = ref.album, link = ref.page().orEmpty(),
+                    ))
+                    return@launch
+                }
+                val parsed = try {
+                    aggregator.parseLink(text)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    _ui.update { it.copy(isSearching = false, searchMessage = "读取链接失败，请检查网络或原平台的分享权限") }
+                    return@launch
+                }
                 when (parsed) {
                     is ParsedLinkResult.SingleSong -> {
                         _ui.update {
@@ -568,6 +596,7 @@ class AppViewModel(
                                     cover = parsed.playlist.cover,
                                     source = parsed.playlist.source,
                                     onlineId = parsed.playlist.id,
+                                    isOnlineAlbum = parsed.playlist.isAlbum,
                                     description = parsed.playlist.description,
                                     songs = parsed.songs,
                                 ),
@@ -621,7 +650,13 @@ class AppViewModel(
                             searchPage = 1,
                             canLoadMoreSearch = lists.size >= 6,
                             playlistResults = lists,
-                            searchMessage = if (lists.isEmpty()) "未找到相关歌单" else "找到 ${lists.size} 个歌单",
+                            searchMessage = when {
+                                lists.isNotEmpty() -> "找到 ${lists.size} 个歌单"
+                                sources.singleOrNull() == MusicSource.QIANQIAN.id -> "千千歌单请粘贴官方分享链接打开"
+                                sources.singleOrNull() == MusicSource.APPLE.id -> "公开榜单暂无匹配，请粘贴 Apple Music 歌单链接"
+                                sources.singleOrNull() == MusicSource.FIVESING.id -> "公开目录暂无匹配，请粘贴 5sing 歌单链接"
+                                else -> "未找到相关歌单"
+                            },
                         )
                     }
                 }
@@ -633,7 +668,11 @@ class AppViewModel(
                             searchPage = 1,
                             canLoadMoreSearch = albums.size >= 6,
                             albumResults = albums,
-                            searchMessage = if (albums.isEmpty()) "未找到相关专辑" else "找到 ${albums.size} 张专辑",
+                            searchMessage = when {
+                                albums.isNotEmpty() -> "找到 ${albums.size} 张专辑"
+                                sources.singleOrNull() == MusicSource.FIVESING.id -> "5sing 专辑请粘贴官方分享链接打开"
+                                else -> "未找到相关专辑"
+                            },
                         )
                     }
                 }
@@ -1221,6 +1260,10 @@ class AppViewModel(
                             isLoading = false,
                             errorMessage = if (cur.source == MusicSource.PODCAST.id) {
                                 "拉取节目单集超时或源站波动，请点击下方重试"
+                            } else if (cur.source == MusicSource.JAMENDO.id) {
+                                "未能读取列表。请检查网络和账号设置中的 Jamendo client_id。"
+                            } else if (cur.source in setOf(MusicSource.APPLE.id, MusicSource.JOOX.id, MusicSource.FIVESING.id)) {
+                                "未读取到公开曲目，可能受地区、分享权限或网页加载方式影响。"
                             } else {
                                 "暂未获取到歌曲列表，请检查网络或切换代理后重试"
                             },
@@ -1945,13 +1988,46 @@ class AppViewModel(
 
     // --- Manual Lyric Search & Replace ---
 
+    fun importLyricFile(ownerKey: String, uri: Uri) {
+        if (uri.scheme != "content") {
+            showToast("请使用系统文件选择器选择歌词文件")
+            return
+        }
+        changeImportedLyrics(ownerKey, "歌词已保存到本机") {
+            repository.importedLyrics.save(ownerKey) { app.contentResolver.openInputStream(uri) }
+        }
+    }
+
+    fun clearImportedLyrics(ownerKey: String) {
+        changeImportedLyrics(ownerKey, "已清除本机歌词副本") { repository.importedLyrics.clear(ownerKey) }
+    }
+
+    private fun changeImportedLyrics(ownerKey: String, success: String, action: suspend () -> Unit) {
+        viewModelScope.launch {
+            try {
+                action()
+                playerController.reloadImportedLyrics(ownerKey)
+                showToast(success)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (invalid: IllegalArgumentException) {
+                showToast(invalid.message ?: "歌词文件格式不正确")
+            } catch (_: Exception) {
+                showToast("无法读写歌词文件，请检查文件和访问权限")
+            }
+        }
+    }
+
     fun searchLyricCandidates(keyword: String) {
         val q = keyword.trim()
         if (q.isEmpty()) return
+        lyricSearchJob?.cancel()
+        val owner = playerController.state.value.currentSong?.uniqueKey
         _ui.update { it.copy(isSearchingLyrics = true, lyricSearchCandidates = emptyList()) }
-        viewModelScope.launch {
+        lyricSearchJob = viewModelScope.launch {
             val results = aggregator.searchLyricCandidates(q)
-            _ui.update { it.copy(isSearchingLyrics = false, lyricSearchCandidates = results) }
+            val valid = playerController.state.value.currentSong?.uniqueKey == owner
+            _ui.update { it.copy(isSearchingLyrics = false, lyricSearchCandidates = if (valid) results else emptyList()) }
         }
     }
 
@@ -1970,14 +2046,14 @@ class AppViewModel(
 
     // --- Backup, Restore & M3U8 Playlist Sync ---
 
-    fun exportBackupToUri(uri: Uri, includeSensitive: Boolean) {
+    fun exportBackupToUri(uri: Uri, includeSensitive: Boolean, libraryOnly: Boolean = false) {
         if (_ui.value.isBackupBusy) return
         _ui.update { it.copy(isBackupBusy = true) }
         viewModelScope.launch {
             val res = withContext(Dispatchers.IO) {
                 runCatching {
-                    val snapshot = BackupManager.buildSnapshot(repository, BuildConfig.VERSION_NAME, includeSensitive)
-                    val json = BackupManager.encodeBackupJson(snapshot, includeSensitive)
+                    val snapshot = BackupManager.buildSnapshot(repository, BuildConfig.VERSION_NAME, includeSensitive, libraryOnly)
+                    val json = BackupManager.encodeBackupJson(snapshot, includeSensitive && !libraryOnly)
                     app.contentResolver.openOutputStream(uri)?.use { out ->
                         out.write(json.toByteArray(Charsets.UTF_8))
                     } ?: throw IllegalStateException("无法写入目标文件")
@@ -1986,7 +2062,7 @@ class AppViewModel(
             }
             _ui.update { it.copy(isBackupBusy = false) }
             res.onSuccess { summary ->
-                showToast("备份已导出：喜欢 ${summary.favoritesCount} 首 · 自建歌单 ${summary.collectionsCount} 个")
+                showToast("已导出喜欢 ${summary.favoritesCount} 首 · 最近播放 ${summary.recentCount} 首 · 自建歌单 ${summary.collectionsCount} 个")
             }.onFailure { err ->
                 showToast("导出备份失败：${err.message ?: "写入出错"}")
             }
@@ -2073,15 +2149,29 @@ class AppViewModel(
 
     fun confirmApplyBackupRestore(mode: RestoreMergeMode, restoreCookies: Boolean) {
         val payload = _ui.value.pendingBackupRestore ?: return
-        _ui.update { it.copy(pendingBackupRestore = null, pendingBackupSourceLabel = "") }
+        if (_ui.value.isBackupBusy) return
+        _ui.update { it.copy(pendingBackupRestore = null, pendingBackupSourceLabel = "", isBackupBusy = true) }
         viewModelScope.launch {
-            val summary = withContext(Dispatchers.IO) {
-                BackupManager.applyRestore(repository, payload, mode, restoreCookies)
+            val previousAccounts = repository.cookies.value
+            try {
+                withContext(Dispatchers.IO) {
+                    BackupManager.applyRestore(repository, payload, mode, restoreCookies)
+                }
+                val currentAccounts = repository.cookies.value
+                if (currentAccounts != previousAccounts) {
+                    aggregator.updateCookies(currentAccounts)
+                    _ui.update { it.copy(syncingListenSources = emptySet()) }
+                    playerController.onAccountsChanged()
+                }
+                val action = if (mode == RestoreMergeMode.OVERWRITE) "已覆盖" else "已合并"
+                showToast("${action}，本机现有喜欢 ${repository.favorites.value.size} 首 · 最近播放 ${repository.recentPlayed.value.size} 首 · 自建歌单 ${repository.collections.value.size} 个")
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (e: Exception) {
+                showToast("恢复未完成，请检查备份文件与本机数据")
+            } finally {
+                _ui.update { it.copy(isBackupBusy = false) }
             }
-            aggregator.updateCookies(repository.cookies.value)
-            AudioCacheManager.updateCacheLimitMb(app, repository.settings.value.audioCacheMaxMb)
-            val modeTag = if (mode == RestoreMergeMode.MERGE) "合并恢复" else "覆盖恢复"
-            showToast("$modeTag 完成：喜欢 ${summary.favoritesCount} 首 · 自建歌单 ${summary.collectionsCount} 个")
         }
     }
 
@@ -2129,28 +2219,57 @@ class AppViewModel(
         }
     }
 
+    fun openSongDetails(song: Song) {
+        _ui.update { it.copy(songDetails = song) }
+    }
+
+    fun closeSongDetails() {
+        _ui.update { it.copy(songDetails = null) }
+    }
+
+    fun openSongShare(song: Song) {
+        _ui.update { it.copy(songDetails = null, songToShare = song) }
+    }
+
+    fun closeSongShare() {
+        _ui.update { it.copy(songToShare = null) }
+    }
+
     fun openSwitchSource(song: Song) {
+        switchSourceJob?.cancel()
         _ui.update {
             it.copy(
+                songDetails = null,
                 songForSwitchSource = song,
                 alternativeSources = emptyList(),
                 isLoadingAlternatives = true,
             )
         }
-        viewModelScope.launch {
+        switchSourceJob = viewModelScope.launch {
             val alts = aggregator.findAlternativeSources(song)
-            _ui.update { it.copy(alternativeSources = alts, isLoadingAlternatives = false) }
+            _ui.update {
+                if (it.songForSwitchSource?.uniqueKey == song.uniqueKey) {
+                    it.copy(alternativeSources = alts, isLoadingAlternatives = false)
+                } else it
+            }
         }
     }
 
     fun closeSwitchSource() {
-        _ui.update { it.copy(songForSwitchSource = null, alternativeSources = emptyList()) }
+        switchSourceJob?.cancel()
+        _ui.update { it.copy(songForSwitchSource = null, alternativeSources = emptyList(), isLoadingAlternatives = false) }
     }
 
     // --- Accounts, WebView Login & QR Login ---
-    fun saveCookie(sourceId: String, cookie: String) {
+    private fun updateAccount(sourceId: String, cookie: String) {
         repository.setCookie(sourceId, cookie)
         aggregator.updateCookie(sourceId, cookie)
+        _ui.update { it.copy(syncingListenSources = it.syncingListenSources - sourceId) }
+        playerController.onAccountsChanged(sourceId)
+    }
+
+    fun saveCookie(sourceId: String, cookie: String) {
+        updateAccount(sourceId, cookie)
         val src = MusicSource.fromId(sourceId)
         val label = src?.displayName ?: sourceId
         showToast(if (cookie.isBlank()) "已退出 $label 账号" else "$label 登录凭证已保存")
@@ -2164,8 +2283,7 @@ class AppViewModel(
 
     fun onWebLoginSuccess(sourceId: String, cookie: String) {
         if (cookie.isBlank()) return
-        repository.setCookie(sourceId, cookie)
-        aggregator.updateCookie(sourceId, cookie)
+        updateAccount(sourceId, cookie)
         val src = MusicSource.fromId(sourceId)
         if (src != null && src in ListeningStats.SYNCED_LISTEN_SOURCES) {
             syncSinglePlatformListenStat(src, silentToast = true)
@@ -2321,7 +2439,21 @@ class AppViewModel(
         return true
     }
 
+    private var externalPlaybackSource: MusicSource? = null
+
+    fun pauseForExternalPlayback(sourceId: String) {
+        playerController.pauseForExternalPlayback()
+        externalPlaybackSource = MusicSource.fromId(sourceId)?.takeIf {
+            it in ListeningStats.SYNCED_LISTEN_SOURCES && !repository.cookies.value[it.id].isNullOrBlank()
+        }
+    }
+
     fun onAppResumed() {
+        val returningFrom = externalPlaybackSource
+        externalPlaybackSource = null
+        if (returningFrom != null && !repository.cookies.value[returningFrom.id].isNullOrBlank()) {
+            syncSinglePlatformListenStat(returningFrom, silentToast = true)
+        }
         val overlayAllowed = Settings.canDrawOverlays(app)
         val notificationsAllowed = NotificationManagerCompat.from(app).areNotificationsEnabled()
         val ignoringBattery = app.getSystemService(PowerManager::class.java)
@@ -2477,11 +2609,17 @@ class AppViewModel(
 
     fun syncAllFourPlatformListenStats() {
         val allIds = ListeningStats.SYNCED_LISTEN_SOURCES.map { it.id }.toSet()
-        if (_ui.value.syncingListenSources.containsAll(allIds)) return
+        if (_ui.value.syncingListenSources.any { it in allIds }) return
+        val versions = ListeningStats.SYNCED_LISTEN_SOURCES.associateWith(aggregator::accountVersionFor)
+        fun currentIds() = versions.filter { (source, version) -> aggregator.accountVersionFor(source) == version }
+            .keys.map { it.id }.toSet()
         _ui.update { it.copy(syncingListenSources = it.syncingListenSources + allIds) }
         viewModelScope.launch {
             try {
-                val results = aggregator.syncAllFourPlatformListenStats()
+                val responses = aggregator.syncAllFourPlatformListenStats()
+                val validIds = currentIds()
+                val results = responses.filter { it.sourceId in validIds }
+                if (results.isEmpty()) return@launch
                 results.forEach { repository.updatePlatformListenStat(it) }
                 val syncedCount = results.count { it.status == PlatformListenSyncStatus.SYNCED }
                 val needLoginCount = results.count { it.status == PlatformListenSyncStatus.NEED_LOGIN }
@@ -2489,33 +2627,37 @@ class AppViewModel(
                     it.status == PlatformListenSyncStatus.PARTIAL || it.status == PlatformListenSyncStatus.UNSUPPORTED
                 }
                 val summary = buildString {
-                    append("四平台同步完成：云端成功 $syncedCount 个")
+                    append("已读取 $syncedCount 个平台的累计时长")
                     if (manualCount > 0) append("，可手动校准 $manualCount 个")
                     if (needLoginCount > 0) append("，未登录 $needLoginCount 个")
                 }
                 showToast(summary)
             } finally {
-                _ui.update { it.copy(syncingListenSources = it.syncingListenSources - allIds) }
+                _ui.update { it.copy(syncingListenSources = it.syncingListenSources - currentIds()) }
             }
         }
     }
 
     fun syncSinglePlatformListenStat(source: MusicSource, silentToast: Boolean = false) {
         if (source.id in _ui.value.syncingListenSources) return
+        val version = aggregator.accountVersionFor(source)
         _ui.update { it.copy(syncingListenSources = it.syncingListenSources + source.id) }
         viewModelScope.launch {
             try {
                 val stat = aggregator.syncPlatformListenStat(source)
+                if (version != aggregator.accountVersionFor(source) || stat.sourceId != source.id) return@launch
                 repository.updatePlatformListenStat(stat)
                 if (!silentToast) {
                     val toast = when (stat.status) {
-                        PlatformListenSyncStatus.SYNCED -> "${source.shortName} 已同步：${formatListenDuration(stat.syncedSeconds)}"
+                        PlatformListenSyncStatus.SYNCED -> "${source.shortName} 官方累计 ${formatListenDuration(stat.syncedSeconds)}"
                         else -> "${source.shortName}：${stat.message.ifBlank { stat.status.label }}"
                     }
                     showToast(toast)
                 }
             } finally {
-                _ui.update { it.copy(syncingListenSources = it.syncingListenSources - source.id) }
+                if (version == aggregator.accountVersionFor(source)) {
+                    _ui.update { it.copy(syncingListenSources = it.syncingListenSources - source.id) }
+                }
             }
         }
     }

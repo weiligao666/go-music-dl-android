@@ -17,10 +17,13 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Cancel
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Checklist
+import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.DeleteSweep
@@ -28,6 +31,7 @@ import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.WifiOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -40,6 +44,8 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -53,12 +59,16 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.gomusicdl.android.data.LocalAudioDeleter
+import com.gomusicdl.android.data.LocalAudioSearch
+import com.gomusicdl.android.data.selectedLocalAudio
 import com.gomusicdl.android.model.DownloadStatus
 import com.gomusicdl.android.model.DownloadTask
 import com.gomusicdl.android.model.Song
@@ -110,8 +120,15 @@ fun DownloadsScreen(
     var filter by rememberSaveable { mutableStateOf(DownloadFilter.ALL) }
     var confirmClear by rememberSaveable { mutableStateOf(false) }
 
+    val focus = LocalFocusManager.current
+    var localQuery by rememberSaveable { mutableStateOf("") }
+    val localSearch = remember(ui.localSongs) { LocalAudioSearch(ui.localSongs) }
+    val filteredSongs = remember(localSearch, localQuery) { localSearch.filter(localQuery) }
     var localBatchMode by remember { mutableStateOf(false) }
     var selectedLocalKeys by remember { mutableStateOf<Set<String>>(emptySet()) }
+    val selectedSongs = remember(filteredSongs, selectedLocalKeys) {
+        selectedLocalAudio(filteredSongs, selectedLocalKeys)
+    }
     var pendingDeleteLocalSongs by remember { mutableStateOf<List<Song>>(emptyList()) }
     val favoriteKeys = remember(favorites) { favorites.map { it.uniqueKey }.toSet() }
 
@@ -125,20 +142,21 @@ fun DownloadsScreen(
         lastCompletedTaskCount = completedTaskCount
     }
 
-    LaunchedEffect(ui.localSongs) {
-        val validKeys = ui.localSongs.mapTo(HashSet()) { it.uniqueKey }
-        val pruned = selectedLocalKeys.filterTo(HashSet()) { it in validKeys }
-        if (pruned.size != selectedLocalKeys.size) {
-            selectedLocalKeys = pruned
+    LaunchedEffect(filteredSongs) {
+        if (selectedSongs.size != selectedLocalKeys.size) {
+            selectedLocalKeys = selectedSongs.mapTo(HashSet()) { it.uniqueKey }
         }
-        if (ui.localSongs.isEmpty() && localBatchMode) {
-            localBatchMode = false
-        }
+        if (filteredSongs.isEmpty()) localBatchMode = false
     }
 
-    BackHandler(enabled = activeSection == DownloadsSectionTab.LOCAL_AUDIO && localBatchMode) {
-        localBatchMode = false
-        selectedLocalKeys = emptySet()
+    BackHandler(enabled = activeSection == DownloadsSectionTab.LOCAL_AUDIO && (localBatchMode || localQuery.isNotEmpty())) {
+        if (localBatchMode) {
+            localBatchMode = false
+            selectedLocalKeys = emptySet()
+        } else {
+            localQuery = ""
+            focus.clearFocus()
+        }
     }
 
     val counts = DownloadFilter.entries.associateWith { type -> tasks.count { type.matches(it.status) } }
@@ -210,6 +228,7 @@ fun DownloadsScreen(
                         }
                     },
                     onSelect = { tab ->
+                        focus.clearFocus()
                         activeSection = tab
                         if (tab != DownloadsSectionTab.LOCAL_AUDIO && localBatchMode) {
                             localBatchMode = false
@@ -223,6 +242,34 @@ fun DownloadsScreen(
 
         when (activeSection) {
             DownloadsSectionTab.LOCAL_AUDIO -> {
+                if (ui.localSongs.isNotEmpty() || localQuery.isNotEmpty()) {
+                    item(key = "local-audio-search") {
+                        OutlinedTextField(
+                            value = localQuery,
+                            onValueChange = { localQuery = it },
+                            placeholder = { Text("歌名、歌手、专辑或文件名", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                            leadingIcon = { Icon(Icons.Default.Search, "搜索本地音频") },
+                            trailingIcon = if (localQuery.isNotEmpty()) {
+                                {
+                                    IconButton(onClick = { localQuery = "" }) {
+                                        Icon(Icons.Default.Clear, "清空本地搜索")
+                                    }
+                                }
+                            } else null,
+                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                            keyboardActions = KeyboardActions(onSearch = { focus.clearFocus() }),
+                            singleLine = true,
+                            shape = MaterialTheme.shapes.large,
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedContainerColor = colors.surface,
+                                unfocusedContainerColor = colors.surface,
+                                unfocusedBorderColor = colors.outlineVariant,
+                                unfocusedLeadingIconColor = colors.primary,
+                            ),
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+                        )
+                    }
+                }
                 item(key = "local-audio-header") {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
@@ -231,7 +278,8 @@ fun DownloadsScreen(
                         Icon(Icons.Default.Folder, null, tint = colors.primary, modifier = Modifier.size(20.dp))
                         Spacer(Modifier.width(6.dp))
                         Text(
-                            "本地音频  ${ui.localSongs.size}",
+                            if (localQuery.isBlank()) "本地音频  ${ui.localSongs.size}"
+                            else "匹配 ${filteredSongs.size} / ${ui.localSongs.size}",
                             style = MaterialTheme.typography.titleMedium,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
@@ -250,9 +298,10 @@ fun DownloadsScreen(
                                 Text("完成", fontWeight = FontWeight.SemiBold)
                             }
                         } else {
-                            if (ui.localSongs.isNotEmpty()) {
+                            if (filteredSongs.isNotEmpty()) {
                                 TextButton(
                                     onClick = {
+                                        focus.clearFocus()
                                         localBatchMode = true
                                         selectedLocalKeys = emptySet()
                                     },
@@ -274,8 +323,9 @@ fun DownloadsScreen(
                         }
                     }
 
-                    if (localBatchMode && ui.localSongs.isNotEmpty()) {
-                        val allSelected = selectedLocalKeys.size == ui.localSongs.size
+                    if (localBatchMode && filteredSongs.isNotEmpty()) {
+                        val allSelected = selectedSongs.size == filteredSongs.size
+                        val canDelete = selectedSongs.isNotEmpty() && !ui.isDeletingLocal && !ui.isScanningLocal
                         Surface(
                             shape = MaterialTheme.shapes.large,
                             color = colors.surfaceContainer,
@@ -286,34 +336,31 @@ fun DownloadsScreen(
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 Text(
-                                    text = "已选 ${selectedLocalKeys.size} / ${ui.localSongs.size} 首",
+                                    text = "已选 ${selectedSongs.size} / ${filteredSongs.size} 首",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = colors.onSurfaceVariant,
                                     modifier = Modifier.weight(1f),
                                 )
                                 TextButton(onClick = {
                                     selectedLocalKeys = if (allSelected) emptySet()
-                                    else ui.localSongs.mapTo(HashSet()) { it.uniqueKey }
+                                    else filteredSongs.mapTo(HashSet()) { it.uniqueKey }
                                 }) {
                                     Text(if (allSelected) "取消全选" else "全选")
                                 }
                                 TextButton(
-                                    enabled = selectedLocalKeys.isNotEmpty() && !ui.isDeletingLocal,
-                                    onClick = {
-                                        val targets = ui.localSongs.filter { it.uniqueKey in selectedLocalKeys }
-                                        if (targets.isNotEmpty()) pendingDeleteLocalSongs = targets
-                                    },
+                                    enabled = canDelete,
+                                    onClick = { pendingDeleteLocalSongs = selectedSongs },
                                 ) {
                                     Icon(
                                         Icons.Default.Delete,
                                         null,
-                                        tint = if (selectedLocalKeys.isNotEmpty() && !ui.isDeletingLocal) colors.error else colors.onSurfaceVariant,
+                                        tint = if (canDelete) colors.error else colors.onSurfaceVariant,
                                         modifier = Modifier.size(16.dp),
                                     )
                                     Spacer(Modifier.width(3.dp))
                                     Text(
-                                        if (selectedLocalKeys.isEmpty()) "删除" else "删除(${selectedLocalKeys.size})",
-                                        color = if (selectedLocalKeys.isNotEmpty() && !ui.isDeletingLocal) colors.error else colors.onSurfaceVariant,
+                                        if (selectedSongs.isEmpty()) "删除" else "删除(${selectedSongs.size})",
+                                        color = if (canDelete) colors.error else colors.onSurfaceVariant,
                                     )
                                 }
                             }
@@ -321,7 +368,11 @@ fun DownloadsScreen(
                     }
                 }
 
-                if (ui.localSongs.isEmpty()) {
+                if (ui.localSongs.isEmpty() && ui.isScanningLocal) {
+                    item(key = "scanning-local-audio") {
+                        LinearProgressIndicator(Modifier.fillMaxWidth().padding(horizontal = 16.dp))
+                    }
+                } else if (ui.localSongs.isEmpty()) {
                     item(key = "empty-local-audio") {
                         MusicBrowseEmpty(
                             title = "未找到本地音频",
@@ -341,12 +392,23 @@ fun DownloadsScreen(
                                 Button(
                                     onClick = vm::openSearch,
                                     modifier = Modifier.heightIn(min = 48.dp),
-                                ) { Text("去搜索") }
+                                ) { Text("搜索在线音乐") }
                             }
                         }
                     }
                 } else {
-                    items(ui.localSongs, key = { it.uniqueKey }) { song ->
+                    if (filteredSongs.isEmpty()) {
+                        item(key = "empty-local-search") {
+                            MusicBrowseEmpty(
+                                title = "没有匹配的本地音频",
+                                message = "试试其他歌名、歌手、专辑或文件名。多个关键词用空格隔开。",
+                                modifier = Modifier.padding(horizontal = 16.dp),
+                            ) {
+                                TextButton(onClick = { localQuery = ""; focus.clearFocus() }) { Text("清空搜索") }
+                            }
+                        }
+                    }
+                    items(filteredSongs, key = { it.uniqueKey }) { song ->
                         SongRow(
                             song = song,
                             isPlayingCurrent = playback.currentSong?.uniqueKey == song.uniqueKey,
@@ -360,11 +422,15 @@ fun DownloadsScreen(
                                     selectedLocalKeys + song.uniqueKey
                                 }
                             },
-                            onClick = { vm.playerController.playSong(song, ui.localSongs) },
+                            onClick = {
+                                focus.clearFocus()
+                                vm.playerController.playSong(song, filteredSongs)
+                            },
                             onDownload = {},
                             onPlayNext = { vm.playerController.addToQueueNext(song) },
                             onToggleFavorite = { vm.repository.toggleFavorite(song) },
                             onAddToCollection = { vm.openAddToCollection(song) },
+                            onSwitchSource = { vm.openSwitchSource(song) },
                             onDeleteLocalFile = { pendingDeleteLocalSongs = listOf(song) },
                         )
                     }
@@ -493,10 +559,10 @@ private fun DownloadTaskCard(
                     FilledIconButton(
                         enabled = task.savedUri.isNotBlank(),
                         onClick = {
-                            val localSong = task.song.copy(isLocal = true, localUri = task.savedUri, ext = task.ext)
+                            val localSong = task.asLocalSong()
                             vm.playerController.playSong(localSong, listOf(localSong))
                         },
-                    ) { Icon(Icons.Default.PlayArrow, "播放本地文件 ${task.song.name}") }
+                    ) { Icon(Icons.Default.PlayArrow, if (task.isPreview) "播放试听片段 ${task.song.name}" else "播放本地文件 ${task.song.name}") }
                 } else if (canRetry) {
                     IconButton(onClick = { vm.downloadManager.retry(task.id) }) {
                         Icon(Icons.Default.Refresh, "重试 ${task.song.name}", tint = colors.primary)
@@ -530,6 +596,7 @@ private fun DownloadTaskCard(
                 } else {
                     SourcePill(task.song.source)
                 }
+                if (task.isPreview) TagPill("试听片段", colors.warning)
                 val qualityBadge = formatDownloadQualityBadge(task.ext, task.resolvedBitrate)
                 if (qualityBadge.isNotBlank()) {
                     val isLossless = task.ext.lowercase() in setOf("flac", "wav") || task.resolvedBitrate >= 700

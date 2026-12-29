@@ -1,6 +1,7 @@
 package com.gomusicdl.android.engine
 
 import com.gomusicdl.android.model.AudioQuality
+import com.gomusicdl.android.model.LyricLine
 import com.gomusicdl.android.model.MusicSource
 import com.gomusicdl.android.model.ParsedLyrics
 import com.gomusicdl.android.model.PlatformListenStat
@@ -81,8 +82,7 @@ class QqProvider(initialCookie: String = "") : MusicProvider {
             val sizeFlac = fileObj?.optLong("size_flac") ?: item.optLong("sizeflac")
             val size320 = fileObj?.optLong("size_320mp3") ?: item.optLong("size320")
             val size128 = fileObj?.optLong("size_128mp3") ?: item.optLong("size128")
-            val payObj = item.optJSONObject("pay")
-            val isVip = (payObj?.optInt("pay_play") ?: payObj?.optInt("payplay") ?: 0) == 1
+            val isVip = requiresMembership(item)
             val (size, bitrate, ext) = when {
                 sizeFlac > 0 -> Triple(sizeFlac, if (interval > 0) ((sizeFlac * 8) / 1000 / interval).toInt() else 900, "flac")
                 size320 > 0 -> Triple(size320, 320, "mp3")
@@ -293,6 +293,11 @@ class QqProvider(initialCookie: String = "") : MusicProvider {
         }
     }
 
+    internal fun requiresMembership(item: JSONObject): Boolean {
+        val pay = item.optJSONObject("pay") ?: return false
+        return pay.optInt("pay_play") == 1 || pay.optInt("payplay") == 1
+    }
+
     internal fun pickStreamFromVkeyResponse(
         text: String,
         mid: String,
@@ -321,32 +326,75 @@ class QqProvider(initialCookie: String = "") : MusicProvider {
         return null
     }
 
-    override fun getLyrics(song: Song): ParsedLyrics {
-        val mid = song.extra["songmid"]?.ifBlank { null } ?: song.id
-        var songId = song.extra["song_id"]?.toLongOrNull() ?: 0L
-        if (songId <= 0L) {
-            songId = getSongById(mid)?.extra?.get("song_id")?.toLongOrNull() ?: 0L
+    override fun getLyrics(song: Song): ParsedLyrics =
+        loadLyrics(song, ::getSongById, ::fetchQrcLyrics, ::fetchStandardLyrics)
+
+    // Keep the secondary tracks separate until we know which response supplied the timeline.
+    internal class LyricTracks(main: String = "", translation: String = "", romaji: String = "") {
+        val main = parseTrack(main)
+        private val translation = captions(translation)
+        private val romaji = captions(romaji)
+
+        private fun parseTrack(text: String): ParsedLyrics = try {
+            LyricParser.parseMusic(text)
+        } catch (_: Exception) {
+            ParsedLyrics() // A malformed secondary track must not discard the other two.
         }
-        if (songId > 0L) {
-            val qrcResult = fetchQrcLyrics(song, songId)
-            if (!qrcResult.isEmpty) return qrcResult
+
+        private fun captions(text: String): List<LyricLine> = parseTrack(text).takeIf { it.isTimed }?.lines.orEmpty()
+
+        fun merge(supplement: LyricTracks? = null): ParsedLyrics {
+            if (!main.isTimed || main.isEmpty) return main
+            val lines = LyricAlignment.attach(main.lines, translation, romaji)
+            return LyricParser.mergeTracks(lines, supplement?.translation.orEmpty(), supplement?.romaji.orEmpty())
         }
-        // Fallback: public LRC endpoint
+    }
+
+    internal fun loadLyrics(
+        song: Song,
+        lookup: (String) -> Song?,
+        fetchQrc: (Song, Long) -> LyricTracks,
+        fetchLrc: (String) -> String,
+    ): ParsedLyrics {
+        var mid = song.extra["songmid"].orEmpty().trim().ifEmpty { song.id.trim() }
+        var songId = song.extra["song_id"]?.trim()?.toLongOrNull() ?: 0L
+        if (songId <= 0L && mid.isNotEmpty()) {
+            // A failed numeric ID lookup must not block the independent MID endpoint.
+            val detail = try { lookup(mid) } catch (_: Exception) { null }
+            songId = detail?.extra?.get("song_id")?.toLongOrNull() ?: 0L
+            if (detail != null) mid = detail.extra["songmid"].orEmpty().ifBlank { detail.id.ifBlank { mid } }
+        }
+        val qrc = if (songId > 0L) fetchQrc(song, songId) else LyricTracks()
+        // Do not risk an outer playback timeout to supplement an already usable primary track.
+        if (!qrc.main.isEmpty || mid.isEmpty() || Thread.currentThread().isInterrupted) return qrc.merge()
         return try {
-            val api = "https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg?songmid=$mid&format=json&nobase64=1&g_tk=5381"
-            val raw = HttpClientFactory.getString(api, headers = headers(referer = "https://y.qq.com/portal/player.html"), randomIp = true)
-            val obj = JSONObject(HttpClientFactory.unwrapJsonp(raw))
-            val lrc = HttpClientFactory.htmlUnescape(obj.str("lyric"))
-            val trans = HttpClientFactory.htmlUnescape(obj.str("trans"))
-            val orig = LyricParser.parseLrc(lrc)
-            if (orig.isEmpty()) ParsedLyrics()
-            else LyricParser.mergeTracks(orig, LyricParser.parseLrc(trans))
+            parseStandardLyrics(fetchLrc(mid)).merge(qrc)
         } catch (_: Exception) {
             ParsedLyrics()
         }
     }
 
-    private fun fetchQrcLyrics(song: Song, songId: Long): ParsedLyrics {
+    private fun fetchStandardLyrics(mid: String): String {
+        val api = "https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg?songmid=${HttpClientFactory.urlEncode(mid)}&format=json&nobase64=1&g_tk=5381"
+        return HttpClientFactory.getString(api, headers = headers(referer = "https://y.qq.com/portal/player.html"), randomIp = true)
+    }
+
+    private fun parseStandardLyrics(raw: String): LyricTracks {
+        val text = raw.trim().removePrefix("\uFEFF")
+        val body = HttpClientFactory.unwrapJsonp(text)
+        // Accept raw LRC, but trust untimed text only inside a recognized response field.
+        if (!body.startsWith('{')) return LyricTracks(text).takeIf { it.main.isTimed } ?: LyricTracks()
+        val root = JSONObject(body)
+        if (root.optInt("code") != 0 || root.optInt("retcode") != 0) return LyricTracks()
+        val data = root.optJSONObject("data")
+        fun track(vararg names: String) = names.firstNotNullOfOrNull { name ->
+            (root.opt(name) as? String)?.takeIf { it.isNotBlank() }
+                ?: (data?.opt(name) as? String)?.takeIf { it.isNotBlank() }
+        }.orEmpty()
+        return LyricTracks(track("lyric", "lrc"), track("trans", "translation"), track("roma", "romaji"))
+    }
+
+    private fun fetchQrcLyrics(song: Song, songId: Long): LyricTracks {
         return try {
             val req = JSONObject().apply {
                 put(
@@ -392,19 +440,16 @@ class QqProvider(initialCookie: String = "") : MusicProvider {
                 headers = headers(referer = "https://y.qq.com/portal/player.html", mobileUa = true),
                 randomIp = true,
             )
-            val data = JSONObject(text).optJSONObject("request")?.optJSONObject("data") ?: return ParsedLyrics()
+            val data = JSONObject(text).optJSONObject("request")?.optJSONObject("data") ?: return LyricTracks()
             val lyricHex = data.str("lyric")
-            if (lyricHex.isEmpty()) return ParsedLyrics()
-            val origXml = CryptoUtils.decryptQrcHex(lyricHex)
-            val orig = LyricParser.parseQrc(origXml)
-            if (orig.isEmpty()) return ParsedLyrics()
+            val origXml = if (lyricHex.isNotEmpty()) runCatching { CryptoUtils.decryptQrcHex(lyricHex) }.getOrDefault("") else ""
             val transHex = data.str("trans")
-            val trans = if (transHex.isNotEmpty()) runCatching { LyricParser.parseQrc(CryptoUtils.decryptQrcHex(transHex)) }.getOrDefault(emptyList()) else emptyList()
+            val trans = if (transHex.isNotEmpty()) runCatching { CryptoUtils.decryptQrcHex(transHex) }.getOrDefault("") else ""
             val romaHex = data.str("roma")
-            val roma = if (romaHex.isNotEmpty()) runCatching { LyricParser.parseQrc(CryptoUtils.decryptQrcHex(romaHex)) }.getOrDefault(emptyList()) else emptyList()
-            LyricParser.mergeTracks(orig, trans, roma)
+            val roma = if (romaHex.isNotEmpty()) runCatching { CryptoUtils.decryptQrcHex(romaHex) }.getOrDefault("") else ""
+            LyricTracks(origXml, trans, roma)
         } catch (_: Exception) {
-            ParsedLyrics()
+            LyricTracks()
         }
     }
 
@@ -487,7 +532,7 @@ class QqProvider(initialCookie: String = "") : MusicProvider {
                     cover = if (alMid.isNotEmpty()) "https://y.gtimg.cn/music/photo_new/T002R300x300M000$alMid.jpg" else "",
                     link = "https://y.qq.com/n/ryqq/songDetail/$mid",
                     extra = mapOf("songmid" to mid, "song_id" to item.optLong("songid").toString()),
-                    isVip = item.optJSONObject("pay")?.optInt("payplay") == 1,
+                    isVip = requiresMembership(item),
                 )
             )
         }
@@ -549,7 +594,7 @@ class QqProvider(initialCookie: String = "") : MusicProvider {
                     cover = "https://y.gtimg.cn/music/photo_new/T002R300x300M000$alMid.jpg",
                     link = "https://y.qq.com/n/ryqq/songDetail/$sMid",
                     extra = mapOf("songmid" to sMid, "song_id" to info.optLong("id").toString()),
-                    isVip = info.optJSONObject("pay")?.optInt("pay_play") == 1,
+                    isVip = requiresMembership(info),
                 )
             )
         }
@@ -634,7 +679,7 @@ class QqProvider(initialCookie: String = "") : MusicProvider {
                     cover = if (alMid.isNotEmpty()) "https://y.gtimg.cn/music/photo_new/T002R300x300M000$alMid.jpg" else "",
                     link = "https://y.qq.com/n/ryqq/songDetail/$mid",
                     extra = mapOf("songmid" to mid, "song_id" to data.optLong("songid").toString(), "rank" to rank.toString()),
-                    isVip = data.optJSONObject("pay")?.optInt("payplay") == 1,
+                    isVip = requiresMembership(data),
                 )
             )
         }

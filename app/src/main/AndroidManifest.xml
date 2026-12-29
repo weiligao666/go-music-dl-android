@@ -26,6 +26,7 @@
     <!-- Allow external OAuth authorization and QR scan app launch -->
     <queries>
         <package android:name="com.tencent.mobileqq" />
+        <package android:name="com.qzone" />
         <package android:name="com.tencent.tim" />
         <package android:name="com.tencent.mm" />
         <package android:name="com.kugou.android" />
@@ -71,6 +72,11 @@
                 <action android:name="android.intent.action.SEND" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <data android:mimeType="text/plain" />
+            </intent-filter>
+            <!-- Support voice search intents from Android Auto / assistants -->
+            <intent-filter>
+                <action android:name="android.media.action.MEDIA_PLAY_FROM_SEARCH" />
+                <category android:name="android.intent.category.DEFAULT" />
             </intent-filter>
         </activity>
 

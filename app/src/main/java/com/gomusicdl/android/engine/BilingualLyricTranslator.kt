@@ -59,12 +59,14 @@ object BilingualLyricTranslator {
         diskCacheDir = dir
     }
 
-    /**
-     * Returns true when [lines] consists primarily of English lines and lacks existing translations.
-     */
+    private fun needsLine(line: LyricLine) = line.translation.isBlank() &&
+        LATIN_WORD_RE.containsMatchIn(line.text) && line.text.none {
+            it in '\u4E00'..'\u9FFF' || it in '\u3040'..'\u30FF' || it in '\uAC00'..'\uD7A3'
+        }
+
+    /** Fill gaps in primarily English tracks without replacing any supplied captions. */
     fun needsChineseTranslation(lines: List<LyricLine>): Boolean {
-        if (lines.isEmpty()) return false
-        if (lines.any { it.translation.isNotBlank() }) return false
+        if (lines.none(::needsLine)) return false
         val meaningful = lines.map { it.text.trim() }.filter { it.length >= 2 }
         if (meaningful.isEmpty()) return false
         val englishCount = meaningful.count { text ->
@@ -82,12 +84,13 @@ object BilingualLyricTranslator {
         translator: (suspend (List<String>) -> List<String>)? = null,
     ): ParsedLyrics = withContext(Dispatchers.IO) {
         if (!needsChineseTranslation(lyrics.lines)) return@withContext lyrics
-        val targetLines = lyrics.lines.take(MAX_TRANSLATED_LINES)
-        val originals = targetLines.map { it.text.trim() }
+        val targets = lyrics.lines.indices.asSequence().filter { needsLine(lyrics.lines[it]) }
+            .take(MAX_TRANSLATED_LINES).toList()
+        val originals = targets.map { lyrics.lines[it].text.trim() }
         val hashKey = buildCacheKey(cacheId, originals)
 
         val cached = memoryCache.get(hashKey) ?: readDiskCache(hashKey, originals.size)
-        val translatedList = if (cached != null && cached.size == originals.size) {
+        val translatedList = if (cached != null && cached.size == originals.size && cached.none { it.isBlank() }) {
             cached
         } else {
             val fresh = if (translator != null) {
@@ -95,7 +98,7 @@ object BilingualLyricTranslator {
             } else {
                 translateLinesParallel(originals)
             }
-            if (fresh.size == originals.size && fresh.any { it.isNotBlank() }) {
+            if (fresh.size == originals.size && fresh.none { it.isBlank() }) {
                 memoryCache.put(hashKey, fresh)
                 writeDiskCache(hashKey, fresh)
             }
@@ -106,12 +109,11 @@ object BilingualLyricTranslator {
             return@withContext lyrics
         }
 
-        val updatedLines = lyrics.lines.mapIndexed { idx, line ->
-            val zh = translatedList.getOrNull(idx)?.trim().orEmpty()
-            if (zh.isNotBlank() && !zh.equals(line.text.trim(), ignoreCase = true)) {
-                line.copy(translation = zh)
-            } else {
-                line
+        val updatedLines = lyrics.lines.toMutableList()
+        targets.forEachIndexed { idx, originalIndex ->
+            val zh = translatedList[idx].trim()
+            if (zh.isNotBlank() && !zh.equals(originals[idx], ignoreCase = true)) {
+                updatedLines[originalIndex] = lyrics.lines[originalIndex].copy(translation = zh)
             }
         }
         ParsedLyrics(

@@ -11,6 +11,7 @@ import com.gomusicdl.android.model.Playlist
 import com.gomusicdl.android.model.PlaylistCategory
 import com.gomusicdl.android.model.QRLoginResult
 import com.gomusicdl.android.model.QRLoginSession
+import com.gomusicdl.android.model.QRLoginStatus
 import com.gomusicdl.android.model.ResolvedStream
 import com.gomusicdl.android.model.Song
 import com.gomusicdl.android.model.TopList
@@ -23,20 +24,27 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runInterruptible
+import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
+import java.text.Normalizer
 import java.util.Locale
+import kotlin.time.TimeSource
 
 sealed class ParsedLinkResult {
     data class SingleSong(val song: Song) : ParsedLinkResult()
     data class TrackCollection(val playlist: Playlist, val songs: List<Song>) : ParsedLinkResult()
 }
 
-class MusicAggregator(
-    val circuitBreaker: SourceCircuitBreaker = SourceCircuitBreaker(),
+class MusicAggregator internal constructor(
+    val circuitBreaker: SourceCircuitBreaker,
+    private val providers: Map<MusicSource, MusicProvider>,
 ) {
-
-    private val providers: Map<MusicSource, MusicProvider> = mapOf(
+    constructor(circuitBreaker: SourceCircuitBreaker = SourceCircuitBreaker()) : this(circuitBreaker, mapOf(
         MusicSource.NETEASE to NeteaseProvider(),
         MusicSource.QQ to QqProvider(),
         MusicSource.KUGOU to KugouProvider(),
@@ -50,7 +58,20 @@ class MusicAggregator(
         MusicSource.JOOX to JooxProvider(),
         MusicSource.APPLE to AppleProvider(),
         MusicSource.PODCAST to PodcastProvider(),
-    )
+    ))
+
+    // A saved credential is a reason to try account playback, never proof of membership.
+    @Volatile
+    internal var accountSources: Set<MusicSource> = emptySet()
+        private set
+
+    // Requests already in flight when the user signs in/out may complete after caches are cleared.
+    @Volatile
+    private var accountVersion = 0L
+    @Volatile
+    private var accountVersions = emptyMap<MusicSource, Long>()
+
+    internal fun accountVersionFor(source: MusicSource): Long = accountVersions[source] ?: 0L
 
     private val searchSongsCache = TimedLruCache<String, List<Song>>(
         maxEntries = 16,
@@ -66,19 +87,27 @@ class MusicAggregator(
 
     fun providerFor(sourceId: String): MusicProvider? = MusicSource.fromId(sourceId)?.let { providers[it] }
 
+    @Synchronized
     fun updateCookies(cookies: Map<String, String>) {
         providers.forEach { (src, provider) ->
             provider.updateCookie(cookies[src.id].orEmpty())
         }
+        accountSources = providers.keys.filterTo(mutableSetOf()) { !cookies[it.id].isNullOrBlank() }
+        accountVersion++
+        accountVersions = providers.keys.associateWith { accountVersion }
         circuitBreaker.resetAll()
         searchSongsCache.clear()
         streamResolveCache.clear()
     }
 
+    @Synchronized
     fun updateCookie(sourceId: String, cookie: String) {
         val src = MusicSource.fromId(sourceId)
         if (src != null) {
             providers[src]?.updateCookie(cookie)
+            accountSources = if (cookie.isBlank()) accountSources - src else accountSources + src
+            accountVersion++
+            accountVersions = accountVersions + (src to accountVersion)
             circuitBreaker.reset(src)
             searchSongsCache.clear()
             streamResolveCache.clear()
@@ -111,7 +140,11 @@ class MusicAggregator(
             val elapsed = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
             circuitBreaker.recordSuccess(source, elapsed)
             result
-        } catch (_: TimeoutCancellationException) {
+        } catch (timeout: TimeoutCancellationException) {
+            if (!currentCoroutineContext().isActive) {
+                circuitBreaker.onRequestCancelled(source)
+                throw timeout
+            }
             circuitBreaker.recordFailure(source, "$opName timeout (${timeoutMs}ms)")
             fallback
         } catch (cancelled: CancellationException) {
@@ -173,7 +206,7 @@ class MusicAggregator(
                     val list = callGuarded(
                         source = src,
                         opName = "searchSongs",
-                        timeoutMs = SEARCH_PROVIDER_TIMEOUT_MS,
+                        timeoutMs = catalogueTimeoutMs(src),
                         isExplicitSingleSource = isSingle,
                         fallback = emptyList(),
                     ) { prov ->
@@ -225,7 +258,7 @@ class MusicAggregator(
     ): String {
         val normKw = keyword.trim().lowercase(Locale.ROOT)
         val sortedSrc = sources.map { it.id }.sorted().joinToString(",")
-        return "$normKw|$sortedSrc|$limitPerSource|$page"
+        return "$accountVersion|$normKw|$sortedSrc|$limitPerSource|$page"
     }
 
     private fun applySearchFilters(songs: List<Song>, settings: AppSettings): List<Song> {
@@ -253,8 +286,8 @@ class MusicAggregator(
         limitPerSource: Int = 10,
         page: Int = 1,
     ): List<Playlist> = withContext(Dispatchers.IO) {
-        val sources = sourceIds.mapNotNull { MusicSource.fromId(it) }.filter { it.supportsPlaylist }
-            .ifEmpty { MusicSource.defaultSearchSources }
+        val sources = sourceIds.mapNotNull { MusicSource.fromId(it) }
+            .ifEmpty { MusicSource.defaultSearchSources }.filter { it.supportsPlaylist }
         val isSingle = sources.size == 1
         coroutineScope {
             sources.map { src ->
@@ -279,8 +312,8 @@ class MusicAggregator(
         limitPerSource: Int = 10,
         page: Int = 1,
     ): List<Playlist> = withContext(Dispatchers.IO) {
-        val sources = sourceIds.mapNotNull { MusicSource.fromId(it) }.filter { it.supportsAlbum }
-            .ifEmpty { MusicSource.defaultSearchSources }
+        val sources = sourceIds.mapNotNull { MusicSource.fromId(it) }
+            .ifEmpty { MusicSource.defaultSearchSources }.filter { it.supportsAlbum }
         val isSingle = sources.size == 1
         coroutineScope {
             sources.map { src ->
@@ -288,7 +321,7 @@ class MusicAggregator(
                     callGuarded(
                         source = src,
                         opName = "searchAlbums",
-                        timeoutMs = SEARCH_PROVIDER_TIMEOUT_MS,
+                        timeoutMs = catalogueTimeoutMs(src),
                         isExplicitSingleSource = isSingle,
                         fallback = emptyList(),
                     ) { prov ->
@@ -299,6 +332,25 @@ class MusicAggregator(
         }
     }
 
+    /** Download grants are checked even after cross-source selection or a cached playback hit. */
+    suspend fun resolveDownload(
+        song: Song,
+        quality: AudioQuality,
+        allowCrossSourceFallback: Boolean,
+        forceRefresh: Boolean,
+    ): Pair<Song, ResolvedStream>? {
+        val actual = if (providerFor(song.source) is SeparateDownloadProvider) song else {
+            val resolved = resolveStream(song, quality, allowCrossSourceFallback, forceRefresh) ?: return null
+            if (providerFor(resolved.first.source) !is SeparateDownloadProvider) return resolved
+            resolved.first
+        }
+        val grant = callGuarded(
+            actual.sourceEnum(), "resolveDownload", RESOLVE_PROVIDER_TIMEOUT_MS,
+            isExplicitSingleSource = true, fallback = null,
+        ) { (it as? SeparateDownloadProvider)?.resolveDownload(actual, quality) }
+        return grant?.let { actual to it }
+    }
+
     suspend fun resolveStream(
         song: Song,
         quality: AudioQuality = AudioQuality.AUTO,
@@ -306,11 +358,14 @@ class MusicAggregator(
         forceRefresh: Boolean = false,
     ): Pair<Song, ResolvedStream>? = withContext(Dispatchers.IO) {
         if (song.isLocal && song.localUri.isNotBlank()) {
-            return@withContext song to ResolvedStream(url = song.localUri, ext = song.ext.ifBlank { "mp3" }, bitrate = song.bitrate)
+            return@withContext song to ResolvedStream(
+                url = song.localUri, ext = song.ext.ifBlank { "mp3" }, bitrate = song.bitrate,
+                isPreview = song.extra["is_preview"] == "true",
+            )
         }
         val primarySrc = MusicSource.fromId(song.source)
         val effectiveFallback = allowCrossSourceFallback && primarySrc != MusicSource.PODCAST
-        val cacheKey = "${song.uniqueKey}|${quality.value}|$effectiveFallback"
+        val cacheKey = "$accountVersion|${song.uniqueKey}|${quality.value}|$effectiveFallback|${song.isVip}"
         if (forceRefresh) {
             streamResolveCache.invalidate(cacheKey)
         } else {
@@ -331,7 +386,8 @@ class MusicAggregator(
         }
         if (primaryStream != null && !primaryStream.isPreview) {
             val primaryPair = song to primaryStream
-            if (!effectiveFallback || !shouldSeekHigherQualityCrossSource(primarySrc, primaryStream, quality)) {
+            val preferOriginal = song.isVip && primarySrc in accountSources
+            if (!effectiveFallback || preferOriginal || !shouldSeekHigherQualityCrossSource(primarySrc, primaryStream, quality)) {
                 cacheResolvedStreamIfEligible(cacheKey, primaryPair)
                 return@withContext primaryPair
             }
@@ -484,10 +540,11 @@ class MusicAggregator(
     }
 
     suspend fun findAlternativeSources(target: Song): List<Song> = withContext(Dispatchers.IO) {
-        val query = "${target.name} ${target.artist}".trim()
+        val artist = target.artist.takeUnless { it == "未知歌手" || it == "<unknown>" }.orEmpty()
+        val query = "${target.name} $artist".trim()
         if (query.isBlank()) return@withContext emptyList()
         val sources = circuitBreaker.rankSources(
-            CROSS_SOURCE_FALLBACK_POOL.filter { it.id != target.source }
+            MusicSource.onlineSources.filter { target.isLocal || it.id != target.source }
         )
         coroutineScope {
             sources.map { src ->
@@ -502,83 +559,68 @@ class MusicAggregator(
                         prov.searchSongs(query, 4)
                     }
                 }
-            }.awaitAll().flatten()
+            }.awaitAll().flatten().distinctBy { it.uniqueKey }.sortedByDescending {
+                selectLyricFallbackCandidate(target, listOf(it)) != null
+            }
         }
+    }
+
+    /** A manual selection must never silently resolve to another recording. */
+    suspend fun getLyricsExact(song: Song): ParsedLyrics = withContext(Dispatchers.IO) {
+        val src = MusicSource.fromId(song.source) ?: return@withContext ParsedLyrics()
+        callGuarded(
+            source = src,
+            opName = "getLyricsExact",
+            timeoutMs = if (src == MusicSource.PODCAST) DETAIL_PROVIDER_TIMEOUT_MS else SEARCH_PROVIDER_TIMEOUT_MS,
+            isExplicitSingleSource = true,
+            fallback = ParsedLyrics(),
+        ) { it.getLyrics(song).withContent() ?: ParsedLyrics() }
     }
 
     suspend fun getLyrics(song: Song): ParsedLyrics = withContext(Dispatchers.IO) {
-        val primarySrc = MusicSource.fromId(song.source)
-        val primary = if (primarySrc != null) {
-            callGuarded(
-                source = primarySrc,
-                opName = "getLyrics",
-                timeoutMs = if (primarySrc == MusicSource.PODCAST) DETAIL_PROVIDER_TIMEOUT_MS else SEARCH_PROVIDER_TIMEOUT_MS,
-                isExplicitSingleSource = true,
-                fallback = null,
-            ) { prov ->
-                prov.getLyrics(song)
-            }
-        } else {
-            null
-        }
-        if (primary != null && !primary.isEmpty) return@withContext primary
-        if (primarySrc == MusicSource.PODCAST) return@withContext ParsedLyrics()
+        val primary = getLyricsExact(song)
+        val source = MusicSource.fromId(song.source)
+        val target = lyricSearchTarget(song)
+        if (source == MusicSource.PODCAST || (!primary.isEmpty && primary.isTimed) ||
+            primary.isInstrumentalNotice() || recording(target) == null
+        ) return@withContext primary
 
-        val query = "${song.name} ${song.artist}".trim()
-        if (query.isBlank()) return@withContext ParsedLyrics()
-        val lyricSources = circuitBreaker.rankSources(
-            listOf(MusicSource.NETEASE, MusicSource.KUWO, MusicSource.KUGOU, MusicSource.QQ)
-                .filter { it.id != song.source }
-        )
-        for (src in lyricSources) {
-            val hit = callGuarded(
-                source = src,
-                opName = "lyricFallbackSearch",
-                timeoutMs = SEARCH_PROVIDER_TIMEOUT_MS,
-                isExplicitSingleSource = false,
-                fallback = null,
-            ) { prov ->
-                prov.searchSongs(query, 3).firstOrNull()
-            } ?: continue
-            val lrc = callGuarded(
-                source = src,
-                opName = "lyricFallbackFetch",
-                timeoutMs = SEARCH_PROVIDER_TIMEOUT_MS,
-                isExplicitSingleSource = false,
-                fallback = null,
-            ) { prov ->
-                prov.getLyrics(hit)
-            }
-            if (lrc != null && !lrc.isEmpty) return@withContext lrc
+        val query = "${target.name} ${target.artist}".trim()
+        val sources = circuitBreaker.rankSources(LYRIC_PROVIDERS.filter { it != source && it in providers })
+        findLyricFallback(sources, primary) { src, report ->
+            lookupMatchingLyrics(src, target, query, report)
         }
-        ParsedLyrics()
     }
 
-    /** Fetches lyrics specifically for the chosen candidate song (used by manual lyric replacement). */
-    suspend fun getLyricsExact(song: Song): ParsedLyrics = withContext(Dispatchers.IO) {
-        val primarySrc = MusicSource.fromId(song.source)
-        val exact = if (primarySrc != null) {
-            callGuarded(
-                source = primarySrc,
-                opName = "getLyricsExact",
-                timeoutMs = SEARCH_PROVIDER_TIMEOUT_MS,
-                isExplicitSingleSource = true,
-                fallback = null,
-            ) { prov ->
-                prov.getLyrics(song)
-            }
-        } else {
-            null
+    private suspend fun lookupMatchingLyrics(
+        src: MusicSource, song: Song, query: String, report: (ParsedLyrics) -> Unit,
+    ) {
+        var rows = callGuarded(src, "lyricFallbackSearch", timeoutMs = 2_800L, fallback = emptyList()) { provider ->
+            provider.searchSongs(query, 6).filter { it.source == src.id && it.id.isNotBlank() }
         }
-        if (exact != null && !exact.isEmpty) return@withContext exact
-        getLyrics(song)
+        // Try at most two IDs for the same recording within the original fetch budget.
+        val start = TimeSource.Monotonic.markNow()
+        repeat(2) {
+            currentCoroutineContext().ensureActive()
+            val hit = selectLyricFallbackCandidate(song, rows) ?: return
+            val remainingMs = 3_000L - start.elapsedNow().inWholeMilliseconds
+            if (remainingMs <= 0) return
+            val lyrics = callGuarded(src, "lyricFallbackFetch", timeoutMs = remainingMs, fallback = null) {
+                it.getLyrics(hit).withContent()
+            }
+            if (lyrics != null) {
+                report(lyrics)
+                if (lyrics.isTimed || lyrics.isInstrumentalNotice()) return
+            }
+            rows = rows.filterNot { it.id == hit.id }
+        }
     }
 
-    /** Searches top lyric-rich platforms (NetEase, QQ, Kugou, Kuwo) for manual lyric replacement candidates. */
+    /** Only show manually selectable sources with their own lyric lookup. */
     suspend fun searchLyricCandidates(keyword: String, limitPerSource: Int = 6): List<Song> = withContext(Dispatchers.IO) {
         val q = keyword.trim()
         if (q.isEmpty()) return@withContext emptyList()
-        val sources = listOf(MusicSource.NETEASE, MusicSource.KUGOU, MusicSource.QQ, MusicSource.KUWO)
+        val sources = LYRIC_PROVIDERS
         val lists = coroutineScope {
             sources.map { src ->
                 async {
@@ -733,7 +775,10 @@ class MusicAggregator(
     }
 
     suspend fun checkQrLogin(sourceId: String, key: String): QRLoginResult? = withContext(Dispatchers.IO) {
-        runCatching { providerFor(sourceId)?.checkQrLogin(key) }.getOrNull()
+        val result = runCatching { providerFor(sourceId)?.checkQrLogin(key) }.getOrNull()
+        if (result?.status == QRLoginStatus.SUCCESS && result.cookie.isBlank()) {
+            result.copy(status = QRLoginStatus.FAILED, message = "平台未返回登录凭证，请重新扫码或使用网页登录")
+        } else result
     }
 
     fun looksLikeLink(input: String): Boolean {
@@ -742,9 +787,13 @@ class MusicAggregator(
             Regex("\\bBV[0-9A-Za-z]{10}\\b").containsMatchIn(t)
     }
 
-    suspend fun parseLink(rawInput: String): ParsedLinkResult? = withContext(Dispatchers.IO) {
+    internal fun firstLink(rawInput: String): String {
         val urlMatch = Regex("https?://[^\\s\"'<>\\u4e00-\\u9fff]+").find(rawInput)
-        var targetUrl = urlMatch?.value ?: rawInput.trim()
+        return urlMatch?.value ?: rawInput.trim()
+    }
+
+    suspend fun parseLink(rawInput: String): ParsedLinkResult? = withContext(Dispatchers.IO) {
+        var targetUrl = firstLink(rawInput)
 
         if (targetUrl.startsWith("http") &&
             (targetUrl.contains("163cn.tv") || targetUrl.contains("b23.tv") ||
@@ -755,6 +804,12 @@ class MusicAggregator(
             targetUrl = resolveRedirectUrl(targetUrl) ?: targetUrl
         }
 
+        CollectionRef.parse(targetUrl)?.let { ref ->
+            val result = if (ref.album) getAlbumDetail(ref.source.id, ref.id)
+                else getPlaylistDetail(ref.source.id, ref.id)
+            return@withContext result?.takeIf { it.second.isNotEmpty() }
+                ?.let { ParsedLinkResult.TrackCollection(it.first, it.second) }
+        }
         if (targetUrl.contains("music.163.com")) {
             val id = Regex("[?&]id=(\\d+)").find(targetUrl)?.groupValues?.get(1)
                 ?: Regex("/(song|playlist|album)/(\\d+)").find(targetUrl)?.groupValues?.get(2)
@@ -793,6 +848,12 @@ class MusicAggregator(
         }
 
         Regex("\\b(BV[0-9A-Za-z]{10})\\b").find(targetUrl)?.groupValues?.get(1)?.let { bvid ->
+            val page = Regex("[?&]p=([1-9][0-9]*)").find(targetUrl)?.groupValues?.get(1)
+            val cid = Regex("""$bvid\|([1-9][0-9]*)""").find(targetUrl)?.groupValues?.get(1)
+            if (page != null || cid != null) {
+                val key = if (cid != null) "$bvid|$cid" else "$bvid?p=$page"
+                return@withContext providers[MusicSource.BILIBILI]?.getSongById(key)?.let { ParsedLinkResult.SingleSong(it) }
+            }
             val pl = providers[MusicSource.BILIBILI]?.getPlaylistDetail(bvid)
             if (pl != null && pl.second.size > 1) {
                 return@withContext ParsedLinkResult.TrackCollection(pl.first, pl.second)
@@ -890,8 +951,7 @@ class MusicAggregator(
         }
 
         if (targetUrl.contains("joox.com")) {
-            val sid = Regex("joox\\.com/(?:[a-z_]+/)?(?:single|song|mv)/([A-Za-z0-9_=-]+)", RegexOption.IGNORE_CASE)
-                .find(targetUrl)?.groupValues?.get(1)
+            val sid = PublicCollections.jooxSongId(targetUrl)
                 ?: Regex("[?&](?:musicid|songid|id)=(\\d+)", RegexOption.IGNORE_CASE)
                     .find(targetUrl)?.groupValues?.get(1)
             if (sid != null) {
@@ -1057,6 +1117,82 @@ class MusicAggregator(
 
     companion object {
         const val SEARCH_PROVIDER_TIMEOUT_MS = 4_800L
+        // A cold Jamendo metadata lookup can require several sequential catalogue requests.
+        // Only direct catalogue searches get this budget. Playback fallbacks stay short.
+        internal fun catalogueTimeoutMs(source: MusicSource) =
+            if (source == MusicSource.JAMENDO) 10_000L else SEARCH_PROVIDER_TIMEOUT_MS
+        internal val LYRIC_PROVIDERS = listOf(
+            MusicSource.NETEASE, MusicSource.KUWO, MusicSource.KUGOU, MusicSource.QQ,
+            MusicSource.MIGU, MusicSource.QIANQIAN, MusicSource.FIVESING, MusicSource.SODA,
+            MusicSource.JOOX, MusicSource.JAMENDO,
+        )
+        private val INSTRUMENTAL_NOTICE = Regex(
+            """(?:(?:此|本)?(?:歌曲|乐曲|樂曲|曲)[为為是]?(?:[没沒]有填[词詞]的)?)?(?:纯音乐|純音樂)(?:[请請]您?欣[赏賞])?|instrumental(?:version)?"""
+        )
+
+        private fun String.hasVisibleText() = any { !it.isWhitespace() && it != '\uFEFF' && it != '\u200B' }
+
+        private fun ParsedLyrics.withContent(): ParsedLyrics? = takeIf { lines.any { LyricParser.isMusicText(it.text) } }
+
+        // Bilibili credits the uploader, not necessarily the performer. Use only explicit
+        // artist/title pairs; never remove version labels or change the playback identity.
+        private val VIDEO_LABEL = Regex("""(?i)(?:【|\[)(?:官方\s*)?(?:MV|歌词版|歌词视频|官方视频|中字|双语字幕|official (?:music )?video)(?:】|])""")
+        private val VIDEO_CREDIT = Regex("""^(.+?)\s+[-–—]\s+(.+)$""")
+        private val VIDEO_TITLE = Regex("""^([^《》]+?)\s*《([^《》]+)》$""")
+
+        internal fun lyricSearchTarget(song: Song): Song {
+            if (song.source != MusicSource.BILIBILI.id) return song
+            val label = VIDEO_LABEL.replace(song.name, " ").trim()
+            val pair = VIDEO_CREDIT.matchEntire(label) ?: VIDEO_TITLE.matchEntire(label)
+                ?: return song.copy(name = label)
+            val artist = pair.groupValues[1].trim()
+            val title = pair.groupValues[2].trim().removeSurrounding("《", "》").trim()
+            if (detectedVariantTags(artist).isNotEmpty() || artist.isBlank() || title.isBlank()) return song
+            return song.copy(name = title, artist = artist)
+        }
+
+        private fun ParsedLyrics.isInstrumentalNotice(): Boolean {
+            val notice = lines.singleOrNull { it.text.hasVisibleText() } ?: return false
+            return INSTRUMENTAL_NOTICE.matches(textKey(metadata(notice.text)))
+        }
+
+        internal suspend fun findLyricFallback(
+            sources: List<MusicSource>,
+            primary: ParsedLyrics,
+            lookup: suspend (MusicSource, (ParsedLyrics) -> Unit) -> Unit,
+        ): ParsedLyrics {
+            // One writer per slot. Keep partial hits outside the timeout, even while
+            // the same provider tries another ID or its partner is still searching.
+            val matches = arrayOfNulls<ParsedLyrics>(sources.size)
+            withTimeoutOrNull(15_000L) {
+                for (wave in sources.indices.chunked(2)) {
+                    currentCoroutineContext().ensureActive()
+                    val pending = wave.associateWith { index ->
+                        async {
+                            lookup(sources[index]) { hit ->
+                                if (matches[index] == null || (hit.isTimed && !hit.isInstrumentalNotice())) {
+                                    matches[index] = hit
+                                }
+                            }
+                        }
+                    }.toMutableMap()
+                    while (pending.isNotEmpty()) {
+                        val done = select<Int> { pending.forEach { (index, job) -> job.onAwait { index } } }
+                        pending.remove(done)
+                        val hit = matches[done] ?: continue
+                        if (hit.isTimed && !hit.isInstrumentalNotice()) {
+                            pending.values.forEach { it.cancel() }
+                            return@withTimeoutOrNull
+                        }
+                    }
+                }
+            }
+            val hits = matches.filterNotNull()
+            val lyrics = hits.filterNot { it.isInstrumentalNotice() }
+            return lyrics.firstOrNull { it.isTimed } ?: primary.takeUnless { it.isEmpty }
+                ?: lyrics.firstOrNull() ?: hits.firstOrNull() ?: ParsedLyrics()
+        }
+
         const val FALLBACK_SEARCH_TIMEOUT_MS = 3_400L
         const val RESOLVE_PROVIDER_TIMEOUT_MS = 6_000L
         const val PODCAST_RESOLVE_TIMEOUT_MS = 9_000L
@@ -1127,32 +1263,57 @@ class MusicAggregator(
             MusicSource.SODA,
         )
 
-        private val SOFT_VARIANT_TAGS: Set<String> = setOf("live", "cover")
+        private const val MAX_LYRIC_DURATION_DIFF_SECONDS = 3
+        private val NON_WORD = Regex("""[^\p{L}\p{M}\p{N}]+""")
+        private val RELEASE_YEAR = Regex("""(?<![0-9])(?:19|20)[0-9]{2}(?![0-9])""")
+        private val UNKNOWN_ARTISTS = setOf(
+            "unknown", "unknownartist", "variousartists", "未知", "未知歌手", "未知艺术家", "群星", "本地下载",
+        )
+        private val ARTIST_SEPARATOR = Regex("""[/、,;&+|]|\s+(?:feat(?:uring)?|ft)\.?\s+""")
+        private val TITLE_NOTES = Regex("""\([^()]*\)|\[[^\[\]]*]|【[^【】]*】""")
+        private val CREDIT_NOTE = Regex("""(?:feat(?:uring)?|ft)\.?\s+(.+)""")
+        private val SOUNDTRACK_NOTE = Regex("""(?:电影|电视剧|影视剧|网剧|动画|动漫|游戏)?(?:《[^》]+》)?(?:主题曲|片头曲|片尾曲|插曲|推广曲)""")
 
-        private val VARIANT_TAG_PATTERNS: List<Pair<String, Regex>> = listOf(
-            "live" to Regex("""(?<![a-z])live(?![a-z])|现场版|演唱会""", RegexOption.IGNORE_CASE),
-            "dj" to Regex("""(?<![a-z])dj(?![a-z])""", RegexOption.IGNORE_CASE),
-            "remix" to Regex("""(?<![a-z])remix(?![a-z])|混音""", RegexOption.IGNORE_CASE),
-            "instrumental" to Regex("""伴奏|纯音乐|消音|(?<![a-z])(instrumental|karaoke|ktv|off\s*vocal)(?![a-z])""", RegexOption.IGNORE_CASE),
-            "cover" to Regex("""翻唱|(?<![a-z])cover(?![a-z])""", RegexOption.IGNORE_CASE),
-            "ringtone" to Regex("""铃声|片段|高潮版|剪辑版|试听版"""),
-            "speed" to Regex("""加速版|降调版|升调版|变速|(?<![a-z])(sped\s*up|slowed|nightcore)(?![a-z])""", RegexOption.IGNORE_CASE),
-            "medley" to Regex("""串烧|合集|联唱"""),
+        private fun metadata(raw: String): String =
+            Normalizer.normalize(raw, Normalizer.Form.NFKC).lowercase(Locale.ROOT)
+
+        private fun textKey(raw: String): String = raw.replace(NON_WORD, "")
+
+        // Keep English tags on word boundaries: "Alive", "Discovery" and "Delivery" are titles.
+        private fun versionLabel(chinese: String, english: String): Regex =
+            Regex("""(?:$chinese|(?<![a-z])(?:$english)(?![a-z]))(?:\s*(?:版本?|version|ver\.?))?""")
+
+        private val VARIANT_TAG_PATTERNS = listOf(
+            "live" to versionLabel("现场|現場|演唱会|演唱會", "live|concert"),
+            "cover" to versionLabel("翻唱|翻弹|翻彈|翻奏", "cover"),
+            "dj" to Regex("""(?<![a-z])dj(?![a-z])(?:\s*版)?"""),
+            "remix" to versionLabel("混音|混剪", "remix|rmx|club mix|dance mix"),
+            "remaster" to versionLabel("重制|重製|复刻|復刻|母带重制|母帶重製", """re[- ]?master(?:ed)?"""),
+            "rerecord" to versionLabel("重录|重錄|重新录制|重新錄製", """re[- ]?record(?:ed|ing)?"""),
+            "instrumental" to versionLabel("伴奏|纯音乐|純音樂|消音", """instrumental|karaoke|ktv|off[- ]?vocal"""),
+            "acoustic" to versionLabel("不插电|不插電|原声吉他", "acoustic|unplugged"),
+            "demo" to versionLabel("小样|小樣", "demo"),
+            "speed" to versionLabel("加速", """sped[- ]?up|speed[- ]?up"""),
+            "nightcore" to Regex("""(?<![a-z])nightcore(?![a-z])"""),
+            "variable" to Regex("变速版?|變速版?"),
+            "slow" to versionLabel("慢速|减速|減速|降速", "slowed|slow motion"),
+            "pitchup" to Regex("升[调調]版?"),
+            "pitchdown" to Regex("降[调調]版?"),
+            "ringtone" to versionLabel("铃声|鈴聲|片段|高潮版|剪辑版|试听版", "ringtone|preview"),
+            "edit" to versionLabel("电台版|電台版|短版", """radio[- ]?edit|tv[- ]?size|short[- ]?ver(?:sion)?"""),
+            "medley" to versionLabel("串烧|串燒|合集|联唱|聯唱", "medley|mashup"),
         )
 
         internal fun detectedVariantTags(rawTitle: String): Set<String> {
-            if (rawTitle.isBlank()) return emptySet()
-            return buildSet {
-                for ((tag, regex) in VARIANT_TAG_PATTERNS) {
-                    if (regex.containsMatchIn(rawTitle)) add(tag)
-                }
-            }
+            val title = metadata(rawTitle)
+            return VARIANT_TAG_PATTERNS.filter { (_, pattern) -> pattern.containsMatchIn(title) }
+                .mapTo(mutableSetOf()) { it.first }
         }
 
         internal fun extractArtistTokens(rawArtist: String): List<String> =
-            rawArtist.split('/', '、', ',', '，', ';', '；', '&', '+')
-                .map { normalizeMatchTitle(it) }
-                .filter { it.isNotBlank() }
+            metadata(rawArtist).split(ARTIST_SEPARATOR)
+                .map(::textKey)
+                .filter { it.isNotBlank() && it !in UNKNOWN_ARTISTS }
                 .distinct()
 
         internal fun buildFallbackQueries(target: Song): List<String> {
@@ -1177,81 +1338,113 @@ class MusicAggregator(
             }
         }
 
+        // Keep the year, venue, remix artist, language and unknown qualifiers. Only
+        // recognized labels are interchangeable, e.g. "(Live)" and "［现场版］".
         internal fun normalizeMatchTitle(raw: String): String =
-            raw.lowercase(Locale.ROOT)
-                .replace(Regex("\\([^)]*\\)|（[^）]*）|\\[[^]]*]"), "")
-                .replace(Regex("[^\\p{L}\\p{Nd}]"), "")
+            normalizedTitle(metadata(raw), mutableSetOf(), mutableSetOf())
 
-        /**
-         * 时长容差校验：任一未知（<=0）按兼容处理；双方都已知时允许 max(15s, 12%) 偏差。
-         * 用于拦截同名但实际为 10 分钟 B 站长视频/5 分钟伴奏/电台串烧的错配候选。
-         */
+        private fun normalizedTitle(raw: String, versions: MutableSet<String>, artists: MutableSet<String>): String {
+            var title = TITLE_NOTES.replace(raw) { note ->
+                val text = note.value.drop(1).dropLast(1).trim()
+                val credit = CREDIT_NOTE.matchEntire(text)
+                when {
+                    credit != null -> {
+                        artists += extractArtistTokens(credit.groupValues[1])
+                        " "
+                    }
+                    SOUNDTRACK_NOTE.matches(text) -> " "
+                    else -> note.value
+                }
+            }
+            for ((tag, pattern) in VARIANT_TAG_PATTERNS) {
+                title = pattern.replace(title) {
+                    versions += tag
+                    " $tag "
+                }
+            }
+            return textKey(title)
+        }
+
+        private data class Recording(
+            val title: String,
+            val versions: Set<String>,
+            val artists: Set<String>,
+        )
+
+        private fun recording(song: Song): Recording? {
+            val artists = extractArtistTokens(song.artist).toMutableSet()
+            if (artists.isEmpty()) return null
+            val versions = mutableSetOf<String>()
+            val title = normalizedTitle(metadata(song.name), versions, artists)
+            if (title.isEmpty()) return null
+            // Accept explicit release labels, not an arbitrary word in an album name
+            // like "Live Forever" or the fact a release is a compilation (合集).
+            val album = metadata(song.album).trim()
+            if (album.isNotEmpty()) {
+                val labels = TITLE_NOTES.findAll(album).flatMap { detectedVariantTags(it.value) }.toMutableSet()
+                for ((tag, pattern) in VARIANT_TAG_PATTERNS) {
+                    if (pattern.findAll(album).any { it.range.last == album.lastIndex }) labels += tag
+                }
+                labels.remove("medley")
+                if (labels.isNotEmpty()) {
+                    versions += labels
+                    versions += RELEASE_YEAR.findAll(album).map { it.value }
+                }
+            }
+            if (song.source == MusicSource.FIVESING.id) {
+                val type = song.extra["songtype"]?.takeIf(String::isNotBlank) ?: song.id.substringAfter('|', "")
+                when (type.lowercase(Locale.ROOT)) {
+                    "fc" -> versions += "cover"
+                    "bz" -> versions += "instrumental"
+                }
+            }
+            return Recording(title, versions, artists)
+        }
+
+        internal fun selectLyricFallbackCandidate(target: Song, candidates: List<Song>): Song? =
+            selectRecording(target, candidates, strictTiming = true)
+
+        internal fun selectFallbackCandidate(target: Song, candidates: List<Song>): Song? =
+            selectRecording(target, candidates, strictTiming = target.isVip)
+
         internal fun durationCompatible(targetSeconds: Int, candidateSeconds: Int): Boolean {
             if (targetSeconds <= 0 || candidateSeconds <= 0) return true
-            val tolerance = maxOf(15, (targetSeconds * 0.12).toInt())
+            // A long track must not gain a minute of tolerance. Be stricter on short tracks.
+            val tolerance = (minOf(targetSeconds, candidateSeconds) / 20).coerceIn(3, 10)
             return kotlin.math.abs(targetSeconds - candidateSeconds) <= tolerance
         }
 
-        /**
-         * 从候选搜索结果中按综合得分选取最匹配目标曲目的条目：
-         * 1) 规范化标题互相包含；2) 时长兼容；3) 目标非 Live/DJ/伴奏/翻唱等变体时严厉拦截变体错配；
-         * 4) 综合精确标题、主唱/多歌手重合度与时长接近度打分择优。
-         */
-        internal fun selectFallbackCandidate(target: Song, candidates: List<Song>): Song? {
-            val tName = normalizeMatchTitle(target.name)
-            if (tName.isBlank()) return null
-            val targetVariants = detectedVariantTags(target.name)
-            val targetArtists = extractArtistTokens(target.artist)
-            val primaryArtist = targetArtists.firstOrNull().orEmpty()
+        private fun selectRecording(target: Song, candidates: List<Song>, strictTiming: Boolean): Song? {
+            val original = recording(target) ?: return null
+            var best: Song? = null
+            var bestDiff = Int.MAX_VALUE
+            var bestCredits = false
+            for (candidate in candidates) {
+                val diff = if (target.duration > 0 && candidate.duration > 0) {
+                    kotlin.math.abs(target.duration - candidate.duration)
+                } else Int.MAX_VALUE
+                if (!durationCompatible(target.duration, candidate.duration)) continue
+                if (strictTiming && diff != Int.MAX_VALUE && diff > MAX_LYRIC_DURATION_DIFF_SECONDS) continue
 
-            var bestSong: Song? = null
-            var bestScore = Int.MIN_VALUE
+                val other = recording(candidate) ?: continue
+                if (original.title != other.title || original.versions != other.versions) continue
+                val sameCredits = original.artists == other.artists
+                // A provider may omit secondary credits. Never accept just a guest
+                // in common, a new collaborator or missing credits at unknown timing.
+                if (!sameCredits && !(other.artists.size == 1 &&
+                    other.artists.first() == original.artists.first() &&
+                    diff <= MAX_LYRIC_DURATION_DIFF_SECONDS)
+                ) continue
 
-            for (c in candidates) {
-                val cn = normalizeMatchTitle(c.name)
-                if (cn.isBlank() || !(cn.contains(tName) || tName.contains(cn))) continue
-                if (!durationCompatible(target.duration, c.duration)) continue
-
-                val candVariants = detectedVariantTags(c.name)
-                val extraUnwantedVariants = candVariants - targetVariants
-                // Hard-reject DJ / Remix / Instrumental / Ringtone / Speed / Medley mismatches;
-                // softly penalize Live / Cover so studio always wins when available while
-                // preserving last-resort fallback if only a Live version exists.
-                if (extraUnwantedVariants.any { it !in SOFT_VARIANT_TAGS }) continue
-
-                var score = if (cn == tName) 100 else 40
-                if (extraUnwantedVariants.isNotEmpty()) {
-                    score -= 90 * extraUnwantedVariants.size
-                } else if (targetVariants.isNotEmpty() && candVariants == targetVariants) {
-                    score += 25
-                }
-
-                val candArtists = extractArtistTokens(c.artist)
-                if (targetArtists.isNotEmpty() && candArtists.isNotEmpty()) {
-                    val primaryMatched = primaryArtist.isNotEmpty() && candArtists.any { ca ->
-                        ca == primaryArtist || ca.contains(primaryArtist) || primaryArtist.contains(ca)
-                    }
-                    val anyOverlap = candArtists.any { ca ->
-                        targetArtists.any { ta -> ca == ta || ca.contains(ta) || ta.contains(ca) }
-                    }
-                    score += when {
-                        primaryMatched -> 80
-                        anyOverlap -> 50
-                        else -> -25
-                    }
-                }
-
-                if (target.duration > 0 && c.duration > 0) {
-                    val diff = kotlin.math.abs(target.duration - c.duration)
-                    score += (30 - diff.coerceAtMost(30))
-                }
-
-                if (score > bestScore) {
-                    bestScore = score
-                    bestSong = c
+                if (best == null || (sameCredits && !bestCredits) ||
+                    (sameCredits == bestCredits && diff < bestDiff)
+                ) {
+                    best = candidate
+                    bestDiff = diff
+                    bestCredits = sameCredits
                 }
             }
-            return bestSong
+            return best
         }
 
         internal fun <T> interleaveResults(lists: List<List<T>>): List<T> {

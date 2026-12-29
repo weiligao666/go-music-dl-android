@@ -49,11 +49,10 @@ class KugouProvider(initialCookie: String = "") : MusicProvider {
     override fun searchSongs(keyword: String, limit: Int, page: Int): List<Song> {
         val q = HttpClientFactory.urlEncode(keyword)
         val p = page.coerceAtLeast(1)
-        val url = "http://songsearch.kugou.com/song_search_v2?keyword=$q&platform=WebFilter&format=json&page=$p&pagesize=${limit.coerceIn(1, 30)}&userid=-1&clientver=&tag=em&filter=2&iscorrection=1&privilege_filter=0&_=${System.currentTimeMillis()}"
+        val url = "https://songsearch.kugou.com/song_search_v2?keyword=$q&platform=WebFilter&format=json&page=$p&pagesize=${limit.coerceIn(1, 30)}&userid=-1&clientver=&tag=em&filter=2&iscorrection=1&privilege_filter=0&_=${System.currentTimeMillis()}"
         val text = HttpClientFactory.getString(
             url,
             headers = mapOf("User-Agent" to HttpClientFactory.UA_ANDROID_SEARCH),
-            randomIp = true,
         )
         val lists = JSONObject(text).optJSONObject("data")?.optJSONArray("lists") ?: return emptyList()
         val songs = mutableListOf<Song>()
@@ -366,32 +365,85 @@ class KugouProvider(initialCookie: String = "") : MusicProvider {
     }
 
     override fun getLyrics(song: Song): ParsedLyrics {
-        val hash = song.extra["hash"]?.ifBlank { null } ?: song.id
-        if (hash.isBlank()) return ParsedLyrics()
-        val searchUrl = "http://krcs.kugou.com/search?ver=1&client=mobi&duration=${song.duration * 1000}&hash=$hash&album_audio_id="
-        val searchText = HttpClientFactory.getString(searchUrl, headers = mobileHeaders(), randomIp = true)
-        val cand = JSONObject(searchText).optJSONArray("candidates")?.optJSONObject(0) ?: return ParsedLyrics()
-        val id = cand.str("id")
-        val accessKey = cand.str("accesskey")
-        if (id.isEmpty() || accessKey.isEmpty()) return ParsedLyrics()
-        val dlUrl = "http://lyrics.kugou.com/download?ver=1&client=pc&id=$id&accesskey=$accessKey&fmt=krc&charset=utf8"
-        val dlObj = JSONObject(HttpClientFactory.getString(dlUrl, headers = mobileHeaders(), randomIp = true))
+        fun request(url: String) = JSONObject(HttpClientFactory.getString(url, headers = mobileHeaders(), randomIp = true))
+        return readKugouLyrics(song, search = { hash ->
+            request("http://krcs.kugou.com/search?ver=1&client=mobi&duration=${song.duration * 1000L}&hash=${HttpClientFactory.urlEncode(hash)}&album_audio_id=")
+        }, download = { id, key ->
+            request("http://lyrics.kugou.com/download?ver=1&client=pc&id=${HttpClientFactory.urlEncode(id)}&accesskey=${HttpClientFactory.urlEncode(key)}&fmt=krc&charset=utf8")
+        })
+    }
+
+    internal fun readKugouLyrics(
+        song: Song, search: (String) -> JSONObject, download: (String, String) -> JSONObject,
+    ): ParsedLyrics {
+        // The selected SQ/HQ hash and the standard file hash need not have the same lyric index.
+        val hashes = listOfNotNull(
+            song.extra["hash"]?.ifBlank { null } ?: song.id, song.extra["file_hash"], song.extra["hq_hash"],
+            song.extra["sq_hash"], song.extra["res_hash"],
+        ).filter { it.isNotBlank() }.distinctBy { it.lowercase() }
+        val tried = mutableSetOf<Pair<String, String>>()
+        var fallback = ParsedLyrics()
+        for (hash in hashes.take(3)) {
+            if (Thread.currentThread().isInterrupted || tried.size >= 3) break
+            val response = try { search(hash) } catch (_: Exception) { continue }
+            val rows = response.optJSONArray("candidates") ?: continue
+            val candidates = (0 until rows.length()).mapNotNull { rows.optJSONObject(it) }
+                .filter { candidate ->
+                    val file = candidate.firstStr("hash", "filehash", "file_hash")
+                    (file.isBlank() || hashes.any { it.equals(file, ignoreCase = true) }) &&
+                        matchesLyricCandidate(song, candidate)
+                }
+                .sortedWith(compareBy<JSONObject> { it.firstStr("hash", "filehash", "file_hash").isEmpty() }
+                    .thenBy { it.firstStr("song", "songname", "songName").isEmpty() }
+                    .thenBy { it.optInt("contenttype") == 2 }.thenByDescending { it.optInt("trans") })
+            for (candidate in candidates) {
+                if (Thread.currentThread().isInterrupted || tried.size >= 3) return fallback
+                val id = candidate.str("id")
+                val key = candidate.firstStr("accesskey", "accessKey")
+                if (id.isBlank() || key.isBlank() || !tried.add(id to key)) continue
+                val parsed = try { parseLyricDownload(download(id, key), candidate) } catch (_: Exception) { continue }
+                if (parsed.isEmpty) continue
+                if (parsed.isTimed) return parsed
+                if (fallback.isEmpty) fallback = parsed
+            }
+            if (!fallback.isEmpty) return fallback
+        }
+        return fallback
+    }
+
+    private fun matchesLyricCandidate(song: Song, candidate: JSONObject): Boolean {
+        val title = candidate.firstStr("song", "songname", "songName")
+        val artist = candidate.firstStr("singer", "singername", "singerName")
+        val duration = candidate.optLong("duration")
+        // The mobile result normally uses milliseconds, but some rows report seconds.
+        if (song.duration > 0 && duration > 0 && kotlin.math.abs(duration - song.duration) > 3 &&
+            kotlin.math.abs(duration - song.duration * 1000L) > 3_000L) return false
+        if (title.isNotEmpty() && song.name.isNotEmpty() &&
+            MusicAggregator.normalizeMatchTitle(title) != MusicAggregator.normalizeMatchTitle(song.name)) return false
+        val expected = MusicAggregator.extractArtistTokens(song.artist)
+        val actual = MusicAggregator.extractArtistTokens(artist)
+        return expected.isEmpty() || actual.isEmpty() || actual.toSet() == expected.toSet()
+    }
+
+    private fun parseLyricDownload(dlObj: JSONObject, candidate: JSONObject): ParsedLyrics {
         val content = dlObj.str("content")
         if (content.isEmpty()) return ParsedLyrics()
-        return if (dlObj.optInt("contenttype") == 2 || dlObj.str("fmt") == "lrc") {
+        if (content.startsWith("[")) return LyricParser.parseMusic(content)
+        val format = dlObj.str("fmt")
+        val type = dlObj.optInt("contenttype", if (format.isBlank()) candidate.optInt("contenttype") else 0)
+        return if (type == 2 || format.equals("lrc", ignoreCase = true)) {
             val lrc = String(CryptoUtils.base64Decode(content), Charsets.UTF_8)
-            LyricParser.parseAuto(lrc)
+            LyricParser.parseMusic(lrc)
         } else {
             val krc = CryptoUtils.decryptKrcBase64(content)
-            LyricParser.parseKrc(krc)
+            LyricParser.parseMusic(krc)
         }
     }
 
     override fun getSongById(songId: String): Song? {
         val text = HttpClientFactory.getString(
-            "http://m.kugou.com/app/i/getSongInfo.php?cmd=playInfo&hash=$songId",
+            "https://m.kugou.com/app/i/getSongInfo.php?cmd=playInfo&hash=$songId",
             headers = mobileHeaders(),
-            randomIp = true,
         )
         val obj = JSONObject(text)
         val name = obj.str("songName")

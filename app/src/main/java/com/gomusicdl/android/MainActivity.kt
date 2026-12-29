@@ -92,6 +92,8 @@ import com.gomusicdl.android.ui.components.StartupPermissionStatus
 import com.gomusicdl.android.ui.components.StartupPermissionStep
 import com.gomusicdl.android.ui.components.SurroundAudioBottomSheet
 import com.gomusicdl.android.ui.components.SwitchSourceBottomSheet
+import com.gomusicdl.android.ui.components.SongDetailsSheet
+import com.gomusicdl.android.ui.components.SongShareSheet
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -810,19 +812,18 @@ private fun GoMusicRoot(
             )
         }
 
+        ui.songDetails?.let { SongDetailsSheet(it, playback, vm) }
+        ui.songToShare?.let { SongShareSheet(it, vm::closeSongShare) }
         ui.songForSwitchSource?.let { song ->
             SwitchSourceBottomSheet(
                 targetSong = song,
                 alternatives = ui.alternativeSources,
                 isLoading = ui.isLoadingAlternatives,
                 onSelect = { alt ->
-                    if (playback.currentSong?.uniqueKey == song.uniqueKey) {
-                        vm.playerController.replaceCurrentSongWithSource(alt)
-                    } else {
-                        vm.playerController.playSong(alt)
-                    }
-                    vm.showToast("已切换至 ${alt.sourceEnum().displayName}")
+                    vm.playerController.playSelectedSource(song, alt)
                 },
+                showRestore = playback.currentSong?.uniqueKey == song.uniqueKey && playback.selectedSourceSong != null,
+                preferDownloads = settings.preferLocalDownloadedPlayback,
                 onDismiss = vm::closeSwitchSource,
             )
         }

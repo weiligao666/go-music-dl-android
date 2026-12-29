@@ -26,6 +26,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.filled.PlaylistAdd
 import androidx.compose.material.icons.automirrored.filled.QueueMusic
@@ -35,6 +36,7 @@ import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.FavoriteBorder
 import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
@@ -79,12 +81,14 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.viewmodel.compose.viewModel
 import coil.compose.AsyncImage
 import com.gomusicdl.android.model.LocalCollection
 import com.gomusicdl.android.model.MusicSource
 import com.gomusicdl.android.model.Playlist
 import com.gomusicdl.android.model.Song
 import com.gomusicdl.android.player.PlaybackUiState
+import com.gomusicdl.android.ui.AppViewModel
 import com.gomusicdl.android.ui.QrLoginUiState
 import com.gomusicdl.android.ui.theme.Pace
 import com.gomusicdl.android.ui.theme.sourceBadgeColor
@@ -265,6 +269,17 @@ fun SongRow(
                     )
                 }
                 DropdownMenu(expanded = menuExpanded, onDismissRequest = { menuExpanded = false }) {
+                    val vm = viewModel<AppViewModel>(factory = AppViewModel.Factory)
+                    DropdownMenuItem(
+                        text = { Text(if (song.isLocal) "文件详情" else "歌曲详情") },
+                        leadingIcon = { Icon(Icons.Default.Info, null) },
+                        onClick = { menuExpanded = false; vm.openSongDetails(song) },
+                    )
+                    DropdownMenuItem(
+                        text = { Text("分享音乐") },
+                        leadingIcon = { Icon(Icons.Default.Share, null) },
+                        onClick = { menuExpanded = false; vm.openSongShare(song) },
+                    )
                     DropdownMenuItem(
                         text = { Text("下一首播放") },
                         leadingIcon = { Icon(Icons.AutoMirrored.Filled.QueueMusic, null) },
@@ -294,12 +309,14 @@ fun SongRow(
                             onClick = { menuExpanded = false; onDeleteLocalFile() },
                         )
                     }
-                    if (!song.isLocal) {
+                    if (song.source != MusicSource.PODCAST.id) {
                         DropdownMenuItem(
                             text = { Text("跨平台换源") },
                             leadingIcon = { Icon(Icons.Default.SwapHoriz, null) },
                             onClick = { menuExpanded = false; onSwitchSource() },
                         )
+                    }
+                    if (!song.isLocal) {
                         DropdownMenuItem(
                             text = { Text("下载音频 (${song.formatDuration()})") },
                             leadingIcon = { Icon(Icons.Default.Download, null) },
@@ -339,6 +356,7 @@ fun PlaylistRowCard(
             Spacer(Modifier.height(4.dp))
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 SourcePill(playlist.source)
+                if (playlist.extra["partial"] == "true") TagPill("部分曲目", MaterialTheme.colorScheme.secondary)
                 if (playlist.isAlbum) TagPill("专辑", MaterialTheme.colorScheme.primary)
                 if (badgeText.isNotBlank()) TagPill(badgeText, MaterialTheme.colorScheme.tertiary)
                 Text(
@@ -547,6 +565,8 @@ fun SwitchSourceBottomSheet(
     isLoading: Boolean,
     onSelect: (Song) -> Unit,
     onDismiss: () -> Unit,
+    showRestore: Boolean = false,
+    preferDownloads: Boolean = false,
 ) {
     ModalBottomSheet(onDismissRequest = onDismiss) {
         Column(
@@ -556,6 +576,13 @@ fun SwitchSourceBottomSheet(
                 .padding(bottom = 24.dp),
         ) {
             PaceHeader("跨平台换源")
+            if (preferDownloads) {
+                Text("优先播放本地已下载文件，未命中时使用所选平台。",
+                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            if (showRestore) {
+                TextButton(onClick = { onSelect(targetSong); onDismiss() }) { Text("恢复原曲") }
+            }
             Text(targetSong.name, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
             Spacer(Modifier.height(8.dp))
             if (isLoading) {
@@ -580,7 +607,8 @@ fun SwitchSourceBottomSheet(
                                 Text(alt.name, maxLines = 1, overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.Medium)
                                 Text("${alt.artist} · ${alt.formatDuration()}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             }
-                            TagPill(alt.qualityTag(), MaterialTheme.colorScheme.secondary)
+                            val sample = alt.source == MusicSource.APPLE.id || alt.extra["is_preview"] == "true"
+                            TagPill(if (sample) "试听" else alt.qualityTag(), MaterialTheme.colorScheme.secondary)
                         }
                     }
                 }

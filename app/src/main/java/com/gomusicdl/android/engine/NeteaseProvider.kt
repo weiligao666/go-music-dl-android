@@ -51,24 +51,28 @@ class NeteaseProvider(initialCookie: String = "") : MusicProvider {
         if (cookie.isNotBlank()) put("Cookie", cookie)
     }
 
-    private fun postWeApi(url: String, payload: JSONObject): JSONObject {
-        val (params, encSecKey) = CryptoUtils.neteaseEncryptWeApi(payload.toString())
-        val (text, _) = HttpClientFactory.postForm(
-            url = url,
-            formParams = mapOf("params" to params, "encSecKey" to encSecKey),
-            headers = baseHeaders(),
-            randomIp = true,
-        )
-        return JSONObject(text)
+    private fun hasMusicSession(): Boolean {
+        val value = HttpClientFactory.parseCookieMap(cookie)["MUSIC_U"].orEmpty()
+        return value.isNotBlank() && !value.equals("null", ignoreCase = true)
     }
 
-    private fun postEApi(url: String, payload: JSONObject): JSONObject {
+    private fun postWeApi(url: String, payload: JSONObject, deadlineNs: Long? = null): JSONObject {
+        val (params, encSecKey) = CryptoUtils.neteaseEncryptWeApi(payload.toString())
+        return postApiForm(url, mapOf("params" to params, "encSecKey" to encSecKey), deadlineNs)
+    }
+
+    private fun postEApi(url: String, payload: JSONObject, deadlineNs: Long? = null): JSONObject {
         val encrypted = CryptoUtils.neteaseEncryptEApi(url, payload.toString())
+        return postApiForm(url, mapOf("params" to encrypted), deadlineNs)
+    }
+
+    private fun postApiForm(url: String, fields: Map<String, String>, deadlineNs: Long?): JSONObject {
         val (text, _) = HttpClientFactory.postForm(
             url = url,
-            formParams = mapOf("params" to encrypted),
+            formParams = fields,
             headers = baseHeaders(),
-            randomIp = true,
+            randomIp = url != DOWNLOAD_EAPI && url != DOWNLOAD_WEAPI,
+            deadlineNs = deadlineNs,
         )
         return JSONObject(text)
     }
@@ -118,11 +122,7 @@ class NeteaseProvider(initialCookie: String = "") : MusicProvider {
                             buildList {
                                 for (i in 0 until minOf(songs.length(), count)) {
                                     val item = songs.optJSONObject(i) ?: continue
-                                    val privilege = item.optJSONObject("privilege")
-                                    val fee = item.optInt("fee", privilege?.optInt("fee") ?: 0)
-                                    if (fee == 1 || fee == 4 || (privilege?.optInt("st") ?: 0) < 0 ||
-                                        item.optJSONObject("noCopyrightRcmd") != null
-                                    ) continue
+                                    if (!allowsSimilarTrack(item)) continue
                                     parseTrackObject(item)?.let(::add)
                                 }
                             }
@@ -132,6 +132,17 @@ class NeteaseProvider(initialCookie: String = "") : MusicProvider {
                 }
             })
         }
+    }
+
+    internal fun allowsSimilarTrack(item: JSONObject): Boolean {
+        val privilege = item.optJSONObject("privilege")
+        val fee = item.optInt("fee")
+        val privilegeFee = privilege?.optInt("fee") ?: 0
+        if (fee == 4 || privilegeFee == 4 || item.optInt("st") < 0 || (privilege?.optInt("st") ?: 0) < 0 ||
+            item.optJSONObject("noCopyrightRcmd") != null
+        ) return false
+        // A session only admits a candidate. Playback still needs a full stream from the provider.
+        return (fee != 1 && privilegeFee != 1) || hasMusicSession()
     }
 
     override fun searchPlaylists(keyword: String, limit: Int, page: Int): List<Playlist> {
@@ -200,22 +211,36 @@ class NeteaseProvider(initialCookie: String = "") : MusicProvider {
     override fun resolveStream(song: Song, quality: AudioQuality): ResolvedStream? {
         val songId = song.extra["song_id"]?.ifBlank { null } ?: song.id
         val idNum = songId.toLongOrNull() ?: return null
-        val levels = levelsForQuality(quality)
+        return selectStreamForQuality(
+            quality,
+            fetch = { level, deadline -> tryEApiUrl(idNum, level, deadline) },
+            fallback = { deadline -> tryWeApiUrl(songId, quality, deadline) },
+        )
+    }
+
+    internal fun selectStreamForQuality(
+        quality: AudioQuality,
+        nowNs: () -> Long = System::nanoTime,
+        fetch: (level: String, deadlineNs: Long) -> ResolvedStream?,
+        fallback: (deadlineNs: Long) -> ResolvedStream?,
+    ): ResolvedStream? {
+        val deadline = nowNs() + TimeUnit.MILLISECONDS.toNanos(MusicAggregator.RESOLVE_PROVIDER_TIMEOUT_MS - 500L)
+        val checkIntermediate = quality == AudioQuality.AUTO && hasMusicSession()
         var previewFallback: ResolvedStream? = null
-        for (level in levels) {
-            val stream = tryEApiUrl(idNum, level) ?: continue
+        for (level in levelsForQuality(quality)) {
+            if (Thread.currentThread().isInterrupted || deadline - nowNs() <= 0L) return previewFallback
+            if (previewFallback != null && !checkIntermediate && level != "standard") continue
+            // Leave time for a standard-quality response when premium tiers only offer previews.
+            val tierDeadline = if (checkIntermediate && level != "standard") {
+                deadline - TimeUnit.SECONDS.toNanos(1)
+            } else deadline
+            if (tierDeadline - nowNs() <= 0L) continue
+            val stream = fetch(level, tierDeadline) ?: continue
             if (!stream.isPreview) return stream
             if (previewFallback == null) previewFallback = stream
-            // If a high tier returns a trial clip (e.g. VIP lossless), check standard once for a
-            // free full version before handing off quickly to cross-source fallback.
-            if (level != "standard") {
-                val std = tryEApiUrl(idNum, "standard")
-                if (std != null && !std.isPreview) return std
-            }
-            break
         }
-        // Fallback to WEAPI
-        val weApi = tryWeApiUrl(songId, quality)
+        if (Thread.currentThread().isInterrupted || deadline - nowNs() <= 0L) return previewFallback
+        val weApi = fallback(deadline)
         if (weApi != null && !weApi.isPreview) return weApi
         return previewFallback ?: weApi
     }
@@ -233,7 +258,7 @@ class NeteaseProvider(initialCookie: String = "") : MusicProvider {
         AudioQuality.STANDARD, AudioQuality.LOW, AudioQuality.PREVIEW -> listOf("standard")
     }
 
-    private fun tryEApiUrl(songId: Long, level: String): ResolvedStream? {
+    private fun tryEApiUrl(songId: Long, level: String, deadlineNs: Long): ResolvedStream? {
         return try {
             val headerJson = if (level == "vivid") {
                 """{"os":"android","appver":"9.5.61","osver":"","deviceId":"pyncm!","requestId":"12345678"}"""
@@ -246,7 +271,7 @@ class NeteaseProvider(initialCookie: String = "") : MusicProvider {
                 put("encodeType", if (level == "vivid") "mp3" else "flac")
                 put("header", headerJson)
             }
-            val resp = postEApi(DOWNLOAD_EAPI, payload)
+            val resp = postEApi(DOWNLOAD_EAPI, payload, deadlineNs)
             val data = resp.optJSONArray("data")?.optJSONObject(0) ?: return null
             val url = data.str("url").ensureHttps()
             if (url.isEmpty()) return null
@@ -271,7 +296,7 @@ class NeteaseProvider(initialCookie: String = "") : MusicProvider {
         }
     }
 
-    private fun tryWeApiUrl(songId: String, quality: AudioQuality): ResolvedStream? {
+    private fun tryWeApiUrl(songId: String, quality: AudioQuality, deadlineNs: Long): ResolvedStream? {
         return try {
             val br = when (quality) {
                 AudioQuality.STANDARD, AudioQuality.LOW -> 128_000
@@ -282,7 +307,7 @@ class NeteaseProvider(initialCookie: String = "") : MusicProvider {
                 put("ids", JSONArray().put(songId))
                 put("br", br)
             }
-            val resp = postWeApi(DOWNLOAD_WEAPI, payload)
+            val resp = postWeApi(DOWNLOAD_WEAPI, payload, deadlineNs)
             val data = resp.optJSONArray("data")?.optJSONObject(0) ?: return null
             val url = data.str("url").ensureHttps()
             if (url.isEmpty()) return null
@@ -311,22 +336,10 @@ class NeteaseProvider(initialCookie: String = "") : MusicProvider {
             put("tv", -1)
             put("rv", -1)
             put("yv", -1)
+            put("ytv", -1)
+            put("yrv", -1)
         }
-        val resp = postWeApi(LYRIC_API, payload)
-        if (resp.optInt("code") != 200) return ParsedLyrics()
-        val yrcRaw = resp.optJSONObject("yrc")?.str("lyric").orEmpty()
-        val lrcRaw = resp.optJSONObject("lrc")?.str("lyric").orEmpty()
-        val transRaw = resp.optJSONObject("tlyric")?.str("lyric").orEmpty()
-        val romaRaw = resp.optJSONObject("romalrc")?.str("lyric").orEmpty()
-        val orig = when {
-            yrcRaw.isNotBlank() -> LyricParser.parseYrc(yrcRaw).ifEmpty { LyricParser.parseLrc(lrcRaw) }
-            lrcRaw.isNotBlank() -> LyricParser.parseLrc(lrcRaw)
-            else -> emptyList()
-        }
-        if (orig.isEmpty()) return ParsedLyrics()
-        val trans = if (transRaw.isNotBlank()) LyricParser.parseLrc(transRaw) else emptyList()
-        val roma = if (romaRaw.isNotBlank()) LyricParser.parseLrc(romaRaw) else emptyList()
-        return LyricParser.mergeTracks(orig, trans, roma)
+        return parseLyrics(postWeApi(LYRIC_API, payload))
     }
 
     override fun getSongById(songId: String): Song? {
@@ -755,6 +768,20 @@ class NeteaseProvider(initialCookie: String = "") : MusicProvider {
     }
 
     companion object {
+        internal fun parseLyrics(response: JSONObject): ParsedLyrics {
+            if (response.optInt("code") != 200) return ParsedLyrics()
+            fun raw(name: String) = response.optJSONObject(name)?.str("lyric").orEmpty()
+            fun captions(name: String) = LyricParser.parseAuto(raw(name)).lines
+            val lrc = LyricParser.parseMusic(raw("lrc"))
+            val plain = lrc.lines.takeIf { lrc.isTimed }.orEmpty()
+            val words = LyricParser.parseAuto(raw("yrc")).lines
+            if (plain.isEmpty() && words.isEmpty()) return lrc
+            val combined = LyricAlignment.combine(
+                words, plain, captions("tlyric"), captions("romalrc"), captions("ytlrc"), captions("yromalrc"),
+            )
+            return LyricParser.mergeTracks(combined)
+        }
+
         private const val REFERER = "https://music.163.com/"
         private const val SEARCH_API = "https://interface3.music.163.com/eapi/cloudsearch/pc"
         private const val SIMILAR_SONGS_API = "https://music.163.com/weapi/v1/discovery/simiSong"

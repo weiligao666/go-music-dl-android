@@ -9,6 +9,7 @@ import android.net.Uri
 import android.os.PowerManager
 import android.os.SystemClock
 import android.util.Log
+import androidx.annotation.OptIn
 import androidx.core.content.ContextCompat
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
@@ -16,6 +17,7 @@ import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
+import androidx.media3.common.util.UnstableApi
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
 import com.gomusicdl.android.data.AppRepository
@@ -28,9 +30,9 @@ import com.gomusicdl.android.engine.HeartRecommendations
 import com.gomusicdl.android.engine.HttpClientFactory
 import com.gomusicdl.android.engine.MusicAggregator
 import com.gomusicdl.android.engine.heartTrackKey
+import com.gomusicdl.android.model.AppSettings
 import com.gomusicdl.android.model.AudioQuality
 import com.gomusicdl.android.model.DownloadTask
-import com.gomusicdl.android.model.ListeningSessionClock
 import com.gomusicdl.android.model.MusicSource
 import com.gomusicdl.android.model.ParsedLyrics
 import com.gomusicdl.android.model.PlayMode
@@ -50,6 +52,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -89,7 +92,16 @@ data class PlaybackUiState(
     val heartNotice: String = "",
     val statusNotice: String = "",
     val errorMessage: String = "",
+    // The queue, favourites and custom lyrics keep the original currentSong identity.
+    val selectedSourceSong: Song? = null,
+    val actualSong: Song? = null,
 ) {
+    internal val outsideQueue: Boolean
+        get() = currentSong != null && currentIndex < 0 && queue.isNotEmpty()
+
+    internal val repeatMode: Int
+        get() = effectiveRepeatMode(playMode, queue.size + (if (outsideQueue) 1 else 0), sleepAfterCurrentTrack)
+
     val effectiveLyricPositionMs: Long
         get() = (positionMs + lyricOffsetMs).coerceAtLeast(0L)
 
@@ -98,6 +110,59 @@ data class PlaybackUiState(
 }
 
 internal enum class PlaybackToggleAction { PAUSE, PLAY_CONNECTED, PLAY_AFTER_RESOLVE, RESOLVE }
+
+internal data class PlaybackSourceRequest(
+    val recording: Song,
+    val checkDownloads: Boolean,
+    val allowFallback: Boolean,
+)
+
+internal data class PlaybackAudio(
+    val song: Song,
+    val stream: ResolvedStream,
+    val localMatch: LocalAudioMatch? = null,
+)
+
+/** Playback and preloading follow the same local-first decision before any stream lookup. */
+internal suspend fun PlaybackSourceRequest.resolveAudio(
+    findDownload: suspend (Song) -> LocalAudioMatch?,
+    resolveStream: suspend (Song, Boolean) -> Pair<Song, ResolvedStream>?,
+): PlaybackAudio? {
+    val match = if (checkDownloads) findDownload(recording) else null
+    currentCoroutineContext().ensureActive()
+    if (match != null) {
+        return PlaybackAudio(recording, ResolvedStream(
+            url = match.uri, ext = match.ext, bitrate = match.bitrate, size = match.size,
+        ), match)
+    }
+    val (song, stream) = resolveStream(recording, allowFallback) ?: return null
+    return PlaybackAudio(song, stream)
+}
+
+/** Choosing the original entry explicitly restores its normal local/online playback policy. */
+internal fun PlaybackUiState.selectionFor(owner: Song, chosen: Song?): Song? = when {
+    chosen != null -> chosen.takeUnless { it.uniqueKey == owner.uniqueKey }
+    currentSong?.uniqueKey == owner.uniqueKey -> selectedSourceSong
+    else -> null
+}
+
+/** An explicit choice applies to this queue entry, including retries and quality changes. */
+internal fun PlaybackUiState.sourceRequest(
+    owner: Song,
+    settings: AppSettings,
+    refresh: Boolean = false,
+    explicitQuality: AudioQuality? = null,
+): PlaybackSourceRequest {
+    val chosen = selectionFor(owner, null)
+    val recording = chosen ?: owner
+    return PlaybackSourceRequest(
+        recording = recording,
+        // Manual selection only pins the online provider. Keep the user's data-saving preference.
+        checkDownloads = settings.preferLocalDownloadedPlayback &&
+            !recording.isLocal && !refresh && explicitQuality == null,
+        allowFallback = chosen == null && settings.autoSwitchSource && owner.source != MusicSource.PODCAST.id,
+    )
+}
 
 internal fun playbackToggleAction(
     isResolving: Boolean,
@@ -116,6 +181,14 @@ internal data class PlaybackQueueReorderResult(
     val queue: List<Song>,
     val currentIndex: Int,
 )
+
+/** A selection from outside the queue plays temporarily, without overwriting the current slot. */
+internal fun PlaybackUiState.queueForSourceSelection(owner: Song): PlaybackQueueReorderResult {
+    val songs = queue.ifEmpty { listOf(owner) }
+    val index = if (songs.getOrNull(currentIndex)?.uniqueKey == owner.uniqueKey) currentIndex
+        else songs.indexOfFirst { it.uniqueKey == owner.uniqueKey }
+    return PlaybackQueueReorderResult(songs, index)
+}
 
 internal fun movePlaybackQueueItem(
     queue: List<Song>,
@@ -203,7 +276,7 @@ internal fun prunePlaybackQueue(
     }
     val newIdx = when {
         remaining.isEmpty() -> -1
-        currentIndex < 0 -> 0
+        currentIndex < 0 -> if (currentRemoved) 0 else -1
         currentRemoved -> (currentIndex - removedBeforeCurrent).coerceIn(0, remaining.lastIndex)
         else -> (currentIndex - removedBeforeCurrent).coerceIn(0, remaining.lastIndex)
     }
@@ -260,6 +333,7 @@ class PlayerController(
 
     private data class PreloadedTrack(
         val song: Song,
+        val actualSong: Song,
         val stream: ResolvedStream,
         val playUri: String,
         val notice: String,
@@ -280,11 +354,18 @@ class PlayerController(
     private var playbackIntentGeneration: Long = 0L
     private var activeQuality: AudioQuality? = null
     private var activeExplicitQuality: AudioQuality? = null
+    private var resolvingExplicitQuality: AudioQuality? = null
     private var activePlaybackUri: String? = null
-    private var activeLocalMatch: LocalAudioMatch? = null
     private var streamRefreshAttempted = false
     private var autoSkipCount: Int = 0
-    private var lyricJob: Job? = null
+    private val lyricLoader = PlaybackLyricLoader(
+        scope = scope,
+        readImported = repository.importedLyrics::read,
+        readLocal = ::readLocalLyrics,
+        fetch = aggregator::getLyrics,
+        fetchExact = aggregator::getLyricsExact,
+    )
+    private var manualLyricRequest = 0L
     private var sleepJob: Job? = null
     private var volumeFadeJob: Job? = null
     private val recommender = HeartRecommendations(aggregator)
@@ -304,18 +385,21 @@ class PlayerController(
     private var pendingResumeSongKey: String? = null
     private var pendingResumePositionMs: Long = 0L
     private var lastPersistMs: Long = 0L
-    private val listenClock = ListeningSessionClock()
+    private val recentPlays = RecentPlayTracker()
+    private val listening = PlaybackListeningTracker(aggregator) { submission ->
+        scope.launch(Dispatchers.IO) {
+            if (!submission.send(aggregator)) {
+                Log.w("PlayerController", "Listening time not confirmed by ${submission.event.source.id}")
+            }
+        }
+    }
 
     private fun updateListeningClock(
         isPlaying: Boolean,
         sourceId: String?,
         forcePersist: Boolean = false,
     ) {
-        val flushed = listenClock.onState(
-            isPlaying = isPlaying,
-            sourceId = sourceId,
-            elapsedRealtimeMs = SystemClock.elapsedRealtime(),
-        )
+        val flushed = listening.tick(isPlaying, SystemClock.elapsedRealtime(), sourceId)
         if (flushed != null) {
             repository.addLocalListenSeconds(
                 deltaSeconds = flushed.second,
@@ -366,17 +450,8 @@ class PlayerController(
                 hasCustomLyricOverride = repository.getLyricOverride(current.uniqueKey) != null,
                 isPlayingOfflineLocal = current.isLocal,
             )
-            // Start lyric + bilingual translation loading right away so the home player shows lyrics immediately.
-            if (current.isLocal) {
-                loadLyrics(current)
-            } else {
-                lyricJob = scope.launch {
-                    delay(120L)
-                    if (_state.value.currentSong?.uniqueKey == current.uniqueKey && _state.value.lyrics.isEmpty) {
-                        loadLyrics(current)
-                    }
-                }
-            }
+            // Show a preview while idle. Binding the resolved recording supersedes this request.
+            loadLyrics(PlaybackLyricSource(current.uniqueKey, current), delayMs = if (current.isLocal) 0L else 120L)
         } else {
             _state.update {
                 it.copy(playMode = savedMode, playbackSpeed = saved.playbackSpeed)
@@ -457,6 +532,8 @@ class PlayerController(
                 if (controller !== mc) return
                 val next = preloadedTrack
                 if (mediaItem != null && next != null && mediaItem.mediaId == next.song.uniqueKey) {
+                    updateListeningClock(false, null, forcePersist = true)
+                    listening.bind(next.actualSong, next.localMatch != null, next.stream.isPreview)
                     preloadedTrack = null
                     preloadedForSongKey = null
                     preloadJob?.cancel()
@@ -464,7 +541,7 @@ class PlayerController(
                     activeQuality = next.quality
                     activeExplicitQuality = null
                     activePlaybackUri = next.playUri
-                    activeLocalMatch = next.localMatch
+                    manualLyricRequest++
                     streamRefreshAttempted = false
                     autoSkipCount = 0
                     heartQueue?.skippedInARow = 0
@@ -475,6 +552,8 @@ class PlayerController(
                             .takeIf { it >= 0 } ?: st.currentIndex
                         st.copy(
                             currentSong = next.song,
+                            selectedSourceSong = null,
+                            actualSong = next.actualSong,
                             resolvedStream = next.stream,
                             activeQuality = next.quality,
                             currentIndex = idx,
@@ -483,7 +562,7 @@ class PlayerController(
                             playRequested = mc.playWhenReady && mc.playerError == null,
                             isBuffering = mc.playWhenReady && mc.playbackState == Player.STATE_BUFFERING,
                             positionMs = mc.currentPosition.coerceAtLeast(0L),
-                            durationMs = mc.duration.takeIf { it > 0L } ?: (next.song.duration * 1000L),
+                            durationMs = mc.duration.takeIf { it > 0L } ?: (next.actualSong.duration * 1000L),
                             lyrics = ParsedLyrics(),
                             isLoadingLyrics = true,
                             lyricOffsetMs = nextOffset,
@@ -504,15 +583,17 @@ class PlayerController(
                         mc.volume = 1f
                     }
                     syncRepeatMode(mc)
-                    updateListeningClock(isPlaying = mc.isPlaying, sourceId = next.song.source, forcePersist = true)
-                    repository.recordPlayed(next.song)
-                    loadLyrics(next.song, next.localMatch)
+                    updateListeningClock(isPlaying = mc.isPlaying, sourceId = next.actualSong.source)
+                    recordStartedPlayback(mc)
+                    loadLyrics(PlaybackLyricSource(next.song.uniqueKey, next.actualSong, next.localMatch))
                     persistPlaybackStateAsync()
                     maybeRefillHeartQueue()
                     Log.i("PlayerController", "Gapless transition to ${next.song.name} (reason=$reason)")
                     return
                 }
                 if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_REPEAT && matchesCurrentSong(mc)) {
+                    updateListeningClock(false, null, forcePersist = true)
+                    updateListeningClock(mc.isPlaying, _state.value.currentSong?.source)
                     streamRefreshAttempted = false
                     syncControllerState(mc)
                 }
@@ -646,7 +727,7 @@ class PlayerController(
 
     private fun syncRepeatMode(mc: MediaController? = controller) {
         val st = _state.value
-        val target = effectiveRepeatMode(st.playMode, st.queue.size, st.sleepAfterCurrentTrack)
+        val target = st.repeatMode
         if (mc != null && mc.isConnected && mc.repeatMode != target) {
             mc.repeatMode = target
         }
@@ -697,7 +778,17 @@ class PlayerController(
     private fun wantsPlayback(mc: MediaController): Boolean =
         mc.playWhenReady && mc.playbackSuppressionReason == Player.PLAYBACK_SUPPRESSION_REASON_NONE
 
+    private fun recordStartedPlayback(mc: MediaController) {
+        val state = _state.value
+        val song = state.currentSong ?: return
+        if (state.isResolving || mc.playerError != null || controller !== mc) return
+        if (recentPlays.started(song.uniqueKey, mc.currentMediaItem?.mediaId, mc.isPlaying)) {
+            repository.recordPlayed(song)
+        }
+    }
+
     private fun syncControllerState(mc: MediaController) {
+        recordStartedPlayback(mc)
         val position = mc.currentPosition.coerceAtLeast(0L)
         val duration = mc.duration
         _state.update {
@@ -722,7 +813,7 @@ class PlayerController(
         invalidatePreloadedNext(clearFromPlayer = false)
         if (_state.value.isResolving) {
             resolveJob?.cancel()
-            _state.update { it.copy(isResolving = false, playRequested = false, statusNotice = "") }
+            _state.update { it.copy(isResolving = false, playRequested = false, isLoadingLyrics = lyricLoader.isLoading, statusNotice = "") }
         }
     }
 
@@ -792,6 +883,44 @@ class PlayerController(
         }
     }
 
+    internal fun pauseForExternalPlayback() {
+        invalidatePreloadedNext()
+        pausePlayback()
+    }
+
+    internal fun onAccountsChanged(sourceId: String? = null) {
+        // The next MediaItem may already be queued inside Media3 with a guest or old account URL.
+        invalidatePreloadedNext()
+        val st = _state.value
+        val song = st.currentSong ?: return
+        if ((st.selectedSourceSong ?: song).isLocal || (st.isPlayingOfflineLocal && !st.isResolving)) return
+        if (!st.isResolving && (st.resolvedStream == null ||
+                (sourceId != null && sourceId != song.source && sourceId != listening.boundSourceId))
+        ) return
+        val play = if (st.isResolving) startAfterResolve else st.playRequested || st.isPlaying
+        val quality = if (st.isResolving) resolvingExplicitQuality else activeExplicitQuality
+        // A trial clip can start part-way into a recording, so its position cannot be reused.
+        val resume = if (st.resolvedStream?.isPreview == true) 0L else st.positionMs
+        updateListeningClock(false, null, forcePersist = true)
+        cancelPendingPlayback()
+        cancelVolumeFade(restoreFull = true)
+        activePlaybackUri = null
+        controller?.takeIf { it.isConnected }?.clearMediaItems()
+        _state.update {
+            it.copy(
+                resolvedStream = null, actualSong = null, isPlaying = false, isBuffering = false, isResolving = play,
+                playRequested = play, positionMs = resume,
+                statusNotice = if (play) "正在重新检查可用音质…" else "账号已变更，下次播放时重新获取音源",
+            )
+        }
+        if (play) {
+            resolveAndStart(song, quality, resume)
+        } else {
+            pendingResumeSongKey = song.uniqueKey
+            pendingResumePositionMs = resume
+        }
+    }
+
     private fun pausePlayback(withFade: Boolean = false) {
         updateListeningClock(isPlaying = false, sourceId = _state.value.currentSong?.source, forcePersist = true)
         cancelPendingPlayback()
@@ -826,7 +955,7 @@ class PlayerController(
                 var envelopeActive = false
                 if (mc != null && mc.isConnected && mc.playerError == null && st.currentSong != null && !st.isResolving && matchesCurrentSong(mc)) {
                     val pos = mc.currentPosition.coerceAtLeast(0L)
-                    val dur = mc.duration.takeIf { it > 0 } ?: (st.currentSong.duration * 1000L)
+                    val dur = mc.duration.takeIf { it > 0 } ?: ((st.actualSong ?: st.currentSong).duration * 1000L)
                     if (dur > 0L) remainingMs = (dur - pos).coerceAtLeast(0L)
                     if (st.positionMs != pos || st.durationMs != dur) {
                         _state.update { it.copy(positionMs = pos, durationMs = dur) }
@@ -841,7 +970,7 @@ class PlayerController(
                             val sleepRemaining = if (st.sleepTimerEndMs > 0L) {
                                 (st.sleepTimerEndMs - System.currentTimeMillis()).coerceAtLeast(0L)
                             } else 0L
-                            val isRepeating = effectiveRepeatMode(st.playMode, st.queue.size, st.sleepAfterCurrentTrack) == Player.REPEAT_MODE_ONE
+                            val isRepeating = st.repeatMode == Player.REPEAT_MODE_ONE
                             val envVol = computePlaybackEnvelopeVolume(
                                 positionMs = pos,
                                 durationMs = dur,
@@ -860,7 +989,7 @@ class PlayerController(
                         updateListeningClock(isPlaying = false, sourceId = st.currentSong.source)
                     }
                     val now = System.currentTimeMillis()
-                    if (st.isPlaying && now - lastPersistMs >= 5000L) {
+                    if (st.isPlaying && !st.outsideQueue && now - lastPersistMs >= 5000L) {
                         lastPersistMs = now
                         repository.savePlaybackPosition(st.currentSong.uniqueKey, pos)
                     }
@@ -876,7 +1005,7 @@ class PlayerController(
     private fun maybePreloadNextTrack(mc: MediaController, st: PlaybackUiState, posMs: Long, durMs: Long) {
         val current = st.currentSong ?: return
         if (st.sleepAfterCurrentTrack) return
-        if (effectiveRepeatMode(st.playMode, st.queue.size, st.sleepAfterCurrentTrack) != Player.REPEAT_MODE_OFF) return
+        if (st.repeatMode != Player.REPEAT_MODE_OFF) return
         if (preloadJob?.isActive == true || preloadedForSongKey == current.uniqueKey) return
         if (durMs <= 0L || durMs - posMs > 25_000L) return
 
@@ -891,33 +1020,17 @@ class PlayerController(
             val transport = NetworkQualityPolicy.detectTransport(context)
             val quality = NetworkQualityPolicy.effectivePlaybackQuality(settings, transport, explicitQuality = null)
 
-            val localMatch = if (settings.preferLocalDownloadedPlayback && !candidate.isLocal) {
-                withContext(Dispatchers.IO) {
-                    OfflinePlaybackMatcher.findLocalMatch(context, candidate, downloadTasksProvider(), settings)
-                }
-            } else null
-
-            val resolvedPair: Pair<Song, ResolvedStream>? = if (localMatch != null) {
-                candidate to ResolvedStream(
-                    url = localMatch.uri,
-                    ext = localMatch.ext,
-                    bitrate = localMatch.bitrate,
-                    size = localMatch.size,
-                )
-            } else {
-                runCatching {
-                    aggregator.resolveStream(
-                        song = candidate,
-                        quality = quality,
-                        allowCrossSourceFallback = settings.autoSwitchSource && candidate.source != MusicSource.PODCAST.id,
-                    )
-                }.getOrNull()
-            }
+            val resolvedPair = st.sourceRequest(candidate, settings).resolveAudio(
+                findDownload = { findDownloadForPlayback(it, settings) },
+                resolveStream = { recording, allowFallback ->
+                    runCatching { aggregator.resolveStream(recording, quality, allowFallback) }.getOrNull()
+                },
+            )
             ensureActive()
-            if (resolvedPair == null || (resolvedPair.second.isPreview && candidate.uniqueKey in heartQueue?.recommendations.orEmpty())) {
+            if (resolvedPair == null || (resolvedPair.stream.isPreview && candidate.uniqueKey in heartQueue?.recommendations.orEmpty())) {
                 return@launch
             }
-            val (actualSong, stream) = resolvedPair
+            val (actualSong, stream, localMatch) = resolvedPair
             val notice = buildList {
                 if (localMatch != null) add("已命中本地离线文件（零流量）")
                 if (actualSong.source != candidate.source) add("已自动换源至 ${actualSong.sourceEnum().shortName}")
@@ -941,7 +1054,7 @@ class PlayerController(
                 latest.currentSong?.uniqueKey != sourceKey ||
                 latest.isResolving ||
                 latest.sleepAfterCurrentTrack ||
-                effectiveRepeatMode(latest.playMode, latest.queue.size, latest.sleepAfterCurrentTrack) != Player.REPEAT_MODE_OFF ||
+                latest.repeatMode != Player.REPEAT_MODE_OFF ||
                 activeMc == null || activeMc !== mc || !activeMc.isConnected || !matchesCurrentSong(activeMc)
             ) {
                 return@launch
@@ -950,6 +1063,7 @@ class PlayerController(
             val nextItem = buildMediaItem(candidate, actualSong, stream, playUri, isEncrypted)
             preloadedTrack = PreloadedTrack(
                 song = candidate,
+                actualSong = actualSong,
                 stream = stream,
                 playUri = playUri,
                 notice = notice,
@@ -1004,12 +1118,19 @@ class PlayerController(
         explicitQuality: AudioQuality? = null,
         startPositionMs: Long = 0L,
         fromAutoAdvance: Boolean = false,
+        chosenSource: Song? = null,
     ) {
         controller?.takeUnless { it.isConnected }?.let(::onControllerDisconnected)
         invalidatePreloadedNext(clearFromPlayer = true)
         cancelVolumeFade(restoreFull = true)
         if (!fromAutoAdvance) autoSkipCount = 0
         val st = _state.value
+        val sameEntry = st.currentSong?.uniqueKey == song.uniqueKey
+        val retainRecording = sameEntry && chosenSource == null
+        val selection = st.selectionFor(song, chosenSource)
+        val preserveQueue = chosenSource != null || (sameEntry && (st.outsideQueue || selection != null) &&
+            (newQueue == null || newQueue == st.queue))
+        val existing = if (preserveQueue) st.queueForSourceSelection(song) else null
         val staysInHeart = heartQueue != null && (newQueue == null || newQueue == st.queue) &&
             st.queue.any { it.uniqueKey == song.uniqueKey }
         if (staysInHeart) {
@@ -1019,41 +1140,46 @@ class PlayerController(
         }
         val currentQueue = _state.value.queue
         val queue = when {
+            existing != null -> existing.queue
             !newQueue.isNullOrEmpty() -> newQueue
             currentQueue.any { it.uniqueKey == song.uniqueKey } -> currentQueue
             else -> listOf(song) + currentQueue
         }
-        val idx = queue.indexOfFirst { it.uniqueKey == song.uniqueKey }.coerceAtLeast(0)
+        val idx = existing?.currentIndex ?: queue.indexOfFirst { it.uniqueKey == song.uniqueKey }.coerceAtLeast(0)
         pendingResumeSongKey = null
         pendingResumePositionMs = 0L
-        activeLocalMatch = null
+        if (!retainRecording) {
+            manualLyricRequest++
+            lyricLoader.cancel()
+        }
         val savedOffset = repository.getLyricOffsetMs(song.uniqueKey)
         val hasOverride = repository.getLyricOverride(song.uniqueKey) != null
 
         _state.update {
             it.copy(
                 currentSong = song,
-                resolvedStream = it.resolvedStream.takeIf { _ -> it.currentSong?.uniqueKey == song.uniqueKey },
+                selectedSourceSong = selection,
+                actualSong = if (retainRecording) it.actualSong else null,
+                resolvedStream = if (retainRecording) it.resolvedStream else null,
                 queue = queue,
                 currentIndex = idx,
                 isResolving = true,
                 playRequested = true,
                 positionMs = startPositionMs.coerceAtLeast(0L),
-                durationMs = song.duration * 1000L,
-                lyrics = if (it.currentSong?.uniqueKey == song.uniqueKey) it.lyrics else ParsedLyrics(),
-                isLoadingLyrics = !(it.currentSong?.uniqueKey == song.uniqueKey && !it.lyrics.isEmpty),
+                durationMs = (selection ?: song).duration * 1000L,
+                lyrics = if (retainRecording) it.lyrics else ParsedLyrics(),
+                isLoadingLyrics = !retainRecording || it.lyrics.isEmpty,
                 lyricOffsetMs = savedOffset,
                 hasCustomLyricOverride = hasOverride,
-                isPlayingOfflineLocal = song.isLocal,
+                isPlayingOfflineLocal = (selection ?: song).isLocal,
                 statusNotice = "",
                 errorMessage = "",
             )
         }
         syncRepeatMode()
-        if (song.uniqueKey !in heartQueue?.recommendations.orEmpty()) repository.recordPlayed(song)
+        if (!sameEntry || (chosenSource == null && startPositionMs == 0L)) recentPlays.newSelection()
         persistPlaybackStateAsync()
         resolveAndStart(song, explicitQuality, startPositionMs, fromAutoAdvance = fromAutoAdvance)
-        loadLyrics(song)
     }
 
     fun playAtIndex(index: Int) {
@@ -1180,9 +1306,9 @@ class PlayerController(
             }
             heartQueue?.let { setPlayMode(it.previousMode) }
             cancelPendingPlayback()
-            lyricJob?.cancel()
+            manualLyricRequest++
+            lyricLoader.cancel()
             activePlaybackUri = null
-            activeLocalMatch = null
             pendingResumeSongKey = pruned.currentSong?.uniqueKey
             pendingResumePositionMs = 0L
             controller?.takeIf { it.isConnected }?.let { mc ->
@@ -1193,6 +1319,8 @@ class PlayerController(
             _state.update {
                 it.copy(
                     currentSong = pruned.currentSong,
+                    selectedSourceSong = null,
+                    actualSong = null,
                     resolvedStream = null,
                     queue = pruned.queue,
                     currentIndex = pruned.currentIndex,
@@ -1225,7 +1353,8 @@ class PlayerController(
     fun clearQueue() {
         heartQueue?.let { setPlayMode(it.previousMode) }
         cancelPendingPlayback()
-        lyricJob?.cancel()
+        manualLyricRequest++
+        lyricLoader.cancel()
         pendingResumeSongKey = null
         pendingResumePositionMs = 0L
         controller?.takeIf { it.isConnected }?.let { mc ->
@@ -1236,6 +1365,8 @@ class PlayerController(
         _state.update {
             it.copy(
                 currentSong = null,
+                selectedSourceSong = null,
+                actualSong = null,
                 resolvedStream = null,
                 queue = emptyList(),
                 currentIndex = -1,
@@ -1252,6 +1383,7 @@ class PlayerController(
         persistPlaybackStateAsync()
     }
 
+    @OptIn(UnstableApi::class)
     private fun buildMediaItem(
         song: Song,
         actualSong: Song,
@@ -1290,6 +1422,10 @@ class PlayerController(
         return mediaItemBuilder.build()
     }
 
+    private suspend fun findDownloadForPlayback(song: Song, settings: AppSettings) = withContext(Dispatchers.IO) {
+        OfflinePlaybackMatcher.findLocalMatch(context, song, downloadTasksProvider(), settings)
+    }
+
     private fun resolveAndStart(
         song: Song,
         explicitQuality: AudioQuality? = null,
@@ -1300,6 +1436,7 @@ class PlayerController(
     ) {
         resolveJob?.cancel()
         if (!refresh) streamRefreshAttempted = false
+        resolvingExplicitQuality = explicitQuality
         val intentGeneration = ++playbackIntentGeneration
         startAfterResolve = playWhenResolved
         resolveJob = scope.launch {
@@ -1308,30 +1445,19 @@ class PlayerController(
             val transport = NetworkQualityPolicy.detectTransport(context)
             val quality = NetworkQualityPolicy.effectivePlaybackQuality(settings, transport, explicitQuality)
 
-            val localMatch = if (settings.preferLocalDownloadedPlayback && !song.isLocal && !refresh && explicitQuality == null) {
-                withContext(Dispatchers.IO) {
-                    OfflinePlaybackMatcher.findLocalMatch(context, song, downloadTasksProvider(), settings)
+            val request = _state.value.sourceRequest(song, settings, refresh, explicitQuality)
+            val resolved = request.resolveAudio(
+                findDownload = { findDownloadForPlayback(it, settings) },
+                resolveStream = { recording, allowFallback ->
+                    aggregator.resolveStream(recording, quality, allowFallback, forceRefresh = refresh)
+                },
+            )
+            ensureActive()
+            if (resolved == null || (resolved.stream.isPreview && song.uniqueKey in heartQueue?.recommendations.orEmpty())) {
+                if (_state.value.selectedSourceSong != null) {
+                    reportResolutionFailure("所选的${request.recording.sourceEnum().displayName}音源暂不可用，请重试或选择其他音源")
+                    return@launch
                 }
-            } else null
-            ensureActive()
-
-            val resolved: Pair<Song, ResolvedStream>? = if (localMatch != null) {
-                song to ResolvedStream(
-                    url = localMatch.uri,
-                    ext = localMatch.ext,
-                    bitrate = localMatch.bitrate,
-                    size = localMatch.size,
-                )
-            } else {
-                aggregator.resolveStream(
-                    song = song,
-                    quality = quality,
-                    allowCrossSourceFallback = settings.autoSwitchSource && song.source != MusicSource.PODCAST.id,
-                    forceRefresh = refresh,
-                )
-            }
-            ensureActive()
-            if (resolved == null || (resolved.second.isPreview && song.uniqueKey in heartQueue?.recommendations.orEmpty())) {
                 if (startAfterResolve && skipUnavailableHeartTrack(song)) return@launch
                 if (fromAutoAdvance && startAfterResolve && skipUnavailableQueueTrack(song, intentGeneration)) return@launch
                 reportResolutionFailure(
@@ -1343,10 +1469,10 @@ class PlayerController(
                 )
                 return@launch
             }
-            val (actualSong, stream) = resolved
+            val (actualSong, stream, localMatch) = resolved
             val notice = buildList {
                 if (localMatch != null) add("已命中本地已下载文件（离线播放）")
-                if (actualSong.source != song.source) add("已自动换源至 ${actualSong.sourceEnum().shortName}")
+                if (actualSong.source != song.source && request.allowFallback) add("已自动换源至 ${actualSong.sourceEnum().shortName}")
                 if (localMatch == null && explicitQuality == null && settings.separateNetworkQuality && transport == NetworkTransport.CELLULAR) {
                     add("移动网络 · ${quality.label}")
                 }
@@ -1379,27 +1505,28 @@ class PlayerController(
             }
 
             val mediaItem = buildMediaItem(song, actualSong, stream, playUri, isEncrypted)
+            updateListeningClock(false, null, forcePersist = true)
+            listening.bind(actualSong, localMatch != null, stream.isPreview)
             // Publish before dispatching commands so an immediate player error is not overwritten.
             val shouldPlay = startAfterResolve
             startAfterResolve = false
             activeQuality = quality
             activeExplicitQuality = explicitQuality
             activePlaybackUri = playUri
-            activeLocalMatch = localMatch
             _state.update {
                 it.copy(
                     resolvedStream = stream,
+                    actualSong = actualSong,
                     activeQuality = quality,
                     isResolving = false,
                     playRequested = shouldPlay,
-                    isPlayingOfflineLocal = localMatch != null || song.isLocal,
+                    isPlayingOfflineLocal = localMatch != null || actualSong.isLocal,
                     statusNotice = notice,
                     errorMessage = "",
                 )
             }
-            if (localMatch != null && _state.value.lyrics.isEmpty) {
-                loadLyrics(song, localMatch)
-            }
+            // Normal play, quality changes and automatic retries all resolve here.
+            loadLyrics(PlaybackLyricSource(song.uniqueKey, actualSong, localMatch))
             syncRepeatMode(mc)
             cancelVolumeFade(restoreFull = !settings.smoothFadeEnabled)
             if (!shouldPlay) mc.pause()
@@ -1425,7 +1552,6 @@ class PlayerController(
                     if (mc.volume < 0.99f) mc.volume = 1f
                     mc.play()
                 }
-                if (song.uniqueKey in heartQueue?.recommendations.orEmpty()) repository.recordPlayed(song)
             }
             if (controller === mc && mc.isConnected && matchesCurrentSong(mc)) syncControllerState(mc)
             maybeRefillHeartQueue()
@@ -1541,95 +1667,43 @@ class PlayerController(
         return pending.await()?.takeIf { controller === it && it.isConnected }
     }
 
-    private fun loadLyrics(song: Song, localMatch: LocalAudioMatch? = activeLocalMatch) {
-        lyricJob?.cancel()
-        lyricJob = scope.launch {
+    private fun loadLyrics(target: PlaybackLyricSource, delayMs: Long = 0L, force: Boolean = false) {
+        val state = _state.value
+        if (state.currentSong?.uniqueKey != target.ownerKey) return
+        if (!force && lyricLoader.source == target && (lyricLoader.isLoading || !state.lyrics.isEmpty)) return
+
+        val manual = repository.getLyricOverride(target.ownerKey)?.targetSong
+        val online = NetworkQualityPolicy.detectTransport(context) != NetworkTransport.OFFLINE
+        _state.update {
+            it.copy(lyrics = ParsedLyrics(), isLoadingLyrics = true, hasCustomLyricOverride = manual != null)
+        }
+        lyricLoader.load(target, manual, online, delayMs) { lyrics, translating ->
+            val displayLyrics = lyrics.pairTranslationsForDisplay()
             _state.update {
-                if (it.currentSong?.uniqueKey == song.uniqueKey && it.lyrics.isEmpty) {
-                    it.copy(isLoadingLyrics = true)
+                if (it.currentSong?.uniqueKey == target.ownerKey) {
+                    it.copy(lyrics = displayLyrics, isLoadingLyrics = translating)
                 } else it
             }
-            val override = repository.getLyricOverride(song.uniqueKey)
-            val transport = NetworkQualityPolicy.detectTransport(context)
-            val parsed = when {
-                override != null && transport != NetworkTransport.OFFLINE -> {
-                    val over = aggregator.getLyricsExact(override.targetSong)
-                    if (!over.isEmpty) over else readLocalOrOnlineLyrics(song, localMatch, transport)
-                }
-                else -> readLocalOrOnlineLyrics(song, localMatch, transport)
-            }
-            val shouldTranslate = transport != NetworkTransport.OFFLINE &&
-                BilingualLyricTranslator.needsChineseTranslation(parsed.lines)
-
-            // Stage 1: publish original lyrics immediately so English sentences appear with zero wait
-            if (_state.value.currentSong?.uniqueKey == song.uniqueKey) {
-                _state.update {
-                    it.copy(
-                        lyrics = parsed,
-                        isLoadingLyrics = shouldTranslate,
-                        hasCustomLyricOverride = override != null,
-                    )
-                }
-            }
-
-            // Stage 2: populate Chinese translations asynchronously for English podcasts & single-language English songs
-            if (shouldTranslate) {
-                val bilingual = BilingualLyricTranslator.ensureChineseTranslation(
-                    lyrics = parsed,
-                    cacheId = song.uniqueKey,
-                )
-                if (_state.value.currentSong?.uniqueKey == song.uniqueKey) {
-                    _state.update {
-                        it.copy(
-                            lyrics = bilingual,
-                            isLoadingLyrics = false,
-                        )
-                    }
-                }
-            }
         }
     }
 
-    private suspend fun readLocalOrOnlineLyrics(
-        song: Song,
-        localMatch: LocalAudioMatch?,
-        transport: NetworkTransport,
-    ): ParsedLyrics {
-        if (song.isLocal) {
-            val local = withContext(Dispatchers.IO) { LocalMusicScanner.readLocalLyrics(context, song) }
-            if (local != null && !local.isEmpty) return local
-            return if (transport == NetworkTransport.OFFLINE) ParsedLyrics() else aggregator.getLyrics(song)
-        }
-        if (localMatch != null && transport == NetworkTransport.OFFLINE) {
-            val local = withContext(Dispatchers.IO) {
-                LocalMusicScanner.readLocalLyrics(
-                    context = context,
-                    song = song,
-                    localUri = localMatch.uri,
-                    localFilePath = localMatch.path,
-                    explicitLyricPath = localMatch.lyricPath,
-                    extHint = localMatch.ext,
-                )
+    private suspend fun readLocalLyrics(song: Song, match: LocalAudioMatch?): ParsedLyrics? =
+        withContext(Dispatchers.IO) {
+            if (match == null) return@withContext LocalMusicScanner.readLocalLyrics(context, song)
+            // Public MediaStore paths are display paths. Also look up the app's private LRC copy.
+            val displayName = match.path.substringAfterLast('/')
+            val fileSong = if (displayName.isBlank()) song else {
+                song.copy(extra = song.extra + ("display_name" to displayName))
             }
-            if (local != null && !local.isEmpty) return local
+            LocalMusicScanner.readLocalLyrics(
+                context = context,
+                song = fileSong,
+                localUri = match.uri,
+                localFilePath = match.path,
+                explicitLyricPath = match.lyricPath,
+                extHint = match.ext,
+            )
         }
-        val online = if (transport != NetworkTransport.OFFLINE) aggregator.getLyrics(song) else ParsedLyrics()
-        if (!online.isEmpty) return online
-        if (localMatch != null) {
-            val local = withContext(Dispatchers.IO) {
-                LocalMusicScanner.readLocalLyrics(
-                    context = context,
-                    song = song,
-                    localUri = localMatch.uri,
-                    localFilePath = localMatch.path,
-                    explicitLyricPath = localMatch.lyricPath,
-                    extHint = localMatch.ext,
-                )
-            }
-            if (local != null && !local.isEmpty) return local
-        }
-        return ParsedLyrics()
-    }
 
     fun adjustLyricOffsetMs(deltaMs: Long) {
         val song = _state.value.currentSong ?: return
@@ -1646,18 +1720,22 @@ class PlayerController(
 
     suspend fun applyManualLyricCandidate(candidate: Song): Boolean {
         val current = _state.value.currentSong ?: return false
+        val request = ++manualLyricRequest
         val rawFetched = aggregator.getLyricsExact(candidate)
-        if (rawFetched.isEmpty) return false
+        if (rawFetched.isEmpty || request != manualLyricRequest) return false
         val fetched = if (BilingualLyricTranslator.needsChineseTranslation(rawFetched.lines)) {
             BilingualLyricTranslator.ensureChineseTranslation(rawFetched, cacheId = candidate.uniqueKey)
         } else {
             rawFetched
         }
+        if (request != manualLyricRequest || _state.value.currentSong?.uniqueKey != current.uniqueKey) return false
+        lyricLoader.cancel(keepSource = true)
         repository.setLyricOverride(current.uniqueKey, candidate)
         if (_state.value.currentSong?.uniqueKey == current.uniqueKey) {
+            val displayLyrics = fetched.pairTranslationsForDisplay()
             _state.update {
                 it.copy(
-                    lyrics = fetched,
+                    lyrics = displayLyrics,
                     isLoadingLyrics = false,
                     hasCustomLyricOverride = true,
                     statusNotice = "已更换歌词：${candidate.name} (${candidate.sourceEnum().shortName})",
@@ -1667,11 +1745,20 @@ class PlayerController(
         return true
     }
 
+    fun reloadImportedLyrics(ownerKey: String) {
+        val song = _state.value.currentSong?.takeIf { it.uniqueKey == ownerKey } ?: return
+        manualLyricRequest++
+        val source = lyricLoader.source?.takeIf { it.ownerKey == ownerKey } ?: PlaybackLyricSource(ownerKey, song)
+        loadLyrics(source, force = true)
+    }
+
     fun clearManualLyricOverride() {
         val current = _state.value.currentSong ?: return
+        manualLyricRequest++
         repository.clearLyricOverride(current.uniqueKey)
         _state.update { it.copy(hasCustomLyricOverride = false, statusNotice = "已恢复默认歌词") }
-        loadLyrics(current, activeLocalMatch)
+        val source = lyricLoader.source ?: PlaybackLyricSource(current.uniqueKey, current)
+        loadLyrics(source, force = true)
     }
 
     fun togglePlayPause() {
@@ -1947,6 +2034,7 @@ class PlayerController(
     }
 
     private fun skipUnavailableHeartTrack(song: Song): Boolean {
+        if (_state.value.selectedSourceSong != null) return false
         val session = heartQueue ?: return false
         if (song.uniqueKey !in session.recommendations || _state.value.currentSong?.uniqueKey != song.uniqueKey) return false
         session.skippedInARow++
@@ -2054,13 +2142,12 @@ class PlayerController(
         resolveAndStart(song, quality, startPositionMs = st.positionMs, playWhenResolved = keepPlaying)
     }
 
-    fun replaceCurrentSongWithSource(altSong: Song) {
-        val st = _state.value
-        val updatedQueue = st.queue.toMutableList()
-        if (st.currentIndex in updatedQueue.indices) {
-            updatedQueue[st.currentIndex] = altSong
-        }
-        playSong(altSong, updatedQueue)
+    fun playSelectedSource(owner: Song, selected: Song) {
+        // An old MediaItem has the same owner key. Never let retry resume it after selection fails.
+        pausePlayback()
+        controller?.takeIf { it.isConnected }?.clearMediaItems()
+        activePlaybackUri = null
+        playSongInternal(owner, chosenSource = selected)
     }
 
     fun clearNotices() {
@@ -2069,6 +2156,7 @@ class PlayerController(
 
     private fun persistPlaybackStateAsync() {
         val st = _state.value
+        if (st.outsideQueue) return
         val session = heartQueue
         val normalQueue = session?.restore(st.currentSong)
         val snapshot = SavedPlaybackState(

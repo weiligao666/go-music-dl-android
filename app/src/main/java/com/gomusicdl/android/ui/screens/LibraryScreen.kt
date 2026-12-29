@@ -381,7 +381,7 @@ private fun ListeningDurationSummaryCard(
                         Icon(Icons.Default.Sync, null, modifier = Modifier.size(18.dp))
                     }
                     Spacer(Modifier.width(4.dp))
-                    Text(if (isSyncingAll) "同步中" else "同步四平台")
+                    Text(if (isSyncingAll) "读取中" else "读取四平台")
                 }
             }
 
@@ -463,7 +463,7 @@ private fun ListeningDurationSummaryCard(
                     }
 
                     Text(
-                        text = "提示：网易云与酷狗支持登录态直拉云端累计时长；QQ 与酷我受平台接口限制若未能直拉，可点击「校准」填入官方 App 个人页时长参与累加。勾选左侧复选框可自由决定哪些来源计入总时长。",
+                        text = "本机播放按实际音源计时。四平台目前仅读取官方统计，手动校准只影响本机。",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -564,11 +564,11 @@ private fun PlatformListenStatRow(
                     if (isSyncing) {
                         CircularProgressIndicator(modifier = Modifier.size(12.dp), strokeWidth = 2.dp)
                         Spacer(Modifier.width(4.dp))
-                        Text("同步中")
+                        Text("读取中")
                     } else {
                         Icon(Icons.Default.Refresh, null, modifier = Modifier.size(14.dp))
                         Spacer(Modifier.width(4.dp))
-                        Text("同步")
+                        Text("读取")
                     }
                 }
                 OutlinedButton(
@@ -630,7 +630,7 @@ private fun ManualListenDurationDialog(
                 )
                 if (stat.syncedSeconds > 0L) {
                     Text(
-                        text = "当前云端同步值：${formatListenDuration(stat.syncedSeconds)}",
+                        text = "上次读取的时长为 ${formatListenDuration(stat.syncedSeconds)}",
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.primary,
                     )

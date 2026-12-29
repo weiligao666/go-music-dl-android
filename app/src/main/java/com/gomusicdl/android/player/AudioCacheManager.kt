@@ -12,6 +12,7 @@ import androidx.media3.datasource.cache.CacheEvictor
 import androidx.media3.datasource.cache.CacheSpan
 import androidx.media3.datasource.cache.ContentMetadata
 import androidx.media3.datasource.cache.SimpleCache
+import com.gomusicdl.android.model.AppSettings
 import com.gomusicdl.android.model.Song
 import java.io.File
 import java.io.FileOutputStream
@@ -20,7 +21,7 @@ import java.util.TreeSet
 
 /**
  * Runtime-adjustable LRU cache evictor for Media3 [SimpleCache].
- * Allows changing max cache size (256MB / 512MB / 1GB / 2GB) immediately without restarting ExoPlayer.
+ * Allows changing max cache size without restarting ExoPlayer.
  */
 @OptIn(UnstableApi::class)
 internal class DynamicLruCacheEvictor(initialMaxBytes: Long) : CacheEvictor {
@@ -91,12 +92,13 @@ internal class DynamicLruCacheEvictor(initialMaxBytes: Long) : CacheEvictor {
  * Shared ExoPlayer disk cache + per-URL HTTP header registry.
  * - Avoids duplicate downloads when a track has already been streamed completely at the same quality.
  * - Isolates per-track anti-hotlink headers by URL/host so fast track skipping never mixes platform headers.
- * - Supports dynamic runtime-adjustable LRU cache limit (256MB / 512MB / 1GB / 2GB).
+ * - Applies the audio cache limit from [AppSettings] at startup and while playing.
  */
 @OptIn(UnstableApi::class)
 object AudioCacheManager {
 
-    private const val DEFAULT_MAX_CACHE_MB = 256
+    // Preferences are written asynchronously, so initialization can race a settings change.
+    private var configuredLimitBytes: Long? = null
 
     @Volatile
     private var cache: SimpleCache? = null
@@ -106,16 +108,18 @@ object AudioCacheManager {
 
     private fun readSavedLimitBytes(context: Context): Long {
         val prefs = context.applicationContext.getSharedPreferences("go_music_dl_prefs", Context.MODE_PRIVATE)
-        val mb = prefs.getInt("audio_cache_max_mb", DEFAULT_MAX_CACHE_MB).coerceIn(128, 4096)
-        return mb.toLong() * 1024L * 1024L
+        return AppSettings.cacheLimitBytes(prefs.getInt("audio_cache_max_mb", AppSettings.DEFAULT_CACHE_LIMIT_MB))
     }
 
-    fun updateCacheLimitMb(context: Context, maxMb: Int) {
-        val bytes = maxMb.coerceIn(128, 4096).toLong() * 1024L * 1024L
-        val ev = evictor
-        val c = cache
-        if (ev != null) {
-            ev.updateMaxBytes(bytes, c)
+    fun updateCacheLimitMb(maxMb: Int) {
+        val bytes = AppSettings.cacheLimitBytes(maxMb)
+        val current = synchronized(this) {
+            configuredLimitBytes = bytes
+            cache
+        } ?: return
+        // Match the cache -> evictor lock order used by Media3 callbacks during playback.
+        synchronized(current) {
+            evictor?.updateMaxBytes(bytes, current)
         }
     }
 
@@ -164,7 +168,7 @@ object AudioCacheManager {
         cache?.let { return it }
         val dir = File(context.applicationContext.cacheDir, "exo_audio_cache").apply { mkdirs() }
         val db = StandaloneDatabaseProvider(context.applicationContext)
-        val dynamicEvictor = DynamicLruCacheEvictor(readSavedLimitBytes(context))
+        val dynamicEvictor = DynamicLruCacheEvictor(configuredLimitBytes ?: readSavedLimitBytes(context))
         evictor = dynamicEvictor
         return SimpleCache(dir, dynamicEvictor, db).also { cache = it }
     }

@@ -26,6 +26,7 @@ import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.DefaultAudioSink
+import androidx.media3.exoplayer.audio.ForwardingAudioSink
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.session.CommandButton
 import androidx.media3.session.DefaultMediaNotificationProvider
@@ -60,6 +61,7 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.Interceptor
+import java.nio.ByteBuffer
 
 @OptIn(UnstableApi::class)
 class MusicPlaybackService : MediaLibraryService() {
@@ -264,12 +266,12 @@ class MusicPlaybackService : MediaLibraryService() {
             args: Bundle,
         ): ListenableFuture<SessionResult> {
             if (!canUseCardActions(session, controller)) {
-                return Futures.immediateFuture(SessionResult(SessionResult.RESULT_ERROR_PERMISSION_DENIED))
+                return Futures.immediateFuture(SessionResult(SessionError.ERROR_PERMISSION_DENIED))
             }
             val result = when (customCommand.customAction) {
                 favoriteCommand.customAction -> {
                     val song = app.playerController.state.value.currentSong
-                    if (song == null) SessionResult.RESULT_ERROR_INVALID_STATE else {
+                    if (song == null) SessionError.ERROR_INVALID_STATE else {
                         app.repository.toggleFavorite(song)
                         SessionResult.RESULT_SUCCESS
                     }
@@ -280,7 +282,7 @@ class MusicPlaybackService : MediaLibraryService() {
                     app.playerController.setPlayMode(nextMode)
                     SessionResult.RESULT_SUCCESS
                 }
-                else -> SessionResult.RESULT_ERROR_NOT_SUPPORTED
+                else -> SessionError.ERROR_NOT_SUPPORTED
             }
             return Futures.immediateFuture(SessionResult(result))
         }
@@ -652,17 +654,57 @@ class MusicPlaybackService : MediaLibraryService() {
             .build()
 
         surroundProcessor.applySettings(app.repository.settings.value)
+        PlaybackWaveform.enabled = app.repository.settings.value.waveformEnabled
+        scope.launch {
+            app.repository.settings.map { it.waveformEnabled }.distinctUntilChanged().collect {
+                PlaybackWaveform.enabled = it
+            }
+        }
         val renderersFactory = object : DefaultRenderersFactory(this) {
             override fun buildAudioSink(
                 context: Context,
                 enableFloatOutput: Boolean,
                 enableAudioTrackPlaybackParams: Boolean,
             ): AudioSink {
-                return DefaultAudioSink.Builder(context)
+                val sink = DefaultAudioSink.Builder(context)
                     .setAudioProcessors(arrayOf(surroundProcessor))
                     .setEnableFloatOutput(enableFloatOutput)
                     .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
                     .build()
+                return object : ForwardingAudioSink(sink) {
+                    override fun setOutputStreamOffsetUs(outputStreamOffsetUs: Long) {
+                        surroundProcessor.streamOffsetUs = outputStreamOffsetUs
+                        super.setOutputStreamOffsetUs(outputStreamOffsetUs)
+                    }
+
+                    override fun handleBuffer(buffer: ByteBuffer, presentationTimeUs: Long, encodedAccessUnitCount: Int): Boolean {
+                        // The sink may retry a buffer. Only PCM actually consumed by the
+                        // processor is measured, never the same decoder input twice.
+                        surroundProcessor.presentationUs = presentationTimeUs
+                        return super.handleBuffer(buffer, presentationTimeUs, encodedAccessUnitCount)
+                    }
+
+                    override fun getCurrentPositionUs(sourceEnded: Boolean): Long {
+                        val positionUs = super.getCurrentPositionUs(sourceEnded)
+                        PlaybackWaveform.moveHead(positionUs)
+                        return positionUs
+                    }
+
+                    override fun flush() {
+                        PlaybackWaveform.clear()
+                        super.flush()
+                    }
+
+                    override fun reset() {
+                        PlaybackWaveform.clear()
+                        super.reset()
+                    }
+
+                    override fun release() {
+                        PlaybackWaveform.clear()
+                        super.release()
+                    }
+                }
             }
         }
 

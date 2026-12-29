@@ -8,6 +8,7 @@ import com.gomusicdl.android.model.QRLoginSession
 import com.gomusicdl.android.model.QRLoginStatus
 import com.gomusicdl.android.model.ResolvedStream
 import com.gomusicdl.android.model.Song
+import org.json.JSONArray
 import org.json.JSONObject
 
 class BilibiliProvider(initialCookie: String = "") : MusicProvider {
@@ -19,8 +20,14 @@ class BilibiliProvider(initialCookie: String = "") : MusicProvider {
     @Volatile
     private var dynamicGuestCookie: String = ""
 
+    // The same public metadata can be requested by both collection tabs and the detail view.
+    private val views = TimedLruCache<String, JSONObject>(maxEntries = 8, ttlMs = 60_000L)
+    @Volatile private var viewGeneration = 0L
+
     override fun updateCookie(cookie: String) {
         this.userCookie = cookie.trim()
+        viewGeneration++
+        views.clear()
     }
 
     private fun hasSessData(): Boolean =
@@ -66,7 +73,8 @@ class BilibiliProvider(initialCookie: String = "") : MusicProvider {
         }
     }
 
-    override fun searchSongs(keyword: String, limit: Int, page: Int): List<Song> {
+    private fun searchVideos(keyword: String, limit: Int, page: Int): JSONArray {
+        if (keyword.isBlank() || limit <= 0) return JSONArray()
         val q = HttpClientFactory.urlEncode(keyword)
         val url = "https://api.bilibili.com/x/web-interface/search/type?search_type=video&keyword=$q&page=${page.coerceAtLeast(1)}&page_size=${limit.coerceIn(1, 20)}"
         val text = try {
@@ -76,8 +84,11 @@ class BilibiliProvider(initialCookie: String = "") : MusicProvider {
             dynamicGuestCookie = ""
             HttpClientFactory.getString(url, headers = searchHeaders())
         }
-        val arr = JSONObject(text)
-            .optJSONObject("data")?.optJSONArray("result") ?: return emptyList()
+        return JSONObject(text).optJSONObject("data")?.optJSONArray("result") ?: JSONArray()
+    }
+
+    override fun searchSongs(keyword: String, limit: Int, page: Int): List<Song> {
+        val arr = searchVideos(keyword, limit, page)
         val songs = mutableListOf<Song>()
         arr.forEachObject { item ->
             val bvid = item.str("bvid")
@@ -97,12 +108,48 @@ class BilibiliProvider(initialCookie: String = "") : MusicProvider {
                     source = source.id,
                     ext = "m4a",
                     cover = cover,
-                    link = "https://www.bilibili.com/video/$bvid",
-                    extra = mapOf("bvid" to bvid),
+                    link = "https://www.bilibili.com/video/$bvid?p=1",
+                    extra = mapOf("bvid" to bvid, "page" to "1"),
                 )
             )
         }
         return songs
+    }
+
+    override fun searchPlaylists(keyword: String, limit: Int, page: Int): List<Playlist> =
+        collectionsFromSearch(searchVideos(keyword, limit, page), limit, ::metadataFor)
+
+    // Both entry points lead to real video collections, never fabricated music albums.
+    override fun searchAlbums(keyword: String, limit: Int, page: Int): List<Playlist> =
+        searchPlaylists(keyword, limit, page)
+
+    internal fun collectionsFromSearch(
+        results: JSONArray,
+        limit: Int,
+        inspect: (String) -> JSONObject?,
+    ): List<Playlist> {
+        if (limit <= 0) return emptyList()
+        // Hints only affect probe order. A title or a count alone never proves a collection.
+        val candidates = (0 until results.length()).mapNotNull { results.optJSONObject(it) }
+            .filter { BVID.matches(it.str("bvid")) }
+            .sortedByDescending { item ->
+                when {
+                    item.optLong("season_id") > 0 || item.optJSONObject("ugc_season") != null ||
+                        item.optInt("videos") > 1 || item.optInt("page_count") > 1 -> 2
+                    COLLECTION_HINT.containsMatchIn(item.str("title")) -> 1
+                    else -> 0
+                }
+            }
+            .map { it.str("bvid") }.distinct().take(MAX_VIEW_PROBES)
+        val found = linkedMapOf<String, Playlist>()
+        for (id in candidates) {
+            if (Thread.currentThread().isInterrupted || found.size >= limit) break
+            val data = inspect(id) ?: continue
+            val result = collectionFromView(id, data)?.first ?: continue
+            val key = result.extra["season_id"]?.let { "season:$it" } ?: id
+            found.putIfAbsent(key, result)
+        }
+        return found.values.toList()
     }
 
     override fun resolveStream(song: Song, quality: AudioQuality): ResolvedStream? {
@@ -195,107 +242,135 @@ class BilibiliProvider(initialCookie: String = "") : MusicProvider {
         }
     }
 
-    override fun getSongById(songId: String): Song? {
-        val bvid = songId.substringBefore('|')
+    private fun metadataFor(bvid: String): JSONObject? {
+        if (!BVID.matches(bvid)) return null
+        val key = "$viewGeneration:$bvid"
+        views.get(key)?.let { return it }
         val data = fetchViewData(bvid) ?: return null
-        val pages = data.optJSONArray("pages")
-        val page0 = pages?.optJSONObject(0)
-        val cid = page0?.optLong("cid")?.toString().orEmpty()
-        val title = data.str("title")
-        val owner = data.optJSONObject("owner")?.str("name").orEmpty()
-        return Song(
-            id = if (cid.isNotEmpty()) "$bvid|$cid" else bvid,
-            name = title,
-            artist = owner,
-            album = bvid,
-            duration = page0?.optInt("duration") ?: data.optInt("duration"),
-            source = source.id,
-            ext = "m4a",
-            cover = data.str("pic").ensureHttps(),
-            link = "https://www.bilibili.com/video/$bvid",
-            extra = mapOf("bvid" to bvid, "cid" to cid),
-        )
+        if (data.str("bvid", bvid) != bvid) return null
+        views.put(key, data)
+        return data
     }
 
+    override fun getSongById(songId: String): Song? {
+        val bvid = songId.substringBefore('?').substringBefore('|')
+        return songFromView(songId, metadataFor(bvid) ?: return null)
+    }
+
+    internal fun songFromView(songId: String, data: JSONObject): Song? {
+        val id = songId.substringBefore('?')
+        val bvid = id.substringBefore('|')
+        if (!BVID.matches(bvid) || data.str("bvid", bvid) != bvid) return null
+        val cid = if ('|' in id) {
+            id.substringAfter('|').toLongOrNull()?.takeIf { it > 0 } ?: return null
+        } else null
+        val part = PAGE_PARAM.find(songId)?.groupValues?.get(1)
+        val page = part?.let { it.toIntOrNull()?.takeIf { number -> number > 0 } ?: return null }
+        // Never substitute P1 when a requested CID or page has disappeared.
+        return pageSongs(bvid, data).firstOrNull {
+            (cid == null || it.extra["cid"] == cid.toString()) &&
+                (page == null || it.extra["page"] == page.toString())
+        }
+    }
+
+    private fun pageSongs(bvid: String, data: JSONObject): List<Song> {
+        val pages = data.optJSONArray("pages")
+        val count = pages?.length() ?: 0
+        val title = data.str("title")
+        val owner = data.optJSONObject("owner")?.str("name").orEmpty()
+        val cover = data.str("pic").ensureHttps()
+        val season = data.optJSONObject("ugc_season")
+        return (0 until count.coerceAtLeast(1)).mapNotNull { index ->
+            val record = (if (count == 0) data else pages?.optJSONObject(index)) ?: return@mapNotNull null
+            val cid = record.optLong("cid").takeIf { it > 0 } ?: return@mapNotNull null
+            val page = record.optInt("page").takeIf { it > 0 } ?: (index + 1)
+            val part = record.str("part")
+            val name = if (count > 1 && part.isNotBlank() && part != title) "$title - $part" else title
+            videoSong(
+                bvid, cid, page, name, owner, cover,
+                duration = record.optInt("duration", if (count <= 1) data.optInt("duration") else 0),
+                album = season?.str("title").orEmpty().ifBlank { title },
+                albumId = if (count > 1 || season != null) bvid else "",
+            )
+        }.distinctBy { it.uniqueKey }
+    }
+
+    private fun videoSong(
+        bvid: String, cid: Long, page: Int, title: String, owner: String, cover: String,
+        duration: Int, album: String, albumId: String,
+    ) = Song(
+        id = "$bvid|$cid",
+        name = title,
+        artist = owner,
+        album = album,
+        albumId = albumId,
+        duration = duration.coerceAtLeast(0),
+        source = source.id,
+        ext = "m4a",
+        cover = cover,
+        link = "https://www.bilibili.com/video/$bvid?p=$page",
+        extra = mapOf("bvid" to bvid, "cid" to cid.toString(), "page" to page.toString()),
+    )
+
     override fun getPlaylistDetail(playlistId: String): Pair<Playlist, List<Song>>? {
-        // Supports multi-P video or UGC season via BVID
         val bvid = playlistId.substringBefore('?').substringBefore('|')
-        val data = fetchViewData(bvid) ?: return null
+        return collectionFromView(bvid, metadataFor(bvid) ?: return null)
+    }
+
+    override fun getAlbumDetail(albumId: String): Pair<Playlist, List<Song>>? = getPlaylistDetail(albumId)
+
+    internal fun collectionFromView(bvid: String, data: JSONObject): Pair<Playlist, List<Song>>? {
+        if (!BVID.matches(bvid) || data.str("bvid", bvid) != bvid) return null
         val owner = data.optJSONObject("owner")?.str("name").orEmpty()
         val rootTitle = data.str("title")
         val rootCover = data.str("pic").ensureHttps()
-        val songs = mutableListOf<Song>()
-
-        val ugcSeason = data.optJSONObject("ugc_season")
-        if (ugcSeason != null) {
-            val seasonTitle = ugcSeason.str("title").ifEmpty { rootTitle }
-            val seasonCover = ugcSeason.str("cover").ensureHttps().ifEmpty { rootCover }
-            ugcSeason.optJSONArray("sections")?.forEachObject { sec ->
-                sec.optJSONArray("episodes")?.forEachObject { ep ->
-                    val epBvid = ep.str("bvid").ifEmpty { bvid }
-                    val epCid = ep.optLong("cid").toString()
-                    val epTitle = ep.firstStr("title").ifEmpty { ep.optJSONObject("arc")?.str("title").orEmpty() }
-                    val epCover = ep.str("cover").ifEmpty { ep.optJSONObject("arc")?.str("pic").orEmpty() }.ensureHttps().ifEmpty { seasonCover }
-                    val dur = ep.optInt("duration").takeIf { it > 0 } ?: ep.optJSONObject("arc")?.optInt("duration") ?: 0
-                    songs.add(
-                        Song(
-                            id = "$epBvid|$epCid",
-                            name = epTitle,
-                            artist = owner,
-                            album = seasonTitle,
-                            duration = dur,
-                            source = source.id,
-                            ext = "m4a",
-                            cover = epCover,
-                            link = "https://www.bilibili.com/video/$epBvid",
-                            extra = mapOf("bvid" to epBvid, "cid" to epCid),
-                        )
-                    )
-                }
-            }
-            if (songs.isNotEmpty()) {
-                return Playlist(
-                    id = bvid,
-                    name = seasonTitle,
-                    cover = seasonCover,
-                    trackCount = songs.size,
-                    creator = owner,
-                    description = ugcSeason.str("intro"),
-                    source = source.id,
-                    link = "https://www.bilibili.com/video/$bvid",
-                ) to songs
-            }
-        }
-
-        val pages = data.optJSONArray("pages")
-        pages?.forEachObject { p ->
-            val cid = p.optLong("cid").toString()
-            val part = p.str("part")
-            val display = if (part.isNotEmpty() && part != rootTitle) "$rootTitle - $part" else rootTitle
-            songs.add(
-                Song(
-                    id = "$bvid|$cid",
-                    name = display,
-                    artist = owner,
-                    album = bvid,
-                    duration = p.optInt("duration"),
-                    source = source.id,
-                    ext = "m4a",
-                    cover = rootCover,
-                    link = "https://www.bilibili.com/video/$bvid",
-                    extra = mapOf("bvid" to bvid, "cid" to cid),
+        val season = data.optJSONObject("ugc_season")
+        val seasonTitle = season?.str("title").orEmpty().ifBlank { rootTitle }
+        val seasonCover = season?.str("cover").orEmpty().ensureHttps().ifBlank { rootCover }
+        val pages = pageSongs(bvid, data)
+        val episodes = linkedMapOf<String, Song>()
+        season?.optJSONArray("sections")?.forEachObject { section ->
+            section.optJSONArray("episodes")?.forEachObject episode@{ ep ->
+                val arc = ep.optJSONObject("arc")
+                val video = ep.str("bvid").ifBlank { arc?.str("bvid").orEmpty() }
+                if (!BVID.matches(video)) return@episode
+                val part = ep.optJSONObject("page")
+                val cid = ep.optLong("cid").takeIf { it > 0 }
+                    ?: part?.optLong("cid")?.takeIf { it > 0 }
+                    ?: arc?.optLong("cid")?.takeIf { it > 0 }
+                    ?: return@episode
+                val title = ep.str("title").ifBlank { arc?.str("title").orEmpty() }
+                if (title.isBlank()) return@episode
+                val page = part?.optInt("page")?.takeIf { it > 0 }
+                    ?: ep.optInt("page").takeIf { it > 0 }
+                    ?: pages.firstOrNull { it.id == "$video|$cid" }?.extra?.get("page")?.toIntOrNull()
+                    ?: 1
+                val track = videoSong(
+                    video, cid, page, title, owner,
+                    cover = ep.str("cover").ifBlank { arc?.str("pic").orEmpty() }.ensureHttps().ifBlank { seasonCover },
+                    duration = part?.optInt("duration")?.takeIf { it > 0 }
+                        ?: ep.optInt("duration").takeIf { it > 0 } ?: arc?.optInt("duration") ?: 0,
+                    album = seasonTitle, albumId = bvid,
                 )
-            )
+                episodes.putIfAbsent(track.uniqueKey, track)
+            }
         }
-        if (songs.isEmpty()) return null
+        val isSeason = episodes.size > 1
+        val songs = if (isSeason) episodes.values.toList() else pages
+        if (songs.size < 2) return null
         return Playlist(
             id = bvid,
-            name = rootTitle,
-            cover = rootCover,
+            name = if (isSeason) "视频合集 · $seasonTitle" else "分 P · $rootTitle",
+            cover = if (isSeason) seasonCover else rootCover,
             trackCount = songs.size,
             creator = owner,
+            description = if (isSeason) season?.str("intro").orEmpty() else data.str("desc"),
             source = source.id,
             link = "https://www.bilibili.com/video/$bvid",
+            extra = buildMap {
+                put("collection_kind", if (isSeason) "season" else "pages")
+                if (isSeason) season?.optLong("id")?.takeIf { it > 0 }?.let { put("season_id", it.toString()) }
+            },
         ) to songs
     }
 
@@ -381,6 +456,10 @@ class BilibiliProvider(initialCookie: String = "") : MusicProvider {
     }
 
     companion object {
+        private const val MAX_VIEW_PROBES = 2
+        private val BVID = Regex("BV[A-Za-z0-9]{10}")
+        private val PAGE_PARAM = Regex("""[?&]p=([^&#]*)""")
+        private val COLLECTION_HINT = Regex("""合集|分\s*P|多\s*P|全\s*\d+\s*[集P]""", RegexOption.IGNORE_CASE)
         private const val FALLBACK_SEARCH_COOKIE = "buvid3=2E109C72-251F-3827-FA8E-921FA0D7EC5291319infoc;"
     }
 }

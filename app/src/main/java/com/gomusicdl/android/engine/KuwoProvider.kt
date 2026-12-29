@@ -12,6 +12,7 @@ import com.gomusicdl.android.model.Song
 import com.gomusicdl.android.model.TopList
 import com.gomusicdl.android.model.parseChineseDurationToSeconds
 import org.json.JSONObject
+import kotlin.math.roundToLong
 import kotlin.random.Random
 
 class KuwoProvider(initialCookie: String = "") : MusicProvider {
@@ -33,8 +34,8 @@ class KuwoProvider(initialCookie: String = "") : MusicProvider {
     override fun searchSongs(keyword: String, limit: Int, page: Int): List<Song> {
         val q = HttpClientFactory.urlEncode(keyword)
         val pn = (page - 1).coerceAtLeast(0)
-        val url = "http://www.kuwo.cn/search/searchMusicBykeyWord?vipver=1&client=kt&ft=music&cluster=0&strategy=2012&encoding=utf8&rformat=json&mobi=1&issubtitle=1&show_copyright_off=1&pn=$pn&rn=${limit.coerceIn(1, 30)}&all=$q"
-        val raw = HttpClientFactory.getString(url, headers = headers(), randomIp = true)
+        val url = "https://www.kuwo.cn/search/searchMusicBykeyWord?vipver=1&client=kt&ft=music&cluster=0&strategy=2012&encoding=utf8&rformat=json&mobi=1&issubtitle=1&show_copyright_off=1&pn=$pn&rn=${limit.coerceIn(1, 30)}&all=$q"
+        val raw = HttpClientFactory.getString(url, headers = headers())
         val root = JSONObject(raw)
         val list = root.optJSONArray("abslist") ?: return emptyList()
         val songs = mutableListOf<Song>()
@@ -212,7 +213,7 @@ class KuwoProvider(initialCookie: String = "") : MusicProvider {
         if (rid.isBlank()) return ParsedLyrics()
 
         // 1. Try NewLyric verbatim + translation (yeelion XOR + zlib + GB18030)
-        try {
+        val primary = try {
             val encParam = CryptoUtils.kuwoEncryptNewLyricParam("user=12345,web,web,web&requester=localhost&req=1&rid=MUSIC_$rid&lrcx=1")
             val rawBytes = HttpClientFactory.getBytes(
                 "http://newlyric.kuwo.cn/newlyric.lrc?$encParam",
@@ -220,12 +221,11 @@ class KuwoProvider(initialCookie: String = "") : MusicProvider {
                 randomIp = true,
             )
             val decoded = CryptoUtils.kuwoDecryptNewLyric(rawBytes)
-            if (!decoded.isNullOrBlank()) {
-                val parsed = LyricParser.parseKuwoLrcx(decoded)
-                if (!parsed.isEmpty) return parsed
-            }
+            LyricParser.parseMusic(decoded.orEmpty())
         } catch (_: Exception) {
+            ParsedLyrics()
         }
+        if ((!primary.isEmpty && primary.isTimed) || Thread.currentThread().isInterrupted) return primary
 
         // 2. Fallback: mobile H5 JSON lyrics
         return try {
@@ -234,17 +234,55 @@ class KuwoProvider(initialCookie: String = "") : MusicProvider {
                 headers = headers(),
                 randomIp = true,
             )
-            val arr = JSONObject(text).optJSONObject("data")?.optJSONArray("lrclist") ?: return ParsedLyrics()
-            val sb = StringBuilder()
-            arr.forEachObject { line ->
-                val sec = line.str("time").toDoubleOrNull() ?: return@forEachObject
-                val textLine = line.str("lineLyric")
-                sb.append(LyricParser.formatLrcTimestamp((sec * 1000).toLong())).append(textLine).append('\n')
-            }
-            LyricParser.parseAuto(sb.toString())
+            val h5 = readKuwoH5Lyrics(rid, JSONObject(text))
+            if (h5.isEmpty || (!h5.isTimed && !primary.isEmpty)) primary else h5
         } catch (_: Exception) {
-            ParsedLyrics()
+            primary
         }
+    }
+
+    internal fun readKuwoH5Lyrics(rid: String, response: JSONObject): ParsedLyrics {
+        val data = response.optJSONObject("data") ?: return ParsedLyrics()
+        val returned = data.optJSONObject("songinfo")?.firstStr("musicId", "musicid", "musicrid", "musicRid", "rid")
+            .orEmpty().removePrefix("MUSIC_")
+        if (returned.isNotBlank() && returned != rid.removePrefix("MUSIC_")) return ParsedLyrics()
+
+        // Keep millisecond precision. Separate caption lists can be sparse or in a different order.
+        val main = StringBuilder()
+        val translations = StringBuilder()
+        val readings = StringBuilder()
+        val breaks = Regex("(?i)<br\\s*/?>")
+        fun appendRows(key: String, track: StringBuilder) {
+            data.optJSONArray(key)?.forEachObject { row ->
+                val time = row.str("timeMs").toLongOrNull()
+                    ?: row.str("time").toDoubleOrNull()?.takeIf { it.isFinite() }?.let { (it * 1000).roundToLong() }
+                val stamp = if (time == null) "" else {
+                    if (time < 0L || time / 60_000L > 999_999L) return@forEachObject // LRC accepts up to six minute digits.
+                    "[${time / 60_000}:${time / 1000 % 60}.${(time % 1000).toString().padStart(3, '0')}]"
+                }
+                val text = row.firstStr("lineLyric", "lyric", "text")
+                // A single H5 row can contain multiple language lines with one shared timestamp.
+                breaks.replace(text, "\n").lineSequence().filter { it.isNotBlank() }.forEach {
+                    track.append(stamp).appendLine(it.trim())
+                }
+                if (track === main && stamp.isNotEmpty()) {
+                    val trans = row.firstStr("lineLyricTrans", "lineTranslate", "transLyric", "translation", "translate", "trans")
+                    val roma = row.firstStr("lineLyricRoma", "lineRoma", "romaLyric", "romaji", "romanization", "roma")
+                    if (trans.isNotEmpty()) translations.append(stamp).appendLine(trans)
+                    if (roma.isNotEmpty()) readings.append(stamp).appendLine(roma)
+                }
+            }
+        }
+        appendRows("lrclist", main)
+        val parsed = LyricParser.parseMusic(main.toString()).takeUnless { it.isEmpty }
+            ?: LyricParser.parseMusic(data.firstStr("lyric", "lrc"))
+        if (parsed.isEmpty || !parsed.isTimed) return parsed
+        appendRows("translrclist", translations)
+        appendRows("romalrclist", readings)
+        translations.append(data.firstStr("tlyric", "transLyric"))
+        readings.append(data.firstStr("romalrc", "romaLyric"))
+        return LyricParser.mergeTracks(parsed.lines, LyricParser.parseAuto(translations.toString()).lines,
+            LyricParser.parseAuto(readings.toString()).lines)
     }
 
     override fun getSongById(songId: String): Song? {

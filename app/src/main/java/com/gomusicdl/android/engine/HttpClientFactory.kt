@@ -111,13 +111,16 @@ object HttpClientFactory {
         formParams: Map<String, String>,
         headers: Map<String, String> = emptyMap(),
         randomIp: Boolean = false,
+        deadlineNs: Long? = null,
     ): Pair<String, List<String>> {
         val bodyBuilder = FormBody.Builder()
         for ((k, v) in formParams) bodyBuilder.add(k, v)
         val req = buildRequest(url, headers, randomIp)
             .post(bodyBuilder.build())
             .build()
-        client.newCall(req).execute().use { resp ->
+        val call = client.newCall(req)
+        if (deadlineNs != null) call.timeout().deadlineNanoTime(deadlineNs)
+        call.execute().use { resp ->
             if (resp.code != 200) throw IOException("HTTP ${resp.code} for $url")
             val text = resp.body?.string() ?: ""
             return text to resp.headers("Set-Cookie")

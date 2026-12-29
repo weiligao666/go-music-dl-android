@@ -5,12 +5,12 @@ import java.util.Date
 import java.util.Locale
 
 enum class PlatformListenSyncStatus(val id: String, val label: String) {
-    IDLE("idle", "未同步"),
-    SYNCED("synced", "云端同步"),
-    PARTIAL("partial", "部分同步"),
+    IDLE("idle", "未读取"),
+    SYNCED("synced", "已读取"),
+    PARTIAL("partial", "部分读取"),
     NEED_LOGIN("need_login", "需登录"),
     UNSUPPORTED("unsupported", "需手动校准"),
-    ERROR("error", "同步失败");
+    ERROR("error", "读取失败");
 
     companion object {
         fun fromId(raw: String?): PlatformListenSyncStatus {
@@ -74,6 +74,17 @@ data class ListeningStats(
             todayLocalSeconds = nextToday.coerceAtLeast(0L),
             localBySourceSeconds = nextBySource,
         )
+    }
+
+    /** The previous account's remote data must never be merged into a different account. */
+    fun withoutRemoteAccount(sourceId: String): ListeningStats {
+        val prev = platforms[sourceId] ?: return this
+        val cleared = PlatformListenStat(
+            sourceId = sourceId,
+            includeInTotal = prev.includeInTotal,
+            manualSeconds = prev.manualSeconds,
+        )
+        return copy(platforms = platforms + (sourceId to cleared))
     }
 
     fun withPlatformStat(stat: PlatformListenStat): ListeningStats {

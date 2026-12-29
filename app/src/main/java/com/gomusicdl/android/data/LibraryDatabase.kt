@@ -933,7 +933,7 @@ class LibraryDatabase(context: Context) :
                     ?.let { out.add(it) }
             }
         }
-        return out
+        return DownloadFiles.markPreviewAliases(out)
     }
 
     fun replaceDownloadHistory(tasks: List<DownloadTask>) {
@@ -1016,6 +1016,7 @@ class LibraryDatabase(context: Context) :
             .put("ext", t.ext)
             .put("resolvedBitrate", t.resolvedBitrate)
             .put("resolvedSource", t.resolvedSource)
+            .put("isPreview", t.isPreview)
             .put("message", t.message)
             .put("warning", t.warning)
             .put("createdAt", t.createdAt)
@@ -1044,6 +1045,7 @@ class LibraryDatabase(context: Context) :
                 ext = obj.optString("ext"),
                 resolvedBitrate = obj.optInt("resolvedBitrate", 0),
                 resolvedSource = obj.optString("resolvedSource", ""),
+                isPreview = obj.optBoolean("isPreview", obj.optString("warning").contains(DownloadFiles.PREVIEW_WARNING)),
                 message = restoredMsg,
                 warning = obj.optString("warning"),
                 createdAt = obj.optLong("createdAt"),

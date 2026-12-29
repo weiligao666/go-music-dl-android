@@ -35,6 +35,16 @@ data class SurroundRuntimeState(
 @OptIn(UnstableApi::class)
 class SurroundAudioProcessor : BaseAudioProcessor() {
 
+    // Set by the sink on the same render thread, before a buffer enters the pipeline.
+    internal var presentationUs = -1L
+    internal var streamOffsetUs = 0L
+
+    private fun publishWaveform(output: ByteBuffer, rate: Int) {
+        if (presentationUs < 0L) return
+        PlaybackWaveform.capture(output, rate, presentationUs, streamOffsetUs)
+        presentationUs += output.remaining() / 4 * 1_000_000L / rate
+    }
+
     private val engine = SurroundDspEngine()
     private var scratchIn: FloatArray = FloatArray(4096)
     private var scratchOut: FloatArray = FloatArray(4096)
@@ -115,6 +125,7 @@ class SurroundAudioProcessor : BaseAudioProcessor() {
                 inputBuffer.position(oldLimit)
             }
             outBuf.flip()
+            publishWaveform(outBuf, inFormat.sampleRate)
             return
         }
 
@@ -133,6 +144,7 @@ class SurroundAudioProcessor : BaseAudioProcessor() {
             outBuf.putShort(SurroundDspEngine.floatToPcm16(scratchOut[i]))
         }
         outBuf.flip()
+        publishWaveform(outBuf, inFormat.sampleRate)
 
         publishRuntimeState(
             attached = true,

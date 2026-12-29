@@ -222,6 +222,9 @@ fun SearchScreen(
                         )
                     }
                     if (expandSources) {
+                        TextButton(onClick = vm::selectAllMusicSources, modifier = Modifier.padding(horizontal = 12.dp)) {
+                            Text("选择全部 12 个音乐平台")
+                        }
                         FlowRow(Modifier.padding(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             sources.forEach { chip(it) }
                         }

@@ -1,5 +1,8 @@
 package com.gomusicdl.android.ui.components
 
+import android.content.ActivityNotFoundException
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -46,6 +49,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -262,6 +266,16 @@ fun LyricsToolsBottomSheet(
     val hasTrans = remember(state.lyrics) { state.lyrics.lines.any { it.translation.isNotBlank() } }
     val hasRoma = remember(state.lyrics) { state.lyrics.lines.any { it.romaji.isNotBlank() } }
     val canSearch = !isSearching && searchKeyword.isNotBlank()
+    val imported by remember(song.uniqueKey, vm) {
+        vm.repository.importedLyrics.observe(song.uniqueKey)
+    }.collectAsStateWithLifecycle(initialValue = false)
+    // Keep the original queue key even if playback advances while the file picker is visible.
+    var pendingOwnerKey by rememberSaveable { mutableStateOf<String?>(null) }
+    val pickLyrics = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        val owner = pendingOwnerKey
+        pendingOwnerKey = null
+        if (uri != null && owner != null) vm.importLyricFile(owner, uri)
+    }
 
     ModalBottomSheet(onDismissRequest = onDismiss, containerColor = colors.surface) {
         val focusManager = LocalFocusManager.current
@@ -278,7 +292,7 @@ fun LyricsToolsBottomSheet(
         ) {
             item {
                 PaceHeader("歌词调校") {
-                    if (state.hasCustomLyricOverride) {
+                    if (state.hasCustomLyricOverride && !imported) {
                         TextButton(onClick = vm::clearManualLyricOverride) { Text("恢复默认") }
                     }
                 }
@@ -290,7 +304,35 @@ fun LyricsToolsBottomSheet(
                 ) {
                     TagPill(if (hasTrans) "含翻译" else "无翻译", if (hasTrans) colors.primary else colors.onSurfaceVariant)
                     TagPill(if (hasRoma) "含罗马音" else "无罗马音", if (hasRoma) colors.secondary else colors.onSurfaceVariant)
-                    if (state.hasCustomLyricOverride) TagPill("自定义歌词", colors.positive)
+                    if (imported) TagPill("已导入本地歌词", colors.positive)
+                    else if (state.hasCustomLyricOverride) TagPill("手选在线歌词", colors.positive)
+                }
+                Text(
+                    if (imported) "本机导入的文件优先显示。清除副本后恢复此前的歌词选择，原文件会保留。"
+                    else "可为这首歌导入 LRC、SRT 或 VTT 文件，最大 1 MB。导入后离线也能查看。",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = colors.onSurfaceVariant,
+                )
+                FlowRow(
+                    modifier = Modifier.padding(top = 8.dp, bottom = 12.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    OutlinedButton(
+                        onClick = {
+                            pendingOwnerKey = song.uniqueKey
+                            try {
+                                // Android providers often label LRC as an unknown binary type.
+                                pickLyrics.launch(arrayOf("*/*"))
+                            } catch (_: ActivityNotFoundException) {
+                                pendingOwnerKey = null
+                                vm.showToast("设备上没有可用的文件选择器")
+                            }
+                        },
+                        enabled = pendingOwnerKey == null,
+                    ) { Text(if (imported) "替换歌词文件" else "导入歌词文件") }
+                    if (imported) {
+                        TextButton(onClick = { vm.clearImportedLyrics(song.uniqueKey) }) { Text("清除本机副本") }
+                    }
                 }
                 LyricOffsetPanel(
                     offsetMs = state.lyricOffsetMs,
@@ -316,6 +358,17 @@ fun LyricsToolsBottomSheet(
                 )
                 HorizontalDivider()
             }
+            if (imported) {
+                item {
+                    Text(
+                        "如需跨平台换词，请先清除上方的本机副本。",
+                        modifier = Modifier.padding(vertical = 12.dp),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = colors.onSurfaceVariant,
+                    )
+                }
+                return@LazyColumn
+            }
             item {
                 Text("跨平台换词", Modifier.padding(vertical = 12.dp), style = MaterialTheme.typography.titleMedium)
                 OutlinedTextField(
@@ -334,14 +387,14 @@ fun LyricsToolsBottomSheet(
                     modifier = Modifier.fillMaxWidth(),
                 )
             }
-            if (isSearching) {
+            if (searched && isSearching) {
                 item {
                     Row(Modifier.padding(vertical = 16.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                         CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
                         Text("正在搜索歌词…", style = MaterialTheme.typography.bodyMedium)
                     }
                 }
-            } else if (candidates.isNotEmpty()) {
+            } else if (searched && candidates.isNotEmpty()) {
                 items(candidates, key = { it.uniqueKey }) { candidate ->
                     Row(
                         modifier = Modifier.fillMaxWidth().heightIn(min = 64.dp).clip(MaterialTheme.shapes.small)
@@ -420,8 +473,9 @@ fun BackupRestorePreviewDialog(
 ) {
     val colors = MaterialTheme.colorScheme
     val summary = remember(payload) { payload.summarize() }
-    var selectedMode by remember(payload) { mutableStateOf(RestoreMergeMode.MERGE) }
-    var restoreCookies by remember(payload) { mutableStateOf(false) }
+    var selectedMode by remember(payload) { mutableStateOf(RestoreMergeMode.LIBRARY) }
+    var restoreCookies by remember(payload, selectedMode) { mutableStateOf(false) }
+    val onlyLibrary = selectedMode == RestoreMergeMode.LIBRARY
     val overwrite = selectedMode == RestoreMergeMode.OVERWRITE
 
     AlertDialog(
@@ -440,15 +494,21 @@ fun BackupRestorePreviewDialog(
                         Text("喜欢 ${summary.favoritesCount} 首 · 最近播放 ${summary.recentCount} 首", style = MaterialTheme.typography.titleSmall)
                         Text("自建歌单 ${summary.collectionsCount} 个，共 ${summary.collectionSongsCount} 首")
                         Text("绑定平台歌单 ${summary.boundPlaylistsCount} 个")
-                        Text("累计听歌 ${formatListenDuration(summary.listeningTotalSeconds)}")
-                        if (summary.lyricCustomizationsCount > 0) {
+                        if (!onlyLibrary) Text("累计听歌 ${formatListenDuration(summary.listeningTotalSeconds)}")
+                        if (!onlyLibrary && summary.lyricCustomizationsCount > 0) {
                             Text("歌词偏移与换词记录 ${summary.lyricCustomizationsCount} 条")
                         }
                     }
                 }
                 Text("恢复方式", style = MaterialTheme.typography.titleMedium, color = colors.onSurface)
                 Column(Modifier.selectableGroup()) {
-                    RestoreMergeMode.entries.forEach { mode ->
+                    RestoreMergeMode.entries.filter { mode ->
+                        when (mode) {
+                            RestoreMergeMode.LIBRARY -> true
+                            RestoreMergeMode.MERGE -> !payload.libraryOnly
+                            RestoreMergeMode.OVERWRITE -> payload.canOverwrite
+                        }
+                    }.forEach { mode ->
                         val selected = selectedMode == mode
                         Row(
                             modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).clip(MaterialTheme.shapes.small)
@@ -462,13 +522,18 @@ fun BackupRestorePreviewDialog(
                         }
                     }
                 }
+                if (onlyLibrary) {
+                    Text("合并本机喜欢、最近播放、自建和绑定歌单。保留账号、偏好、听歌时长和歌词设置。")
+                }
                 if (overwrite) {
-                    Text("本机的收藏、歌单与历史记录将被备份替换。", color = colors.warning)
+                    Text("备份将替换本机收藏、歌单、历史、听歌时长和歌词设置。", color = colors.warning)
+                } else {
+                    Text("合并不会同步删除，另一台设备仍收藏的歌可能重新出现。最近播放去重保留 100 首，旧记录按各自顺序交错排列。")
                 }
-                if (summary.hasSettings) {
-                    Text("两种方式都会应用备份中的偏好与音效设置。")
+                if (!onlyLibrary && summary.hasSettings) {
+                    Text("应用备份中的偏好与音效设置，保留本机已登录的其他账号的时长数据。")
                 }
-                if (summary.cookiesCount > 0) {
+                if (!onlyLibrary && (summary.cookiesCount > 0 || payload.settings?.webDav?.url?.isNotBlank() == true)) {
                     HorizontalDivider()
                     Row(
                         modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
@@ -477,14 +542,14 @@ fun BackupRestorePreviewDialog(
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
                         Checkbox(checked = restoreCookies, onCheckedChange = null)
-                        Text("同时恢复 ${summary.cookiesCount} 个平台的登录 Cookie", color = colors.onSurface)
+                        Text("同时恢复登录凭证（${summary.cookiesCount} 个平台）及 WebDAV 配置", color = colors.onSurface)
                     }
                 }
             }
         },
         confirmButton = {
-            Button(onClick = { onConfirm(selectedMode, restoreCookies) }, modifier = Modifier.heightIn(min = 48.dp)) {
-                Text(if (overwrite) "覆盖恢复" else "立即恢复")
+            Button(onClick = { onConfirm(selectedMode, !onlyLibrary && restoreCookies) }, modifier = Modifier.heightIn(min = 48.dp)) {
+                Text(if (overwrite) "覆盖恢复" else "合并到本机")
             }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } },
