@@ -45,10 +45,10 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.gomusicdl.android.data.AppUpdater
+import com.gomusicdl.android.data.UpdateStage
 import com.gomusicdl.android.ui.AppUpdateUiState
 import com.gomusicdl.android.ui.theme.positive
 import com.gomusicdl.android.ui.theme.warning
-import java.io.File
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -66,24 +66,30 @@ fun AppUpdateDialog(
     val colors = MaterialTheme.colorScheme
     val release = state.latestRelease
     val showDirectInstall = state.hasUpdate && release?.hasDirectApk == true
-    val hasDownloadedApk = remember(state.downloadedApkPath) {
-        state.downloadedApkPath.isNotBlank() && File(state.downloadedApkPath).let { it.exists() && it.length() > 1024L }
-    }
+    val hasDownloadedApk = state.downloadedApkPath.isNotBlank()
     val formattedNotes = remember(release?.releaseNotes) {
         AppUpdater.formatReleaseNotes(release?.releaseNotes.orEmpty())
     }
 
-    InfoDialog(title = "关于 $appName", onDismiss = onDismiss, dismissible = !state.isDownloading) {
+    InfoDialog(
+        title = "关于 $appName",
+        onDismiss = onDismiss,
+        dismissible = !state.isDownloading && !state.isVerifyingInstall,
+    ) {
         VersionSummary(state)
         when {
             state.isDownloading -> DownloadStatus(state)
+            state.isVerifyingInstall -> {
+                Text("正在校验安装包…", style = MaterialTheme.typography.titleSmall)
+                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+            }
             state.downloadError.isNotBlank() -> Text(state.downloadError, color = colors.error, style = MaterialTheme.typography.bodyMedium)
             state.hasUpdate && hasDownloadedApk -> {
                 Text(
                     text = if (state.awaitingInstallPermission) {
-                        "安装包已下载。请在系统设置中开启「允许安装未知应用」，返回后继续安装。"
+                        "安装包已就绪。请在系统设置中开启「允许安装未知应用」，返回后继续安装。"
                     } else {
-                        "安装包已下载。覆盖安装会保留本地歌单与设置。"
+                        "安装包已就绪。覆盖安装会保留本地歌单与设置。"
                     },
                     color = if (state.awaitingInstallPermission) colors.warning else colors.positive,
                     style = MaterialTheme.typography.bodyMedium,
@@ -94,10 +100,12 @@ fun AppUpdateDialog(
         val primary = Modifier.fillMaxWidth().heightIn(min = 48.dp)
         when {
             state.isDownloading -> OutlinedButton(onClick = onCancelDownload, modifier = primary) {
-                Text("取消下载")
+                Text("取消更新")
             }
+            state.isVerifyingInstall -> Unit
             showDirectInstall -> Button(
                 onClick = if (hasDownloadedApk) onInstallDownloaded else onStartDownload,
+                enabled = !state.isChecking,
                 modifier = primary,
             ) {
                 Icon(
@@ -130,7 +138,7 @@ fun AppUpdateDialog(
                 if (!releasePageIsPrimary) {
                     TextButton(onClick = onOpenReleasePage) { ReleasePageLabel() }
                 }
-                if (!state.isDownloading && state.hasUpdate) {
+                if (!state.isBusy && state.hasUpdate) {
                     TextButton(onClick = onIgnoreVersion) { Text("忽略此版本", color = colors.onSurfaceVariant) }
                 }
             }
@@ -170,11 +178,29 @@ private fun VersionSummary(state: AppUpdateUiState) {
                 release != null && state.hasUpdate -> {
                     Text("发现新版本 ${release.displayTag}", style = MaterialTheme.typography.titleLarge, color = colors.primary)
                     val size = AppUpdater.formatBytes(release.apkSizeBytes)
+                    val usingDelta = state.downloadStage == UpdateStage.PATCH || state.downloadStage == UpdateStage.APPLYING
+                    val delta = release.delta?.takeIf {
+                        release.hasDirectApk && state.downloadedApkPath.isBlank() && (!state.isDownloading || usingDelta)
+                    }
                     Text(
-                        if (size.isBlank()) "GitHub 发布" else "GitHub 发布 · $size",
+                        when {
+                            delta != null -> {
+                                val patchSize = AppUpdater.formatBytes(delta.sizeBytes).ifBlank { "大小未知" }
+                                "增量包 $patchSize · 完整包 ${size.ifBlank { "大小未知" }}"
+                            }
+                            size.isNotBlank() -> "GitHub 发布 · 完整包 $size"
+                            else -> "GitHub 发布"
+                        },
                         style = MaterialTheme.typography.bodyMedium,
                         color = colors.onSurfaceVariant,
                     )
+                    if (delta != null && !state.isDownloading) {
+                        Text(
+                            "优先下载增量包。若增量更新失败，将自动下载完整包。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.onSurfaceVariant,
+                        )
+                    }
                 }
                 release != null -> {
                     Text("GitHub 最新版本 ${release.displayTag}", style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant)
@@ -191,11 +217,20 @@ private fun VersionSummary(state: AppUpdateUiState) {
 @Composable
 private fun DownloadStatus(state: AppUpdateUiState) {
     val downloaded = AppUpdater.formatBytes(state.downloadBytes)
+    val status = when (state.downloadStage) {
+        UpdateStage.PATCH -> "正在下载增量包"
+        UpdateStage.APPLYING -> "正在合成并校验安装包"
+        UpdateStage.FALLBACK -> "增量更新失败，已改为下载完整包"
+        UpdateStage.FULL -> "正在下载完整包"
+    }
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        if (state.downloadTotalBytes > 0L) {
+        if (state.downloadStage == UpdateStage.APPLYING) {
+            Text("$status…", style = MaterialTheme.typography.titleSmall)
+            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+        } else if (state.downloadTotalBytes > 0L) {
             val progress = state.downloadProgress.coerceIn(0f, 1f)
             val total = AppUpdater.formatBytes(state.downloadTotalBytes)
-            Text("正在下载 · ${(progress * 100f).toInt()}%", style = MaterialTheme.typography.titleSmall)
+            Text("$status · ${(progress * 100f).toInt()}%", style = MaterialTheme.typography.titleSmall)
             LinearProgressIndicator(progress = { progress }, modifier = Modifier.fillMaxWidth())
             Text(
                 "${downloaded.ifBlank { "0 KB" }} / $total",
@@ -204,7 +239,7 @@ private fun DownloadStatus(state: AppUpdateUiState) {
             )
         } else {
             Text(
-                if (downloaded.isBlank()) "正在连接 GitHub…" else "已下载 $downloaded",
+                if (downloaded.isBlank()) "$status…" else "$status · 已下载 $downloaded",
                 style = MaterialTheme.typography.titleSmall,
             )
             LinearProgressIndicator(modifier = Modifier.fillMaxWidth())

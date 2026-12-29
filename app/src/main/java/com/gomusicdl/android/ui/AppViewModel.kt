@@ -40,6 +40,7 @@ import com.gomusicdl.android.ui.navigation.MainTabRoute
 import com.gomusicdl.android.data.PinShortcutResult
 import com.gomusicdl.android.data.ReleaseUpdateInfo
 import com.gomusicdl.android.data.RestoreMergeMode
+import com.gomusicdl.android.data.UpdateStage
 import com.gomusicdl.android.engine.CryptoUtils
 import com.gomusicdl.android.engine.CollectionRef
 import com.gomusicdl.android.engine.ParsedLinkResult
@@ -141,13 +142,17 @@ data class AppUpdateUiState(
     val hasUpdate: Boolean = false,
     val checkError: String = "",
     val isDownloading: Boolean = false,
+    val downloadStage: UpdateStage = UpdateStage.FULL,
     val downloadBytes: Long = 0L,
     val downloadTotalBytes: Long = 0L,
     val downloadProgress: Float = 0f,
     val downloadedApkPath: String = "",
     val downloadError: String = "",
+    val isVerifyingInstall: Boolean = false,
     val awaitingInstallPermission: Boolean = false,
-)
+) {
+    val isBusy: Boolean get() = isChecking || isDownloading || isVerifyingInstall
+}
 
 data class MainUiState(
     val activeTab: MainTabRoute = MainTabRoute.DISCOVER,

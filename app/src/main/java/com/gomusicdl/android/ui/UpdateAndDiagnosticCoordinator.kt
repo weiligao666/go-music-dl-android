@@ -5,13 +5,17 @@ import com.gomusicdl.android.BuildConfig
 import com.gomusicdl.android.data.AppRepository
 import com.gomusicdl.android.data.AppUpdater
 import com.gomusicdl.android.data.DiagnosticLogger
+import com.gomusicdl.android.data.UpdateStage
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 
@@ -27,7 +31,8 @@ internal class UpdateAndDiagnosticCoordinator(
     private val onToast: (String) -> Unit,
 ) {
 
-    private var updateCheckJob: Job? = null
+    // A cancelled download may still be cleaning up staging files when the user retries.
+    private val updateMutex = Mutex()
     private var updateDownloadJob: Job? = null
 
     fun openUpdateDialog() {
@@ -44,31 +49,39 @@ internal class UpdateAndDiagnosticCoordinator(
     }
 
     fun checkForUpdates(userInitiated: Boolean) {
-        if (uiState.value.updateState.isChecking) {
+        val st = uiState.value.updateState
+        if (st.isBusy || (!userInitiated && (st.dialogVisible || st.awaitingInstallPermission))) {
             if (userInitiated) {
                 uiState.update { it.copy(updateState = it.updateState.copy(dialogVisible = true)) }
             }
             return
         }
-        updateCheckJob?.cancel()
         uiState.update {
             it.copy(
-                updateState = it.updateState.copy(
-                    dialogVisible = if (userInitiated) true else it.updateState.dialogVisible,
+                updateState = AppUpdateUiState(
+                    dialogVisible = userInitiated || it.updateState.dialogVisible,
                     isChecking = true,
-                    checkError = "",
                 )
             )
         }
-        updateCheckJob = scope.launch {
-            val result = AppUpdater.checkLatestRelease(BuildConfig.VERSION_NAME)
+        scope.launch {
+            val result = updateMutex.withLock {
+                AppUpdater.checkLatestRelease(
+                    currentVersion = BuildConfig.VERSION_NAME,
+                    installedApk = File(appContext.applicationInfo.sourceDir),
+                )
+            }
+            ensureActive()
             result.onSuccess { check ->
-                val cachedApk = AppUpdater.targetApkFile(appContext, check.release)
-                val existingPath = if (AppUpdater.isValidCachedApk(appContext, cachedApk, check.release)) {
-                    cachedApk.absolutePath
-                } else {
-                    ""
-                }
+                val existingPath = if (check.hasUpdate && check.release.hasDirectApk) {
+                    withContext(Dispatchers.IO) {
+                        runCatching {
+                            AppUpdater.targetApkFile(appContext, check.release)
+                                .takeIf { AppUpdater.isValidCachedApk(appContext, it, check.release) }
+                                ?.absolutePath
+                        }.getOrNull().orEmpty()
+                    }
+                } else ""
                 val ignoredVersion = repository.settings.value.ignoredUpdateVersion
                 val shouldAutoPopup = !userInitiated &&
                     check.hasUpdate &&
@@ -77,30 +90,23 @@ internal class UpdateAndDiagnosticCoordinator(
                 uiState.update {
                     it.copy(
                         updateState = it.updateState.copy(
-                            dialogVisible = userInitiated || shouldAutoPopup || it.updateState.dialogVisible,
+                            dialogVisible = shouldAutoPopup || it.updateState.dialogVisible,
                             isChecking = false,
                             currentVersion = check.currentVersion,
                             latestRelease = check.release,
                             hasUpdate = check.hasUpdate,
                             checkError = "",
-                            downloadedApkPath = if (it.updateState.latestRelease?.versionName == check.release.versionName &&
-                                it.updateState.downloadedApkPath.isNotBlank()
-                            ) {
-                                it.updateState.downloadedApkPath
-                            } else {
-                                existingPath
-                            },
+                            downloadedApkPath = existingPath,
                             downloadError = "",
                         )
                     )
                 }
             }.onFailure { err ->
-                if (err is CancellationException) return@onFailure
                 uiState.update {
                     it.copy(
                         updateState = it.updateState.copy(
                             isChecking = false,
-                            checkError = if (userInitiated) {
+                            checkError = if (userInitiated || it.updateState.dialogVisible) {
                                 err.message ?: "检查更新失败，请检查网络连接"
                             } else {
                                 ""
@@ -115,16 +121,18 @@ internal class UpdateAndDiagnosticCoordinator(
     fun startUpdateDownload() {
         val st = uiState.value.updateState
         val release = st.latestRelease ?: return
-        if (st.isDownloading) return
+        if (st.isBusy || !st.hasUpdate || !release.hasDirectApk) return
 
-        updateDownloadJob?.cancel()
+        val delta = release.delta
         uiState.update {
             it.copy(
                 updateState = it.updateState.copy(
                     isDownloading = true,
+                    downloadStage = if (delta != null) UpdateStage.PATCH else UpdateStage.FULL,
                     downloadBytes = 0L,
-                    downloadTotalBytes = release.apkSizeBytes,
+                    downloadTotalBytes = delta?.sizeBytes ?: release.apkSizeBytes,
                     downloadProgress = 0f,
+                    downloadedApkPath = "",
                     downloadError = "",
                     awaitingInstallPermission = false,
                 )
@@ -132,17 +140,25 @@ internal class UpdateAndDiagnosticCoordinator(
         }
 
         updateDownloadJob = scope.launch {
-            val res = AppUpdater.downloadApk(appContext, release) { progress ->
-                uiState.update {
-                    it.copy(
-                        updateState = it.updateState.copy(
-                            downloadBytes = progress.bytesRead,
-                            downloadTotalBytes = progress.totalBytes,
-                            downloadProgress = progress.fraction,
-                        )
-                    )
+            val res = updateMutex.withLock {
+                AppUpdater.downloadApk(appContext, release) { progress ->
+                    // Dispatch IO callbacks on the UI job so cancellation also drops queued progress.
+                    launch {
+                        uiState.update {
+                            if (!it.updateState.isDownloading) return@update it
+                            it.copy(
+                                updateState = it.updateState.copy(
+                                    downloadStage = progress.stage,
+                                    downloadBytes = progress.bytesRead,
+                                    downloadTotalBytes = progress.totalBytes,
+                                    downloadProgress = progress.fraction,
+                                )
+                            )
+                        }
+                    }
                 }
             }
+            ensureActive()
             res.onSuccess { apkFile ->
                 uiState.update {
                     it.copy(
@@ -156,23 +172,15 @@ internal class UpdateAndDiagnosticCoordinator(
                 }
                 installDownloadedUpdate()
             }.onFailure { err ->
-                if (err is CancellationException) {
-                    uiState.update {
-                        it.copy(
-                            updateState = it.updateState.copy(
-                                isDownloading = false,
-                                downloadProgress = 0f,
-                                downloadBytes = 0L,
-                            )
-                        )
-                    }
-                    return@onFailure
-                }
                 uiState.update {
                     it.copy(
                         updateState = it.updateState.copy(
                             isDownloading = false,
-                            downloadError = err.message ?: "安装包下载失败，请稍后重试或点击打开发布页",
+                            downloadError = if (err is CancellationException) {
+                                ""
+                            } else {
+                                err.message ?: "安装包下载失败，请稍后重试或点击打开发布页"
+                            },
                         )
                     )
                 }
@@ -181,44 +189,57 @@ internal class UpdateAndDiagnosticCoordinator(
     }
 
     fun cancelUpdateDownload() {
+        if (!uiState.value.updateState.isDownloading) return
         updateDownloadJob?.cancel()
         updateDownloadJob = null
         uiState.update {
             it.copy(
                 updateState = it.updateState.copy(
                     isDownloading = false,
+                    downloadStage = UpdateStage.FULL,
                     downloadBytes = 0L,
+                    downloadTotalBytes = 0L,
                     downloadProgress = 0f,
                     downloadError = "",
                 )
             )
         }
-        onToast("已取消更新下载")
+        onToast("已取消更新")
     }
 
     fun installDownloadedUpdate() {
-        val apkPath = uiState.value.updateState.downloadedApkPath
-        val apkFile = File(apkPath)
-        if (apkPath.isBlank() || !apkFile.exists() || apkFile.length() < 1024L) {
-            uiState.update {
-                it.copy(updateState = it.updateState.copy(downloadedApkPath = "", downloadError = "安装包文件不存在，请重新下载"))
-            }
-            return
+        val st = uiState.value.updateState
+        if (st.isBusy || st.downloadedApkPath.isBlank()) return
+        val apkFile = File(st.downloadedApkPath)
+        uiState.update {
+            it.copy(
+                updateState = it.updateState.copy(
+                    isVerifyingInstall = true,
+                    awaitingInstallPermission = false,
+                    downloadError = "",
+                )
+            )
         }
-        val verifyRes = AppUpdater.verifyApkBeforeInstall(appContext, apkFile)
-        if (verifyRes.isFailure) {
-            runCatching { apkFile.delete() }
-            val errMsg = verifyRes.exceptionOrNull()?.message ?: "安装包签名或包信息校验未通过，已阻止安装"
+        scope.launch {
+            val error = withContext(Dispatchers.IO) {
+                AppUpdater.verifyApkBeforeInstall(appContext, apkFile).exceptionOrNull()?.also {
+                    runCatching { apkFile.delete() }
+                }
+            }
             uiState.update {
                 it.copy(
                     updateState = it.updateState.copy(
-                        downloadedApkPath = "",
-                        downloadError = errMsg,
+                        isVerifyingInstall = false,
+                        downloadedApkPath = if (error == null) apkFile.absolutePath else "",
+                        downloadError = if (error == null) "" else error.message ?: "安装包签名或包信息校验未通过，已阻止安装",
                     )
                 )
             }
-            return
+            if (error == null) requestInstall(apkFile)
         }
+    }
+
+    private fun requestInstall(apkFile: File) {
         if (!AppUpdater.canRequestPackageInstalls(appContext)) {
             uiState.update { it.copy(updateState = it.updateState.copy(awaitingInstallPermission = true)) }
             onToast("请在系统设置中开启「允许安装未知应用」，返回后将自动继续安装")

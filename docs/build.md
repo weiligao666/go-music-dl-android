@@ -64,6 +64,19 @@ Get-FileHash .\go-music-android.apk -Algorithm SHA256
 - **签名证书 SHA-256**：`cd5ab8bd70805b2d01feed8fd197591787cbd7ae44d63048296b211649fc5d00`。
 - **APK 文件 SHA-256**：逐版变化，请与[对应发布页](https://github.com/weiligao666/go-music-dl-android/releases)内的文件摘要比对，不要与证书指纹混用。
 
+## 增量更新
+
+始终发布完整的 `go-music-android.apk`，不要用补丁替代它。[增量工作流](../.github/workflows/delta.yml)会在正式 Release 发布后，从最近 100 个版本中选择版本号低于目标的最新稳定版，校验两份 APK 的 GitHub 摘要，生成、回放并上传补丁。云端签名流程会复用同一工作流；本地签名后手动发布也能触发，无需上传签名密钥。若附件上传失败，完整包仍可使用，可从 Actions 中指定已发布的标签重试。
+
+本地验证使用 Python 3.10 或更高版本，无需额外依赖。用两个**实际签名发布的 APK**，不要拿重新构建的旧包替代基准包：
+
+```bash
+python -B -m unittest discover -s tools -v
+python tools/make_delta.py previous.apk go-music-android.apk build/delta
+```
+
+生成器将补丁命名为 `go-music-android-from-<旧包 SHA-256>.gmpatch`。只有回放结果与新版逐字节一致且节省至少 10% 时才会输出。客户端根据已安装 APK 的实际摘要选择补丁，不按版本号猜测。`GMDIFF01` 采用 zlib 压缩，按大端序写入文件标识、两个 32 字节原始摘要、4 字节目标长度及 COPY / ADD 指令。单个 APK 上限为 128 MiB，指令数上限为 65,536。校验失败或没有匹配补丁时使用完整 APK。
+
 ## 代码导航
 
 | 路径 | 职责 |

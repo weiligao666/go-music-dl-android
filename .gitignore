@@ -26,3 +26,5 @@ Thumbs.db
 # 输出的安装包（正式包走 GitHub Releases）
 *.apk
 *.aab
+*.gmpatch
+__pycache__/

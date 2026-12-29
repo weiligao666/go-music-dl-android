@@ -10,6 +10,7 @@ import android.os.Build
 import android.provider.Settings
 import androidx.core.content.FileProvider
 import com.gomusicdl.android.engine.HttpClientFactory
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -34,6 +35,7 @@ data class ReleaseUpdateInfo(
     val apkSizeBytes: Long,
     val apkSha256: String,
     val publishedAt: String,
+    val delta: DeltaAsset? = null,
 ) {
     val displayTag: String
         get() = AppUpdater.displayVersionTag(versionName.ifBlank { tagName })
@@ -49,9 +51,12 @@ data class UpdateCheckResult(
     val checkedAtMs: Long = System.currentTimeMillis(),
 )
 
+enum class UpdateStage { FULL, PATCH, APPLYING, FALLBACK }
+
 data class UpdateDownloadProgress(
     val bytesRead: Long,
     val totalBytes: Long,
+    val stage: UpdateStage = UpdateStage.FULL,
 ) {
     val fraction: Float
         get() = if (totalBytes > 0L) {
@@ -165,10 +170,13 @@ object AppUpdater {
         return digits.toIntOrNull() ?: 0
     }
 
-    suspend fun checkLatestRelease(currentVersion: String): Result<UpdateCheckResult> = withContext(Dispatchers.IO) {
+    suspend fun checkLatestRelease(
+        currentVersion: String,
+        installedApk: File? = null,
+    ): Result<UpdateCheckResult> = withContext(Dispatchers.IO) {
         runCatching {
             val normalizedCurrent = normalizeVersion(currentVersion)
-            val release = fetchViaGitHubApi(normalizedCurrent)
+            val release = fetchViaGitHubApi(normalizedCurrent, installedApk)
                 ?: fetchViaLatestRedirect(normalizedCurrent)
                 ?: throw IOException("无法连接 GitHub 获取最新版本，请检查网络或稍后重试")
 
@@ -187,7 +195,7 @@ object AppUpdater {
         }
     }
 
-    private fun fetchViaGitHubApi(currentVersion: String): ReleaseUpdateInfo? {
+    private fun fetchViaGitHubApi(currentVersion: String, installedApk: File?): ReleaseUpdateInfo? {
         val req = Request.Builder()
             .url(LATEST_API_URL)
             .header("Accept", "application/vnd.github+json")
@@ -201,7 +209,7 @@ object AppUpdater {
                 if (!resp.isSuccessful) return@use null
                 val body = resp.body?.string().orEmpty()
                 if (body.isBlank()) return@use null
-                parseReleaseApiJson(body)
+                parseReleaseApiJson(body, installedApk, currentVersion)
             }
         }.getOrNull()
     }
@@ -230,7 +238,11 @@ object AppUpdater {
         return null
     }
 
-    internal fun parseReleaseApiJson(jsonText: String): ReleaseUpdateInfo? {
+    internal fun parseReleaseApiJson(
+        jsonText: String,
+        installedApk: File? = null,
+        currentVersion: String = "",
+    ): ReleaseUpdateInfo? {
         val obj = runCatching { JSONObject(jsonText) }.getOrNull() ?: return null
         val tagName = obj.optString("tag_name").trim()
         if (tagName.isBlank()) return null
@@ -271,7 +283,7 @@ object AppUpdater {
             apkSha256 = SHA256_BODY_REGEX.find(body)?.groupValues?.getOrNull(1)?.lowercase(Locale.ROOT).orEmpty()
         }
 
-        return ReleaseUpdateInfo(
+        val release = ReleaseUpdateInfo(
             tagName = tagName,
             versionName = versionName,
             title = title,
@@ -283,6 +295,8 @@ object AppUpdater {
             apkSha256 = apkSha256,
             publishedAt = publishedAt,
         )
+        if (installedApk == null || !isNewerVersion(versionName, currentVersion)) return release
+        return release.copy(delta = ApkDelta.match(assets, release, installedApk))
     }
 
     internal fun parseReleaseRedirectLocation(location: String): ReleaseUpdateInfo? {
@@ -384,17 +398,16 @@ object AppUpdater {
             )
         }
         val installedSigners = normalizeDigestSet(installedSignerSha256Digests)
-        if (installedSigners.isNotEmpty() && archiveSigners.intersect(installedSigners).isEmpty()) {
+        if (installedSigners.isEmpty() || installedVersionCode <= 0L || archive.versionCode <= 0L) {
+            return ApkPreInstallValidation(false, "无法核实应用签名或版本号，请重试")
+        }
+        if (archiveSigners.intersect(installedSigners).isEmpty()) {
             return ApkPreInstallValidation(
                 isValid = false,
                 errorMessage = "安装包签名证书与当前版本不一致，无法覆盖安装，请前往发布页核实",
             )
         }
-        if (allowSameOrNewerOnly &&
-            archive.versionCode > 0L &&
-            installedVersionCode > 0L &&
-            archive.versionCode < installedVersionCode
-        ) {
+        if (allowSameOrNewerOnly && archive.versionCode < installedVersionCode) {
             return ApkPreInstallValidation(
                 isValid = false,
                 errorMessage = "安装包内部版本号（${archive.versionCode}）低于当前已安装版本（$installedVersionCode），已阻止降级覆盖",
@@ -599,75 +612,19 @@ object AppUpdater {
             val stagingFile = File(dir, "staging_${targetFile.name}")
             if (stagingFile.exists()) stagingFile.delete()
 
-            val req = Request.Builder()
-                .url(url)
-                .header("User-Agent", HttpClientFactory.UA_CHROME)
-                .header("Accept", "application/octet-stream, application/vnd.android.package-archive, */*")
-                .get()
-                .build()
-
             try {
-                HttpClientFactory.downloadClient.newCall(req).execute().use { resp ->
-                    if (!resp.isSuccessful) {
-                        throw IOException("下载安装包失败（HTTP ${resp.code}），可改用「打开发布页」下载")
-                    }
-                    val body = resp.body ?: throw IOException("安装包响应为空")
-                    val totalBytes = body.contentLength().takeIf { it > 0L } ?: release.apkSizeBytes
-                    val digest = MessageDigest.getInstance("SHA-256")
-                    val buf = ByteArray(32 * 1024)
-                    var bytesRead = 0L
-                    var lastEmitMs = 0L
-                    var checkedMagic = false
-
-                    body.byteStream().use { input ->
-                        FileOutputStream(stagingFile).use { output ->
-                            while (true) {
-                                currentCoroutineContext().ensureActive()
-                                val n = input.read(buf)
-                                if (n <= 0) break
-                                if (!checkedMagic) {
-                                    checkedMagic = true
-                                    if (n < 4 || !isZipMagic(buf)) {
-                                        throw IOException("下载内容不是有效的 APK 安装包，请点击「打开发布页」下载")
-                                    }
-                                }
-                                output.write(buf, 0, n)
-                                digest.update(buf, 0, n)
-                                bytesRead += n
-                                val now = System.currentTimeMillis()
-                                if (now - lastEmitMs >= 120L) {
-                                    lastEmitMs = now
-                                    onProgress(UpdateDownloadProgress(bytesRead, totalBytes))
-                                }
-                            }
-                            output.flush()
-                        }
-                    }
-
-                    if (bytesRead <= 0L) {
-                        throw IOException("安装包下载不完整（0 字节）")
-                    }
-
-                    val actualSha = digest.digest().joinToString("") { "%02x".format(it) }
-                    if (release.apkSha256.isNotBlank() && !actualSha.equals(release.apkSha256, ignoreCase = true)) {
-                        DiagnosticLogger.error(
-                            "Updater",
-                            "APK SHA-256 mismatch: expected=${release.apkSha256} actual=$actualSha",
-                        )
-                        throw IOException("安装包 SHA-256 校验失败，请重试或前往发布页下载")
-                    }
-
-                    // Pre-install package & signing certificate verification before promoting to cache
-                    verifyApkBeforeInstall(context, stagingFile).getOrThrow()
-
-                    onProgress(UpdateDownloadProgress(bytesRead, maxOf(bytesRead, totalBytes)))
-                }
-
-                if (targetFile.exists()) targetFile.delete()
-                if (!stagingFile.renameTo(targetFile)) {
-                    stagingFile.copyTo(targetFile, overwrite = true)
-                    stagingFile.delete()
-                }
+                prepareUpdate(
+                    installed = File(context.applicationInfo.sourceDir),
+                    staging = stagingFile,
+                    release = release,
+                    onProgress = onProgress,
+                    download = { assetUrl, file, size, stage -> downloadAsset(assetUrl, file, size, stage, onProgress) },
+                    verify = { verifyApkBeforeInstall(context, it).getOrThrow() },
+                    onFallback = { DiagnosticLogger.warn("Updater", "Delta failed, using full APK", it) },
+                )
+                currentCoroutineContext().ensureActive()
+                // Both files live in the same private directory. Never expose a partially copied APK.
+                if (!stagingFile.renameTo(targetFile)) throw IOException("保存更新安装包失败，请重试")
                 DiagnosticLogger.info("Updater", "Update APK downloaded & verified: ${targetFile.name}")
                 targetFile
             } catch (e: Throwable) {
@@ -680,16 +637,107 @@ object AppUpdater {
         }
     }
 
+    /** Only a fully reconstructed, verified APK may leave staging. A user cancellation is not a retry. */
+    internal suspend fun prepareUpdate(
+        installed: File,
+        staging: File,
+        release: ReleaseUpdateInfo,
+        onProgress: (UpdateDownloadProgress) -> Unit,
+        download: suspend (String, File, Long, UpdateStage) -> Unit,
+        verify: (File) -> Unit,
+        onFallback: (Exception) -> Unit,
+    ) {
+        val job = currentCoroutineContext()
+        fun checkApk() {
+            job.ensureActive()
+            if (release.apkSizeBytes > 0 && staging.length() != release.apkSizeBytes) throw IOException("安装包长度不符")
+            if (!hasZipHeader(staging)) throw IOException("下载内容不是有效的 APK 安装包")
+            if (release.apkSha256.isNotBlank()) {
+                val actual = ApkDelta.fileHash(staging) { job.ensureActive() }
+                if (!actual.equals(release.apkSha256, ignoreCase = true)) {
+                    throw IOException("安装包 SHA-256 校验失败，请重试或前往发布页下载")
+                }
+            }
+            verify(staging)
+        }
+        val delta = release.delta
+        if (delta != null) {
+            val patch = File(staging.parentFile, "${staging.name}.gmpatch")
+            try {
+                job.ensureActive()
+                download(delta.downloadUrl, patch, delta.sizeBytes, UpdateStage.PATCH)
+                job.ensureActive()
+                onProgress(UpdateDownloadProgress(0, release.apkSizeBytes, UpdateStage.APPLYING))
+                ApkDelta.rebuild(installed, patch, staging, release) { job.ensureActive() }
+                checkApk()
+                return
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (failure: Exception) {
+                job.ensureActive()
+                staging.delete()
+                onFallback(failure)
+            } finally {
+                patch.delete()
+            }
+        }
+        job.ensureActive()
+        val stage = if (delta == null) UpdateStage.FULL else UpdateStage.FALLBACK
+        onProgress(UpdateDownloadProgress(0, release.apkSizeBytes, stage))
+        download(release.apkDownloadUrl, staging, release.apkSizeBytes, stage)
+        checkApk()
+    }
+
+    private suspend fun downloadAsset(
+        url: String,
+        file: File,
+        size: Long,
+        stage: UpdateStage,
+        onProgress: (UpdateDownloadProgress) -> Unit,
+    ) {
+        val request = Request.Builder().url(url)
+            .header("User-Agent", HttpClientFactory.UA_CHROME)
+            .header("Accept", "application/octet-stream, application/vnd.android.package-archive, */*")
+            .build()
+        HttpClientFactory.downloadClient.newCall(request).execute().use { resp ->
+            if (!resp.isSuccessful) throw IOException("下载更新失败（HTTP ${resp.code}）")
+            val body = resp.body ?: throw IOException("更新响应为空")
+            val declared = body.contentLength()
+            if (size > 0 && declared >= 0 && declared != size) throw IOException("更新文件长度不符")
+            val total = if (size > 0) size else declared.coerceAtLeast(0L)
+            val limit = total.takeIf { it > 0L } ?: ApkDelta.MAX_APK_BYTES
+            val buffer = ByteArray(32 * 1024)
+            var read = 0L
+            var lastEmit = 0L
+            body.byteStream().use { input ->
+                FileOutputStream(file).use { output ->
+                    while (true) {
+                        currentCoroutineContext().ensureActive()
+                        val n = input.read(buffer)
+                        if (n < 0) break
+                        read += n
+                        if (read > limit || read > ApkDelta.MAX_APK_BYTES) throw IOException("更新文件超出预期大小")
+                        output.write(buffer, 0, n)
+                        val now = System.currentTimeMillis()
+                        if (now - lastEmit >= 120L) {
+                            lastEmit = now
+                            onProgress(UpdateDownloadProgress(read, total, stage))
+                        }
+                    }
+                }
+            }
+            if (read == 0L || (total > 0 && read != total)) throw IOException("更新文件下载不完整")
+            currentCoroutineContext().ensureActive()
+            onProgress(UpdateDownloadProgress(read, read, stage))
+        }
+    }
+
     internal fun isValidCachedApk(context: Context, file: File, release: ReleaseUpdateInfo): Boolean {
         if (!file.exists() || !file.isFile || file.length() < 1024L) return false
-        val head = ByteArray(4)
-        val readHead = runCatching {
-            FileInputStream(file).use { it.read(head) }
-        }.getOrDefault(0)
-        if (readHead < 4 || !isZipMagic(head)) return false
+        if (!hasZipHeader(file)) return false
 
         val hashOrSizeMatches = if (release.apkSha256.isNotBlank()) {
-            computeFileSha256(file).equals(release.apkSha256, ignoreCase = true)
+            ApkDelta.fileHash(file).equals(release.apkSha256, ignoreCase = true)
         } else {
             release.apkSizeBytes > 0L && file.length() == release.apkSizeBytes
         }
@@ -698,26 +746,9 @@ object AppUpdater {
         return verifyApkBeforeInstall(context, file).isSuccess
     }
 
-    private fun computeFileSha256(file: File): String {
-        val md = MessageDigest.getInstance("SHA-256")
-        val buf = ByteArray(32 * 1024)
-        FileInputStream(file).use { input ->
-            while (true) {
-                val n = input.read(buf)
-                if (n <= 0) break
-                md.update(buf, 0, n)
-            }
-        }
-        return md.digest().joinToString("") { "%02x".format(it) }
-    }
-
-    private fun isZipMagic(bytes: ByteArray): Boolean {
-        return bytes.size >= 4 &&
-            bytes[0] == 0x50.toByte() &&
-            bytes[1] == 0x4B.toByte() &&
-            bytes[2] == 0x03.toByte() &&
-            bytes[3] == 0x04.toByte()
-    }
+    private fun hasZipHeader(file: File): Boolean = runCatching {
+        java.io.DataInputStream(FileInputStream(file)).use { it.readInt() == 0x504B0304 }
+    }.getOrDefault(false)
 
     fun canRequestPackageInstalls(context: Context): Boolean {
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
