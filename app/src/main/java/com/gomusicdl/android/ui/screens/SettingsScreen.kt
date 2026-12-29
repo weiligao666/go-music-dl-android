@@ -723,7 +723,7 @@ fun SettingsScreen(
                     )
                     SettingSwitchRow(
                         title = "自动跨平台换源",
-                        subtitle = "当前平台无版权或仅限试听时，从其他可用平台匹配完整音频。",
+                        subtitle = "音源不可用、仅有试听或持续缓冲时，尝试匹配其他平台的同一录音。手动选源后保持你的选择。",
                         checked = settings.autoSwitchSource,
                         onCheckedChange = { c -> vm.updateSettings { it.copy(autoSwitchSource = c) } },
                     )
@@ -1051,7 +1051,7 @@ fun SettingsScreen(
                         modifier = Modifier.fillMaxWidth(),
                     )
                     Text(
-                        "播放时按需缓存，不会预占全部空间。达到上限后优先清理最久未播放的缓存，不影响已下载的歌曲。",
+                        "播放时按需缓存，不会预占全部空间。重听或拖回已缓存的片段可节省流量。上限是磁盘容量，不是提前缓冲时长。达到上限会清理最久未使用的片段，不影响已下载的歌曲。",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )

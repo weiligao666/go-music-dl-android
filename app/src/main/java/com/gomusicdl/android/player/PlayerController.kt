@@ -154,13 +154,16 @@ internal fun PlaybackUiState.sourceRequest(
     explicitQuality: AudioQuality? = null,
 ): PlaybackSourceRequest {
     val chosen = selectionFor(owner, null)
-    val recording = chosen ?: owner
+    // Cross-source recovery has its own strict, bounded race. A normal refresh must stay
+    // on the actual recording, including when a preview is not eligible for the race.
+    val retry = actualSong?.takeIf { refresh && currentSong?.uniqueKey == owner.uniqueKey }
+    val recording = chosen ?: retry ?: owner
     return PlaybackSourceRequest(
         recording = recording,
         // Manual selection only pins the online provider. Keep the user's data-saving preference.
         checkDownloads = settings.preferLocalDownloadedPlayback &&
             !recording.isLocal && !refresh && explicitQuality == null,
-        allowFallback = chosen == null && settings.autoSwitchSource && owner.source != MusicSource.PODCAST.id,
+        allowFallback = !refresh && chosen == null && settings.autoSwitchSource && owner.source != MusicSource.PODCAST.id,
     )
 }
 
@@ -357,6 +360,7 @@ class PlayerController(
     private var resolvingExplicitQuality: AudioQuality? = null
     private var activePlaybackUri: String? = null
     private var streamRefreshAttempted = false
+    private val failover = PlaybackFailover()
     private var autoSkipCount: Int = 0
     private val lyricLoader = PlaybackLyricLoader(
         scope = scope,
@@ -532,6 +536,7 @@ class PlayerController(
                 if (controller !== mc) return
                 val next = preloadedTrack
                 if (mediaItem != null && next != null && mediaItem.mediaId == next.song.uniqueKey) {
+                    failover.reset()
                     updateListeningClock(false, null, forcePersist = true)
                     listening.bind(next.actualSong, next.localMatch != null, next.stream.isPreview)
                     preloadedTrack = null
@@ -589,14 +594,22 @@ class PlayerController(
                     persistPlaybackStateAsync()
                     maybeRefillHeartQueue()
                     Log.i("PlayerController", "Gapless transition to ${next.song.name} (reason=$reason)")
+                    updateBufferingWatch(mc)
                     return
                 }
                 if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_REPEAT && matchesCurrentSong(mc)) {
+                    failover.reset()
                     updateListeningClock(false, null, forcePersist = true)
                     updateListeningClock(mc.isPlaying, _state.value.currentSong?.source)
                     streamRefreshAttempted = false
                     syncControllerState(mc)
                 }
+            }
+
+            override fun onPositionDiscontinuity(oldPosition: Player.PositionInfo, newPosition: Player.PositionInfo, reason: Int) {
+                if (controller !== mc || reason != Player.DISCONTINUITY_REASON_SEEK) return
+                failover.cancelWatch()
+                updateBufferingWatch(mc)
             }
 
             override fun onIsPlayingChanged(isPlaying: Boolean) {
@@ -645,6 +658,7 @@ class PlayerController(
                     else -> "unknown"
                 }
                 Log.d("PlayerController", "playbackSuppression=$label($playbackSuppressionReason)")
+                updateBufferingWatch(mc)
                 // Do not abort an in-flight track transition on brief transient focus loss (e.g. notification tone).
                 if (playbackSuppressionReason == Player.PLAYBACK_SUPPRESSION_REASON_UNSUITABLE_AUDIO_OUTPUT) {
                     cancelPendingPlayback()
@@ -674,6 +688,7 @@ class PlayerController(
 
             override fun onPlayerError(error: PlaybackException) {
                 if (controller !== mc) return
+                failover.cancelWatch()
                 Log.w("PlayerController", "Playback error: ${error.errorCodeName} (${error.errorCode})")
                 val current = _state.value.currentSong ?: return
                 com.gomusicdl.android.data.DiagnosticLogger.warn(
@@ -801,12 +816,67 @@ class PlayerController(
                 durationMs = if (it.isResolving || duration <= 0L) it.durationMs else duration,
             )
         }
+        updateBufferingWatch(mc)
+    }
+
+    private fun updateBufferingWatch(mc: MediaController) {
+        val state = _state.value
+        val owner = state.currentSong
+        if (owner == null || state.isResolving || !state.isBuffering || !wantsPlayback(mc) ||
+            mc.playerError != null || !matchesCurrentSong(mc) || !state.allowsStreamFailover(repository.settings.value, activePlaybackUri)
+        ) {
+            failover.cancelWatch()
+            return
+        }
+        val generation = playbackIntentGeneration
+        val uri = activePlaybackUri
+        val position = mc.currentPosition.coerceAtLeast(0L)
+        failover.watchBuffering(
+            scope,
+            positionMs = position,
+            stillStalled = {
+                controller === mc && mc.isConnected && generation == playbackIntentGeneration &&
+                    !_state.value.isResolving && matchesCurrentSong(mc) && activePlaybackUri == uri &&
+                    mc.playerError == null && wantsPlayback(mc) && mc.playbackState == Player.STATE_BUFFERING &&
+                    mc.currentPosition.coerceAtLeast(0L) == position &&
+                    _state.value.allowsStreamFailover(repository.settings.value, uri)
+            },
+            find = {
+                val transport = NetworkQualityPolicy.detectTransport(context)
+                if (transport == NetworkTransport.OFFLINE) awaitPlaybackNetwork(context)
+                val route = NetworkQualityPolicy.detectTransport(context)
+                if (route == NetworkTransport.OFFLINE) null else {
+                    val quality = NetworkQualityPolicy.effectivePlaybackQuality(repository.settings.value, route, activeExplicitQuality)
+                    findReplacement(owner, quality, position)
+                }
+            },
+            switch = { replacement ->
+                resolveAndStart(owner, activeExplicitQuality, position, refresh = true, replacement = replacement)
+            },
+        )
+    }
+
+    private suspend fun findReplacement(owner: Song, quality: AudioQuality, positionMs: Long): PlaybackAudio? {
+        val state = _state.value
+        val uri = activePlaybackUri ?: return null
+        val current = state.actualSong ?: owner
+        val duration = state.durationMs.takeIf { it > 0L } ?: current.duration * 1000L
+        if (!failover.canSwitch || (duration > 0L && duration - positionMs <= NEAR_END_ERROR_WINDOW_MS)) return null
+        val (actual, stream) = aggregator.resolvePlaybackReplacement(
+            owner, quality, failover.excludedSources(current.source), failover.excludedUrls(uri), duration, positionMs,
+        ) ?: return null
+        val latest = _state.value
+        if (!latest.allowsStreamFailover(repository.settings.value, uri) || activePlaybackUri != uri) return null
+        val resumeMs = if (latest.isResolving) latest.positionMs else positionMs
+        if (!canResumeReplacement(resumeMs, duration, actual.duration * 1000L)) return null
+        return PlaybackAudio(actual, stream)
     }
 
     private fun playbackErrorMessage(error: PlaybackException): String =
         "播放出错：${error.errorCodeName}"
 
     private fun cancelPendingPlayback() {
+        failover.cancelWatch()
         playbackIntentGeneration++
         heartQueue?.waitingToAdvance = false
         startAfterResolve = false
@@ -955,6 +1025,7 @@ class PlayerController(
                 var envelopeActive = false
                 if (mc != null && mc.isConnected && mc.playerError == null && st.currentSong != null && !st.isResolving && matchesCurrentSong(mc)) {
                     val pos = mc.currentPosition.coerceAtLeast(0L)
+                    if (st.isBuffering && st.positionMs != pos) updateBufferingWatch(mc)
                     val dur = mc.duration.takeIf { it > 0 } ?: ((st.actualSong ?: st.currentSong).duration * 1000L)
                     if (dur > 0L) remainingMs = (dur - pos).coerceAtLeast(0L)
                     if (st.positionMs != pos || st.durationMs != dur) {
@@ -1433,23 +1504,37 @@ class PlayerController(
         playWhenResolved: Boolean = true,
         refresh: Boolean = false,
         fromAutoAdvance: Boolean = false,
+        replacement: PlaybackAudio? = null,
     ) {
         resolveJob?.cancel()
-        if (!refresh) streamRefreshAttempted = false
+        if (refresh) {
+            failover.cancelWatch()
+            invalidatePreloadedNext(clearFromPlayer = false)
+        } else {
+            failover.reset()
+            streamRefreshAttempted = false
+        }
         resolvingExplicitQuality = explicitQuality
         val intentGeneration = ++playbackIntentGeneration
         startAfterResolve = playWhenResolved
         resolveJob = scope.launch {
-            if (refresh) awaitPlaybackNetwork(context)
+            if (refresh && replacement == null) awaitPlaybackNetwork(context)
             val settings = repository.settings.value
             val transport = NetworkQualityPolicy.detectTransport(context)
             val quality = NetworkQualityPolicy.effectivePlaybackQuality(settings, transport, explicitQuality)
 
             val request = _state.value.sourceRequest(song, settings, refresh, explicitQuality)
-            val resolved = request.resolveAudio(
+            // A hard IO failure can precede the buffering timer. Try the same bounded race first;
+            // only refresh the failed recording in place if no suitable alternative was found.
+            val recover = refresh && _state.value.allowsStreamFailover(settings, activePlaybackUri)
+            val alternative = replacement ?: if (recover && transport != NetworkTransport.OFFLINE) {
+                findReplacement(song, quality, startPositionMs)
+            } else null
+            val resolved = alternative ?: request.resolveAudio(
                 findDownload = { findDownloadForPlayback(it, settings) },
                 resolveStream = { recording, allowFallback ->
                     aggregator.resolveStream(recording, quality, allowFallback, forceRefresh = refresh)
+                        ?.takeUnless { recover && it.second.isPreview }
                 },
             )
             ensureActive()
@@ -1472,7 +1557,8 @@ class PlayerController(
             val (actualSong, stream, localMatch) = resolved
             val notice = buildList {
                 if (localMatch != null) add("已命中本地已下载文件（离线播放）")
-                if (actualSong.source != song.source && request.allowFallback) add("已自动换源至 ${actualSong.sourceEnum().shortName}")
+                if (alternative != null) add("连接不稳定，已切换至 ${actualSong.sourceEnum().shortName} 续播")
+                else if (actualSong.source != song.source && request.allowFallback) add("已自动换源至 ${actualSong.sourceEnum().shortName}")
                 if (localMatch == null && explicitQuality == null && settings.separateNetworkQuality && transport == NetworkTransport.CELLULAR) {
                     add("移动网络 · ${quality.label}")
                 }
@@ -1504,7 +1590,16 @@ class PlayerController(
                 return@launch
             }
 
+            val resumeMs = if (refresh && _state.value.isResolving) _state.value.positionMs else startPositionMs
             val mediaItem = buildMediaItem(song, actualSong, stream, playUri, isEncrypted)
+            if (alternative != null) {
+                val previous = _state.value.actualSong ?: song
+                activePlaybackUri?.let { failover.switchedFrom(previous.source, it) }
+                streamRefreshAttempted = false
+                com.gomusicdl.android.data.DiagnosticLogger.info(
+                    "PlayerController", "Stream recovery ${previous.source} -> ${actualSong.source} at ${resumeMs}ms",
+                )
+            }
             updateListeningClock(false, null, forcePersist = true)
             listening.bind(actualSong, localMatch != null, stream.isPreview)
             // Publish before dispatching commands so an immediate player error is not overwritten.
@@ -1530,8 +1625,8 @@ class PlayerController(
             syncRepeatMode(mc)
             cancelVolumeFade(restoreFull = !settings.smoothFadeEnabled)
             if (!shouldPlay) mc.pause()
-            if (startPositionMs > 0L) {
-                mc.setMediaItem(mediaItem, startPositionMs)
+            if (resumeMs > 0L) {
+                mc.setMediaItem(mediaItem, resumeMs)
             } else {
                 mc.setMediaItem(mediaItem)
             }

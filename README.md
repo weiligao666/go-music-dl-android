@@ -4,11 +4,61 @@
 
 <h1 align="center">Go Music Android</h1>
 
-<p align="center">听在线音乐、本地音频和播客，切到桌面也能看同步歌词。</p>
+<p align="center"><strong>虚拟 5.1 沉浸环绕声　·　实时波形与 3D 涟漪　·　双语同步歌词</strong></p>
+<p align="center">在一个播放器里搜索 12 个在线音源，听本地音乐和播客。</p>
 
 <p align="center">
-  <strong><a href="https://github.com/weiligao666/go-music-dl-android/releases/latest/download/go-music-android.apk">下载最新版 APK</a></strong>　·　<a href="https://github.com/weiligao666/go-music-dl-android/releases/latest">发布说明与校验</a>　·　<a href="CHANGELOG.md">历史版本</a>
+  <strong><a href="https://github.com/weiligao666/go-music-dl-android/releases/latest/download/go-music-android.apk">下载正式版 APK</a></strong>　·　<a href="https://github.com/weiligao666/go-music-dl-android/releases/latest">发布说明与校验</a>　·　<a href="#音源能力一览">音源对照表</a>　·　<a href="docs/guide.md">使用指南</a>　·　<a href="CHANGELOG.md">版本记录</a>
 </p>
+
+## 播放界面实拍
+
+| 封面与音纹 | 沉浸环绕声 | 同步双语歌词 |
+| :---: | :---: | :---: |
+| [![封面下的小窗波形与双语字幕](docs/screenshots/player.jpg)](docs/screenshots/player.jpg) | [![原声与虚拟 5.1 对比、声场图和六路实时电平](docs/screenshots/surround.jpg)](docs/screenshots/surround.jpg) | [![全屏显示同步高亮的原文与译文](docs/screenshots/lyrics.jpg)](docs/screenshots/lyrics.jpg) |
+
+截图来自 Android 14 模拟器中运行的 **v1.9.0 开发版**，使用本地演示素材。点击图片可放大。下载按钮指向最新正式版，功能差异见[版本记录](CHANGELOG.md)。
+
+### 戴上耳机，切换原声与环绕
+
+播放时点 **5.1 环绕**，或从音质面板进入「A/B 试听与调节」。在同一段声音上来回切换 **A 原声 / B 环绕**，看六路电平实时变化。可选 **沉浸环绕 5.1、人声剧场、现场全景、影院低音 5.1**，强度从 0% 到 100% 可调。虚拟声场最终输出为双声道，适合用普通耳机试听。
+
+### 两种音纹，每种六套风格
+
+| 波形 · 炫彩 | 3D 涟漪 · 科技风 | 六种波形风格 |
+| :---: | :---: | :---: |
+| [![波形随播放进度显示声音强弱](docs/screenshots/wave.jpg)](docs/screenshots/wave.jpg) | [![可旋转与缩放的立体涟漪](docs/screenshots/ripple.jpg)](docs/screenshots/ripple.jpg) | [![六种波形风格预览](docs/screenshots/styles.jpg)](docs/screenshots/styles.jpg) |
+
+- **波形**把最近几秒的实际音频强弱画成一排柱子，展开后有时间刻度，方便对照鼓点和停顿。
+- **3D 涟漪**随声音起伏。[封面小窗](docs/screenshots/compact.jpg)和展开视图都能拖动旋转、双指缩放；展开后可切换俯视或复位。
+- 在播放页点「音纹」或「涟漪」，波形和 [3D 涟漪](docs/screenshots/ripple-styles.jpg) 都可选 **蓝白、炫彩、清新、简约、自然风、科技风**。轻点图形即可展开或收起。
+
+### 原文、译文和罗马音一起跟唱
+
+在全屏歌词中切换 **自动 / 逐字 / 逐句**，桌面悬浮歌词同步使用这项设置。选了逐字但缺少逐字时间时，会标明已回退逐句。点「调词」可按曲调整偏移、跨平台换词，或导入本地 LRC、SRT、VTT。
+
+## 音源能力一览
+
+默认搜索前六个平台，其余可在音源筛选中选择。**✅** 表示已接入，**—** 表示没有对应的原平台接口。歌单、专辑栏区分关键词搜索和仅通过链接打开。
+
+| 平台 | 单曲搜索 | 歌单 | 专辑 | 手动换源 | 原平台歌词 |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| 网易云音乐 | ✅ | 搜索 | 搜索 | ✅ | ✅ |
+| QQ 音乐 | ✅ | 搜索 | 搜索 | ✅ | ✅ |
+| 酷狗音乐 | ✅ | 搜索 | 搜索 | ✅ | ✅ |
+| 酷我音乐 | ✅ | 搜索 | 搜索 | ✅ | ✅ |
+| 咪咕音乐 | ✅ | 搜索 | 搜索 | ✅ | ✅ |
+| Bilibili | 视频音频 | 合集 / 分 P | 合集 / 分 P | ✅ | — |
+| 汽水音乐 | ✅ | 搜索 | 搜索 | ✅ | ✅ |
+| 5sing | ✅ | 公开列表筛选 | 仅链接 | ✅ | ✅ |
+| 千千音乐 | ✅ | 仅链接 | 搜索 | ✅ | ✅ |
+| Jamendo | ✅ | 搜索¹ | 搜索¹ | ✅ | ✅ |
+| JOOX | ✅ | 编辑歌单搜索 | 搜索 | ✅ | ✅ |
+| Apple Music | ✅ | 中国区公开榜单筛选 | 搜索 | 仅试听 | — |
+
+¹ Jamendo 配置 `client_id` 后支持目录搜索；未配置时可筛选精选歌单、从网页曲目结果中聚合部分专辑。
+
+这是客户端接入能力，不是平台在线率。实际播放、音质和歌词受地区、账号和具体曲目影响。「手动换源」表示可作候选；没有原平台歌词时，仍可尝试匹配其他来源或导入本地文件。
 
 ## 开始使用
 
@@ -26,8 +76,6 @@
 | 离线听歌 | 在「下载」中管理下载任务和本地音频，按网络类型设置音质。 |
 | 听英文播客 | 在「发现 → 英文播客」选择节目或添加 RSS 订阅。 |
 | 整理曲库 | 在「音乐库」管理收藏和自建歌单，通过 JSON 或 WebDAV 备份。 |
-
-**12 个在线音源**：网易云音乐、QQ 音乐、酷狗、酷我、咪咕、Bilibili、汽水音乐、5sing、千千音乐、Jamendo、JOOX、Apple Music。可播放范围、试听时长、音质和歌词取决于音源与账号状态。
 
 ## 文档与反馈
 

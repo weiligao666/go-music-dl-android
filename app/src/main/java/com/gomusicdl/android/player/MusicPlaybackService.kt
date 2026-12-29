@@ -159,7 +159,7 @@ class MusicPlaybackService : MediaLibraryService() {
     }
 
     // ExoPlayer holds the resolved track, while the app owns the full (possibly remote) queue.
-    private inner class QueuePlayer(private val delegate: ExoPlayer) : ForwardingSimpleBasePlayer(delegate) {
+    private inner class QueuePlayer(private val delegate: ExoPlayer) : ForwardingSimpleBasePlayer(SessionStatePlayer(delegate)) {
         // Tracks whether handleSetMediaItems just loaded a fresh item so handlePrepare passes through.
         private var pendingFreshPrepare = false
 

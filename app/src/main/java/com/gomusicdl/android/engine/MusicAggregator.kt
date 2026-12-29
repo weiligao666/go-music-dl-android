@@ -123,6 +123,7 @@ class MusicAggregator internal constructor(
         opName: String,
         timeoutMs: Long = SEARCH_PROVIDER_TIMEOUT_MS,
         isExplicitSingleSource: Boolean = false,
+        recovery: Boolean = false,
         fallback: T,
         block: (MusicProvider) -> T,
     ): T {
@@ -133,9 +134,8 @@ class MusicAggregator internal constructor(
         val startMs = System.currentTimeMillis()
         return try {
             val result = withTimeout(timeoutMs) {
-                runInterruptible(Dispatchers.IO) {
-                    block(provider)
-                }
+                if (recovery) runRecoveryCall { block(provider) }
+                else runInterruptible(Dispatchers.IO) { block(provider) }
             }
             val elapsed = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
             circuitBreaker.recordSuccess(source, elapsed)
@@ -365,7 +365,7 @@ class MusicAggregator internal constructor(
         }
         val primarySrc = MusicSource.fromId(song.source)
         val effectiveFallback = allowCrossSourceFallback && primarySrc != MusicSource.PODCAST
-        val cacheKey = "$accountVersion|${song.uniqueKey}|${quality.value}|$effectiveFallback|${song.isVip}"
+        val cacheKey = streamKey(song, quality, effectiveFallback)
         if (forceRefresh) {
             streamResolveCache.invalidate(cacheKey)
         } else {
@@ -412,6 +412,44 @@ class MusicAggregator internal constructor(
             return@withContext song to primaryStream
         }
         null
+    }
+
+    private fun streamKey(song: Song, quality: AudioQuality, allowFallback: Boolean) =
+        "$accountVersion|${song.uniqueKey}|${quality.value}|$allowFallback|${song.isVip}"
+
+    /** Playback only: never let a failed CDN win again through the normal primary/URL fast paths. */
+    internal suspend fun resolvePlaybackReplacement(
+        owner: Song,
+        quality: AudioQuality,
+        failedSources: Set<String>,
+        failedUrls: Set<String>,
+        durationMs: Long,
+        positionMs: Long,
+    ): Pair<Song, ResolvedStream>? = withContext(Dispatchers.IO) {
+        if (owner.isLocal || owner.source == MusicSource.PODCAST.id || quality == AudioQuality.PREVIEW) return@withContext null
+        val version = accountVersion
+        val key = streamKey(owner, quality, true)
+        if (streamResolveCache.get(key)?.second?.url in failedUrls) streamResolveCache.invalidate(key)
+        val sources = circuitBreaker.rankSources(CROSS_SOURCE_FALLBACK_POOL.filter {
+            it.id !in failedSources && it in providers
+        }).sortedByDescending { it.id == owner.source }
+        val target = if (durationMs > 0L) owner.copy(duration = ((durationMs + 500) / 1000).toInt()) else owner
+        val queries = buildFallbackQueries(target)
+        val replacement = raceRecoverySources(sources, quality) { src ->
+            val match = if (src.id == owner.source) {
+                callGuarded(src, "recoverOriginal", recovery = true, fallback = null) {
+                    it.resolveStream(owner, quality, forceRefresh = true)
+                }?.let { owner to it }
+            } else {
+                resolveFallbackCandidate(src, target, queries, quality, recovery = true)
+            }
+            match?.takeIf { (song, stream) ->
+                song.source == src.id && !song.isLocal &&
+                    (song.duration <= 0 || positionMs < song.duration * 1000L) &&
+                    stream.usableReplacement(failedUrls)
+            }
+        }
+        replacement?.takeIf { accountVersion == version }
     }
 
     private fun cacheResolvedStreamIfEligible(cacheKey: String, pair: Pair<Song, ResolvedStream>) {
@@ -508,6 +546,7 @@ class MusicAggregator internal constructor(
         target: Song,
         queries: List<String>,
         quality: AudioQuality,
+        recovery: Boolean = false,
     ): Pair<Song, ResolvedStream>? {
         var best: Song? = null
         for (query in queries) {
@@ -516,12 +555,17 @@ class MusicAggregator internal constructor(
                 opName = "fallbackSearch",
                 timeoutMs = FALLBACK_SEARCH_TIMEOUT_MS,
                 isExplicitSingleSource = false,
+                recovery = recovery,
                 fallback = emptyList(),
             ) { prov ->
                 prov.searchSongs(query, limit = 8)
             }
             if (candidates.isNotEmpty()) {
-                best = selectFallbackCandidate(target, candidates)
+                best = if (recovery) {
+                    selectRecording(target, candidates.filter {
+                        it.source == src.id && !it.isLocal && (target.duration <= 0 || it.duration > 0)
+                    }, strictTiming = true)
+                } else selectFallbackCandidate(target, candidates)
                 if (best != null) break
             }
         }
@@ -532,9 +576,11 @@ class MusicAggregator internal constructor(
             opName = "fallbackResolve",
             timeoutMs = RESOLVE_PROVIDER_TIMEOUT_MS,
             isExplicitSingleSource = false,
+            recovery = recovery,
             fallback = null,
         ) { prov ->
-            prov.resolveStream(picked, quality)
+            if (recovery) prov.resolveStream(picked, quality, forceRefresh = true)
+            else prov.resolveStream(picked, quality)
         }
         return if (stream != null && !stream.isPreview) picked to stream else null
     }
