@@ -33,6 +33,7 @@ import com.gomusicdl.android.engine.heartTrackKey
 import com.gomusicdl.android.model.AppSettings
 import com.gomusicdl.android.model.AudioQuality
 import com.gomusicdl.android.model.DownloadTask
+import com.gomusicdl.android.model.LyricHighlightMode
 import com.gomusicdl.android.model.MusicSource
 import com.gomusicdl.android.model.ParsedLyrics
 import com.gomusicdl.android.model.PlayMode
@@ -56,6 +57,7 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.guava.await
 import kotlinx.coroutines.isActive
@@ -368,6 +370,11 @@ class PlayerController(
         readLocal = ::readLocalLyrics,
         fetch = aggregator::getLyrics,
         fetchExact = aggregator::getLyricsExact,
+        timings = PlaybackWordTimings(
+            enabled = repository.settings.map { it.lyricHighlightMode != LyricHighlightMode.LINE },
+            durationMs = { _state.value.durationMs },
+            match = aggregator::matchWordTimings,
+        ),
     )
     private var manualLyricRequest = 0L
     private var sleepJob: Job? = null
@@ -1524,6 +1531,7 @@ class PlayerController(
             val quality = NetworkQualityPolicy.effectivePlaybackQuality(settings, transport, explicitQuality)
 
             val request = _state.value.sourceRequest(song, settings, refresh, explicitQuality)
+            val resolveStartedMs = SystemClock.elapsedRealtime()
             // A hard IO failure can precede the buffering timer. Try the same bounded race first;
             // only refresh the failed recording in place if no suitable alternative was found.
             val recover = refresh && _state.value.allowsStreamFailover(settings, activePlaybackUri)
@@ -1533,11 +1541,22 @@ class PlayerController(
             val resolved = alternative ?: request.resolveAudio(
                 findDownload = { findDownloadForPlayback(it, settings) },
                 resolveStream = { recording, allowFallback ->
-                    aggregator.resolveStream(recording, quality, allowFallback, forceRefresh = refresh)
+                    // Re-selecting AUTO is a new quality request, not a retry pinned to the failed source.
+                    aggregator.resolveStream(recording, quality, allowFallback, forceRefresh = refresh || explicitQuality != null)
                         ?.takeUnless { recover && it.second.isPreview }
                 },
             )
             ensureActive()
+            val resolveMs = SystemClock.elapsedRealtime() - resolveStartedMs
+            if (resolved == null || resolveMs >= 1_500L || (quality == AudioQuality.AUTO &&
+                    MusicAggregator.streamQualityScore(resolved.stream) < 300)) {
+                com.gomusicdl.android.data.DiagnosticLogger.info(
+                    "AudioResolve", "${request.recording.sourceEnum().id} -> ${resolved?.song?.sourceEnum()?.id ?: "none"} " +
+                        "target=${quality.value} kbps=${resolved?.stream?.bitrate ?: 0} preview=${resolved?.stream?.isPreview} " +
+                        "local=${resolved?.localMatch != null || resolved?.song?.isLocal == true} " +
+                        "autoSwitch=${request.allowFallback} elapsed=${resolveMs}ms",
+                )
+            }
             if (resolved == null || (resolved.stream.isPreview && song.uniqueKey in heartQueue?.recommendations.orEmpty())) {
                 if (_state.value.selectedSourceSong != null) {
                     reportResolutionFailure("所选的${request.recording.sourceEnum().displayName}音源暂不可用，请重试或选择其他音源")
@@ -1773,10 +1792,9 @@ class PlayerController(
             it.copy(lyrics = ParsedLyrics(), isLoadingLyrics = true, hasCustomLyricOverride = manual != null)
         }
         lyricLoader.load(target, manual, online, delayMs) { lyrics, translating ->
-            val displayLyrics = lyrics.pairTranslationsForDisplay()
             _state.update {
                 if (it.currentSong?.uniqueKey == target.ownerKey) {
-                    it.copy(lyrics = displayLyrics, isLoadingLyrics = translating)
+                    it.copy(lyrics = lyrics, isLoadingLyrics = translating)
                 } else it
             }
         }
@@ -1824,13 +1842,13 @@ class PlayerController(
             rawFetched
         }
         if (request != manualLyricRequest || _state.value.currentSong?.uniqueKey != current.uniqueKey) return false
-        lyricLoader.cancel(keepSource = true)
         repository.setLyricOverride(current.uniqueKey, candidate)
         if (_state.value.currentSong?.uniqueKey == current.uniqueKey) {
-            val displayLyrics = fetched.pairTranslationsForDisplay()
+            lyricLoader.showManual(current, fetched) { displayLyrics ->
+                _state.update { if (it.currentSong?.uniqueKey == current.uniqueKey) it.copy(lyrics = displayLyrics) else it }
+            }
             _state.update {
                 it.copy(
-                    lyrics = displayLyrics,
                     isLoadingLyrics = false,
                     hasCustomLyricOverride = true,
                     statusNotice = "已更换歌词：${candidate.name} (${candidate.sourceEnum().shortName})",

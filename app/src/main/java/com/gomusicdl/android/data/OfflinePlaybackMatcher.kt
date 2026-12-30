@@ -105,11 +105,12 @@ object OfflinePlaybackMatcher {
         }
     }
 
-    private fun taskToMatch(task: DownloadTask, fallbackDurationSec: Int): LocalAudioMatch {
+    internal fun taskToMatch(task: DownloadTask, fallbackDurationSec: Int): LocalAudioMatch {
         val size = task.totalBytes.takeIf { it > 0L } ?: task.bytesDownloaded
         val dur = task.song.duration.takeIf { it > 0 } ?: fallbackDurationSec
         val ext = task.ext.ifBlank { task.song.ext }.ifBlank { "mp3" }
-        val bitrate = task.song.bitrate.takeIf { it > 0 } ?: estimateBitrateKbps(size, dur)
+        val bitrate = task.resolvedBitrate.takeIf { it > 0 }
+            ?: estimateBitrateKbps(size, dur).takeIf { it > 0 } ?: task.song.bitrate
         return LocalAudioMatch(
             uri = task.savedUri,
             path = task.savedPath,

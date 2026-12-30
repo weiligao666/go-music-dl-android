@@ -361,6 +361,9 @@ data class LyricLine(
     val translation: String = "",
     val romaji: String = "",
     val words: List<LyricWord> = emptyList(),
+    // Playback-only provenance. Original provider and imported cues use the defaults.
+    val wordTimingSource: String = "",
+    val simulated: Boolean = false,
 )
 
 data class ParsedLyrics(
@@ -477,7 +480,10 @@ data class DownloadTask(
 ) {
     /** Explicit playback of a sample must not replace the full song in recently played or queues. */
     fun asLocalSong(): Song {
-        val local = song.copy(isLocal = true, localUri = savedUri, ext = ext.ifBlank { song.ext })
+        val local = song.copy(
+            isLocal = true, localUri = savedUri, ext = ext.ifBlank { song.ext },
+            bitrate = resolvedBitrate.takeIf { it > 0 } ?: song.bitrate,
+        )
         return if (!isPreview) local else local.copy(
             id = "preview_$id",
             source = MusicSource.LOCAL.id,
@@ -633,11 +639,15 @@ enum class LyricHighlightMode(val value: String, val label: String) {
 
     fun statusLabel(line: LyricLine): String {
         val effective = effectiveFor(line)
-        return when {
-            this == AUTO -> "$label · ${effective.label}"
-            this == WORD && effective == LINE -> "逐字（已回退逐句）"
-            else -> label
+        if (this == LINE) return label
+        if (this == WORD && effective == LINE) return "逐字（已回退逐句）"
+        val detail = when {
+            effective == LINE -> LINE.label
+            line.simulated -> "模拟逐字"
+            line.wordTimingSource.isNotBlank() -> "${MusicSource.fromId(line.wordTimingSource)?.shortName ?: "跨平台"}逐字"
+            else -> WORD.label
         }
+        return if (this == AUTO) "$label · $detail" else detail
     }
 
     companion object {

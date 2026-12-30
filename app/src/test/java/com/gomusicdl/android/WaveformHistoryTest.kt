@@ -70,4 +70,18 @@ class WaveformHistoryTest {
         for (i in 0..29) split.accept(pcm(480, 13000), 48000, i * 10_000L, 0)
         assertArrayEquals(combined.read(250_000), split.read(250_000), .0001f)
     }
+
+    @Test fun drawingPaddingCannotImportAudioFromAnotherTrackOrAcrossFlush() {
+        val history = WaveformHistory()
+        history.accept(pcm(320 * 48, 23000), 8000, 0, 0)
+        val start = 48 * WaveformHistory.STEP_US
+        history.accept(pcm(320 * 120, 8000), 8000, start, start)
+        val time = start + cursor * WaveformHistory.STEP_US
+        val padded = history.read(time, 48)
+        assertArrayEquals(history.read(time), padded.copyOfRange(48, 168), 0f)
+        assertTrue(padded.take(48).all { it == 0f })
+        assertTrue(padded.drop(168).all { it == 0f })
+        history.clear()
+        assertTrue(history.read(time, 48).all { it == 0f })
+    }
 }

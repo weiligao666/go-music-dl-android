@@ -879,7 +879,7 @@ fun SettingsScreen(
                         vm.updateSettings { it.copy(lyricHighlightMode = mode) }
                     }
                     Text(
-                        "自动模式优先逐字高亮。选择逐字时，缺少逐字时间的句子会按整句高亮。",
+                        "自动和逐字优先使用原生时间，缺失时在线匹配同版本歌词。仍缺少时间的句子会标为「模拟逐字」。逐句模式只高亮整句。",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )

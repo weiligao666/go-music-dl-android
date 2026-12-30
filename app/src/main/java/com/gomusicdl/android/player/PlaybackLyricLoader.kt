@@ -29,8 +29,10 @@ internal class PlaybackLyricLoader(
         BilingualLyricTranslator.ensureChineseTranslation(lyrics, cacheId = key)
     },
     private val readImported: suspend (String) -> ParsedLyrics? = { null },
+    private val timings: PlaybackWordTimings? = null,
 ) {
     private var job: Job? = null
+    private var timingJob: Job? = null
     var source: PlaybackLyricSource? = null
         private set
     val isLoading: Boolean get() = job?.isActive == true
@@ -38,7 +40,22 @@ internal class PlaybackLyricLoader(
     fun cancel(keepSource: Boolean = false) {
         job?.cancel()
         job = null
+        timingJob?.cancel()
+        timingJob = null
         if (!keepSource) source = null
+    }
+
+    // The background timing search must not keep the lyric loading spinner alive.
+    private fun addTimings(song: Song, lyrics: ParsedLyrics, online: Boolean, publish: (ParsedLyrics) -> Unit) {
+        val timing = timings ?: return
+        timingJob = scope.launch { timing.enrich(song, lyrics, online, publish) }
+    }
+
+    fun showManual(song: Song, lyrics: ParsedLyrics, publish: (ParsedLyrics) -> Unit) {
+        cancel(keepSource = true)
+        val display = lyrics.pairTranslationsForDisplay()
+        publish(display)
+        addTimings(song, display, online = false, publish)
     }
 
     fun load(
@@ -55,7 +72,9 @@ internal class PlaybackLyricLoader(
             val imported = readImported(target.ownerKey)
             ensureActive()
             if (imported != null && !imported.isEmpty) {
-                publish(imported, false)
+                val display = imported.pairTranslationsForDisplay()
+                publish(display, false)
+                addTimings(target.actualSong, display, online = false) { publish(it, false) }
                 return@launch
             }
             val actual = target.actualSong
@@ -75,13 +94,22 @@ internal class PlaybackLyricLoader(
             } else ParsedLyrics()
             // A provider or translator can return after cancellation, even for the same queue key.
             ensureActive()
-            val bilingual = online && BilingualLyricTranslator.needsChineseTranslation(parsed.lines)
-            publish(parsed, bilingual)
-            if (bilingual) {
+            val primary = parsed.pairTranslationsForDisplay()
+            var translating = online && BilingualLyricTranslator.needsChineseTranslation(primary.lines)
+            var display = primary
+            var clocks: ParsedLyrics? = null
+            publish(primary, translating)
+            addTimings(actual, primary, online && selected == null && local == null) { result ->
+                clocks = result
+                publish(display.withMissingClocksFrom(result), translating)
+            }
+            if (translating) {
                 val cacheId = if (selected != null) checkNotNull(manual).uniqueKey else actual.uniqueKey
-                val translated = translate(parsed, cacheId)
+                val translated = translate(primary, cacheId)
                 ensureActive()
-                publish(translated, false)
+                display = translated
+                translating = false
+                publish(clocks?.let { translated.withMissingClocksFrom(it) } ?: translated, false)
             }
         }
     }

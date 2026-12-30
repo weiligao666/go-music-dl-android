@@ -67,8 +67,8 @@ internal class WaveformHistory {
 
     /** Never fill a hole in the decoded timeline with data from another track. */
     @Synchronized
-    fun read(headUs: Long): FloatArray {
-        val result = FloatArray(SIZE)
+    fun read(headUs: Long, padding: Int = 0): FloatArray {
+        val result = FloatArray(SIZE + 2 * padding)
         if (headUs < 0) return result
         val head = headUs / STEP_US
         val here = (head % ticks.size).toInt()
@@ -79,7 +79,7 @@ internal class WaveformHistory {
             else -> return result
         }
         for (i in result.indices) {
-            val tick = head + i - CURSOR
+            val tick = head + i - CURSOR - padding
             if (tick < 0) continue
             val slot = (tick % ticks.size).toInt()
             if (ticks[slot] == tick && streams[slot] == stream) result[i] = levels[slot]
@@ -115,9 +115,9 @@ internal object PlaybackWaveform {
 
     fun snapshot(): FloatArray = history.read(if (enabled) headUs else -1L)
 
-    fun frame(): WaveformFrame {
+    fun frame(padding: Int = 0): WaveformFrame {
         val time = if (enabled) headUs else -1L
-        return WaveformFrame(history.read(time), time)
+        return WaveformFrame(history.read(time, padding), time)
     }
 }
 

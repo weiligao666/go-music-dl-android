@@ -205,6 +205,7 @@ data class MainUiState(
     val songForSwitchSource: Song? = null,
     val songDetails: Song? = null,
     val songToShare: Song? = null,
+    val pendingDownload: PendingDownload? = null,
     val alternativeSources: List<Song> = emptyList(),
     val isLoadingAlternatives: Boolean = false,
     val lyricSearchCandidates: List<Song> = emptyList(),
@@ -776,10 +777,9 @@ class AppViewModel(
     }
 
     fun downloadSelectedSearchSongs() {
-        val selected = _ui.value.songResults.filter { it.uniqueKey in _ui.value.selectedSongKeys }
-        if (selected.isEmpty()) return
-        enqueueBatchWithNetworkNotice(selected)
-        _ui.update { it.copy(batchMode = false, selectedSongKeys = emptySet()) }
+        val state = _ui.value
+        val selected = state.songResults.filter { it.uniqueKey in state.selectedSongKeys }
+        requestDownload(selected, DownloadOrigin.SEARCH_SELECTION)
     }
 
     // --- Discover ---
@@ -1593,13 +1593,8 @@ class AppViewModel(
 
     fun downloadSelectedDetailSongs() {
         val detail = _ui.value.detailPage ?: return
-        val selected = detail.songs.filter { it.uniqueKey in detail.selectedSongKeys && !it.isLocal }
-        if (selected.isEmpty()) {
-            showToast("所选曲目中没有可下载的在线歌曲")
-            return
-        }
-        enqueueBatchWithNetworkNotice(selected)
-        toggleDetailBatchMode(false)
+        val selected = detail.songs.filter { it.uniqueKey in detail.selectedSongKeys }
+        requestDownload(selected, DownloadOrigin.DETAIL_SELECTION)
     }
 
     fun addSelectedDetailSongsToQueueNext() {
@@ -2691,23 +2686,40 @@ class AppViewModel(
         showToast("已清空 Go Music 本机听歌时长记录")
     }
 
-    fun downloadSong(song: Song, quality: AudioQuality = repository.settings.value.defaultQuality) {
-        if (NetworkQualityPolicy.shouldBlockDownloadForContext(app, repository.settings.value)) {
-            showToast("已开启「仅 Wi-Fi 下载」，当前为移动网络，请连接 Wi-Fi 后下载")
+    fun downloadSong(song: Song) = requestDownload(listOf(song), DownloadOrigin.SINGLE)
+
+    fun downloadAllSongs(songs: List<Song>) = requestDownload(songs, DownloadOrigin.PLAYLIST)
+
+    private fun requestDownload(songs: List<Song>, origin: DownloadOrigin) {
+        val request = PendingDownload(songs, repository.settings.value.defaultQuality, origin)
+        if (request.songs.isEmpty()) {
+            showToast(if (origin == DownloadOrigin.PLAYLIST) "当前歌单全是本地歌曲" else "所选曲目中没有可下载的在线歌曲")
             return
         }
-        downloadManager.enqueue(song, quality)
-        showToast("已加入下载队列：${song.name}")
+        if (canDownload(request)) _ui.update { it.copy(pendingDownload = request) }
     }
 
-    fun enqueueBatchWithNetworkNotice(songs: List<Song>, quality: AudioQuality = repository.settings.value.defaultQuality) {
-        if (songs.isEmpty()) return
-        if (NetworkQualityPolicy.shouldBlockDownloadForContext(app, repository.settings.value)) {
-            showToast("已开启「仅 Wi-Fi 下载」，当前为移动网络，请连接 Wi-Fi 后再批量下载")
-            return
-        }
-        downloadManager.enqueueBatch(songs, quality)
-        showToast("已将 ${songs.size} 首歌曲加入下载队列")
+    private fun canDownload(request: PendingDownload): Boolean {
+        if (!NetworkQualityPolicy.shouldBlockDownloadForContext(app, repository.settings.value)) return true
+        val action = if (request.origin == DownloadOrigin.SINGLE) "下载" else "再批量下载"
+        showToast("已开启「仅 Wi-Fi 下载」，当前为移动网络，请连接 Wi-Fi 后$action")
+        return false
+    }
+
+    fun finishDownloadSelection(request: PendingDownload, choice: AudioQuality?) {
+        // The network may have changed while the dialog was open.
+        val quality = choice?.takeIf { canDownload(request) }
+        _ui.finishDownloadSelection(
+            request, quality,
+            enqueue = { song, selected ->
+                downloadManager.enqueue(song, selected)
+                showToast("已加入下载队列：${song.name}")
+            },
+            enqueueBatch = { songs, selected ->
+                downloadManager.enqueueBatch(songs, selected)
+                showToast("已将 ${songs.size} 首歌曲加入下载队列")
+            },
+        )
     }
 
     // --- GitHub Release Auto-Update & Diagnostic Log Delegation ---

@@ -137,7 +137,7 @@ internal fun WaveformStyleButton(
                         ) {
                             val preview = Modifier.fillMaxWidth().height(54.dp)
                             if (ripple) RipplePlot(style, drop, preview, swatch = true)
-                            else WavePlot(style, sample, preview, swatch = true)
+                            else WavePlot(style, preview, swatch = sample)
                             Row(Modifier.padding(horizontal = 3.dp), verticalAlignment = Alignment.CenterVertically) {
                                 Text(style.label, style = MaterialTheme.typography.titleSmall,
                                     color = if (active) colors.primary else colors.onSurface,
@@ -165,19 +165,22 @@ internal fun PlaybackWaveformView(
 ) {
     // Keep the redraw local to this canvas. Nothing ticks under a stopped activity.
     val owner = LocalLifecycleOwner.current
-    var frame by remember(trackKey) { mutableStateOf(PlaybackWaveform.frame()) }
+    val padding = if (mode == WaveformMode.WAVE) WAVE_PADDING else 0
+    val frame = remember(trackKey, mode) { mutableStateOf(PlaybackWaveform.frame(padding)) }
     LaunchedEffect(owner, trackKey, mode, playing, if (playing) 0L else positionMs) {
         owner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
-            do {
-                frame = PlaybackWaveform.frame()
-                if (!playing) {
-                    // A paused seek is delivered to the audio sink after the UI position changes.
-                    delay(180L)
-                    frame = PlaybackWaveform.frame()
-                    break
-                }
-                delay(if (mode == WaveformMode.RIPPLE) 32L else 40L)
-            } while (isActive)
+            frame.value = PlaybackWaveform.frame(padding)
+            if (!playing) {
+                // A paused seek is delivered to the audio sink after the UI position changes.
+                delay(180L)
+                frame.value = PlaybackWaveform.frame(padding)
+                return@repeatOnLifecycle
+            }
+            while (isActive) {
+                if (mode == WaveformMode.RIPPLE) delay(32L) else withFrameNanos { }
+                val next = PlaybackWaveform.frame(padding)
+                if (next.timeUs != frame.value.timeUs) frame.value = next
+            }
         }
     }
     val colors = MaterialTheme.colorScheme
@@ -199,9 +202,9 @@ internal fun PlaybackWaveformView(
             }
             Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
                 if (mode == WaveformMode.RIPPLE) {
-                    RippleViewport(style, frame, expanded)
+                    RippleViewport(style, frame.value, expanded)
                 } else {
-                    WavePlot(style, frame.samples, Modifier.fillMaxSize().padding(vertical = if (expanded) 8.dp else 3.dp))
+                    WavePlot(style, Modifier.fillMaxSize().padding(vertical = if (expanded) 8.dp else 3.dp), live = frame)
                 }
                 if (mode != WaveformMode.RIPPLE) {
                     Icon(
@@ -227,17 +230,26 @@ internal fun PlaybackWaveformView(
 }
 
 @Composable
-private fun WavePlot(style: WaveformStyle, samples: FloatArray, modifier: Modifier, swatch: Boolean = false) {
+private fun WavePlot(
+    style: WaveformStyle,
+    modifier: Modifier,
+    live: State<WaveformFrame>? = null,
+    swatch: FloatArray? = null,
+) {
     val ink = MaterialTheme.colorScheme.onSurface
     val dark = MaterialTheme.colorScheme.surface.luminance() < .4f
-    Canvas(modifier.clip(RoundedCornerShape(if (swatch) 10.dp else 16.dp))) {
+    Canvas(modifier.clip(RoundedCornerShape(if (swatch != null) 10.dp else 16.dp))) {
         if (size.width < 2 || size.height < 2) return@Canvas
-        val bars = if (swatch) samples.size else (size.width / 6.3.dp.toPx()).roundToInt().coerceIn(28, 100)
-        val step = size.width / bars
+        // Read live state only here: a screen refresh invalidates the canvas, not the player UI.
+        val visible = swatch?.size ?: (size.width / 6.3.dp.toPx()).roundToInt().coerceIn(28, 100)
+        val plot = live?.let { waveformColumns(it.value, visible) }
+        val columns = swatch ?: requireNotNull(plot).levels
+        val bars = columns.size
+        val step = size.width / visible
+        val left = (plot?.offset ?: 0f) * step
         val mid = size.height / 2f
-        val cursor = if (swatch) size.width else size.width * (WaveformHistory.CURSOR + .5f) / WaveformHistory.SIZE
-        val columns = if (swatch) samples else waveformColumns(samples, bars)
-        val split = (cursor / step).roundToInt()
+        val cursor = if (swatch != null) size.width else size.width * (WaveformHistory.CURSOR + .5f) / WaveformHistory.SIZE
+        val split = plot?.played ?: bars
         fun amplitude(i: Int, radius: Int = 0): Float {
             val index = i.coerceIn(columns.indices)
             if (radius == 0) return columns[index]
@@ -252,7 +264,7 @@ private fun WavePlot(style: WaveformStyle, samples: FloatArray, modifier: Modifi
             }
             return sum / weight
         }
-        fun x(i: Int) = (i + .5f) * step
+        fun x(i: Int) = left + (i + .5f) * step
         val muted = ink.copy(alpha = .22f)
         when (style) {
             WaveformStyle.BLUE_WHITE, WaveformStyle.COLORFUL -> {
@@ -275,10 +287,10 @@ private fun WavePlot(style: WaveformStyle, samples: FloatArray, modifier: Modifi
                     val start = Offset(x(i), mid - h)
                     val end = Offset(x(i), mid + h)
                     val width = step * .67f
-                    if (x(i) < cursor) drawLine(spectrum, start, end, width, StrokeCap.Round)
+                    if (i < split) drawLine(spectrum, start, end, width, StrokeCap.Round)
                     else drawLine(if (blueWhite) blue.copy(.24f) else muted, start, end, width, StrokeCap.Round)
                 }
-                if (!swatch) {
+                if (swatch == null) {
                     if (blueWhite) drawPlayhead(cursor, blue, sky)
                     else drawPlayhead(cursor, Color(0xFFFF9348), Color(0xFF5573F8))
                 }
@@ -288,23 +300,23 @@ private fun WavePlot(style: WaveformStyle, samples: FloatArray, modifier: Modifi
                 val blue = if (dark) Color(0xFF8FCDFF) else Color(0xFF3E91EC)
                 val line = Brush.horizontalGradient(listOf(blue, aqua, blue))
                 for (sign in listOf(-1, 1)) {
-                    val edge = profile(bars, mid) { i -> mid + sign * (.8.dp.toPx() + mid * .88f * amplitude(i, 1)) }
+                    val edge = profile(bars, mid, left, step) { i -> mid + sign * (.8.dp.toPx() + mid * .88f * amplitude(i, 1)) }
                     drawPath(edge, line, style = Stroke(2.8.dp.toPx()))
                     edge.lineTo(size.width, mid)
                     edge.lineTo(0f, mid)
                     edge.close()
                     drawPath(edge, Brush.verticalGradient(listOf(aqua.copy(.56f), blue.copy(.04f), aqua.copy(.56f))))
                 }
-                if (!swatch) drawPlayhead(cursor, aqua, blue)
+                if (swatch == null) drawPlayhead(cursor, aqua, blue)
             }
             WaveformStyle.MINIMAL -> {
                 drawLine(ink.copy(.18f), Offset(0f, mid), Offset(size.width, mid), 1.dp.toPx())
                 for (i in 0 until bars) {
                     val h = maxOf(.5.dp.toPx(), mid * .93f * amplitude(i))
-                    drawLine(if (x(i) < cursor) ink else muted, Offset(x(i), mid - h), Offset(x(i), mid + h),
+                    drawLine(if (i < split) ink else muted, Offset(x(i), mid - h), Offset(x(i), mid + h),
                         step * .54f, StrokeCap.Round)
                 }
-                if (!swatch) drawPlayhead(cursor, ink, ink)
+                if (swatch == null) drawPlayhead(cursor, ink, ink)
             }
             WaveformStyle.NATURE -> {
                 val base = size.height * .8f
@@ -318,7 +330,7 @@ private fun WavePlot(style: WaveformStyle, samples: FloatArray, modifier: Modifi
                         1 -> Color(0xFF55AB87).copy(.75f)
                         else -> mountain
                     }
-                    val path = profile(bars, base) { i ->
+                    val path = profile(bars, base, left, step) { i ->
                         val value = amplitude(i - (2 - layer) * 3, 3 - layer)
                         base - value * size.height * (.84f - layer * .19f)
                     }
@@ -331,7 +343,7 @@ private fun WavePlot(style: WaveformStyle, samples: FloatArray, modifier: Modifi
                     drawLine(mountain.copy(.4f), Offset(x(i), base + 3.dp.toPx()),
                         Offset(x(i), base + 3.dp.toPx() + size.height * .12f * amplitude(i, 2)), step)
                 }
-                if (!swatch) drawPlayhead(cursor, gold, mountain)
+                if (swatch == null) drawPlayhead(cursor, gold, mountain)
             }
             WaveformStyle.TECH -> {
                 val cyan = Color(0xFF44F5FF)
@@ -340,10 +352,10 @@ private fun WavePlot(style: WaveformStyle, samples: FloatArray, modifier: Modifi
                 drawRect(Brush.radialGradient(listOf(Color(0xFF1A2470), Color(0xFF090F36), Color(0xFF030723)),
                     radius = size.maxDimension * .7f))
                 val beam = Brush.horizontalGradient(listOf(cyan, Color(0xFF82CBFF), violet, Color(0xFF697AFF), cyan))
-                val core = if (swatch) 1.65.dp.toPx() else 2.8.dp.toPx()
+                val core = if (swatch != null) 1.65.dp.toPx() else 2.8.dp.toPx()
                 // Each edge follows the envelope. The slower reflections trail actual peaks.
                 for (sign in listOf(-1, 1)) {
-                    val edge = profile(bars, mid) { i -> mid + sign * (core * .35f + mid * .87f * amplitude(i)) }
+                    val edge = profile(bars, mid, left, step) { i -> mid + sign * (core * .35f + mid * .87f * amplitude(i)) }
                     drawPath(edge, beam, alpha = .09f, style = Stroke(core * 5f))
                     drawPath(edge, beam, alpha = .25f, style = Stroke(core * 2.4f))
                     drawPath(edge, beam, style = Stroke(core))
@@ -355,7 +367,7 @@ private fun WavePlot(style: WaveformStyle, samples: FloatArray, modifier: Modifi
                     )))
                 }
                 for (layer in 1..2) {
-                    val trail = profile(bars, mid) { i ->
+                    val trail = profile(bars, mid, left, step) { i ->
                         val a = amplitude(i - 2 * layer, 3)
                         val b = amplitude(i + layer, 2)
                         mid + (a - b) * mid * (if (layer == 2) .65f else -.58f)
@@ -364,23 +376,22 @@ private fun WavePlot(style: WaveformStyle, samples: FloatArray, modifier: Modifi
                     drawPath(trail, tint.copy(.17f), style = Stroke(core * 2.8f))
                     drawPath(trail, tint.copy(.85f), style = Stroke(core * .82f))
                 }
-                if (!swatch) drawPlayhead(cursor, violet, cyan)
+                if (swatch == null) drawPlayhead(cursor, violet, cyan)
             }
         }
     }
 }
 
-private inline fun DrawScope.profile(bars: Int, base: Float, ordinate: (Int) -> Float): Path {
-    val width = size.width / bars
+private inline fun profile(bars: Int, base: Float, left: Float, width: Float, ordinate: (Int) -> Float): Path {
     val path = Path()
-    path.moveTo(0f, base)
+    path.moveTo(left, base)
     var previous = ordinate(0)
     for (i in 1 until bars) {
         val y = ordinate(i)
-        path.quadraticTo((i - .5f) * width, previous, i * width, (y + previous) / 2f)
+        path.quadraticTo(left + (i - .5f) * width, previous, left + i * width, (y + previous) / 2f)
         previous = y
     }
-    path.lineTo(size.width, base)
+    path.lineTo(left + bars * width, base)
     return path
 }
 

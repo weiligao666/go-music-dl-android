@@ -1,7 +1,9 @@
 package com.gomusicdl.android
 
+import com.gomusicdl.android.player.WaveformFrame
 import com.gomusicdl.android.player.WaveformHistory
-import com.gomusicdl.android.ui.components.waveformColumns
+import com.gomusicdl.android.ui.components.WAVE_PADDING
+import com.gomusicdl.android.ui.components.waveformColumns as project
 import kotlin.math.abs
 import kotlin.math.roundToInt
 import org.junit.Assert.assertArrayEquals
@@ -12,6 +14,74 @@ import org.junit.Test
 class WaveformColumnsTest {
     private val size = WaveformHistory.SIZE
     private val head = WaveformHistory.CURSOR
+    private val step = WaveformHistory.STEP_US
+
+    // At the middle of tick 111, the viewport starts at tick 0. Exclude overscan.
+    private fun waveformColumns(samples: FloatArray, bars: Int): FloatArray {
+        val plot = project(WaveformFrame(samples, head * step + step / 2), bars)
+        val first = -plot.offset.roundToInt()
+        return plot.levels.copyOfRange(first, first + bars)
+    }
+
+    private fun at(time: Long, bars: Int, signal: (Long) -> Float) = project(
+        WaveformFrame(FloatArray(size + 2 * WAVE_PADDING) { signal(time / step - head - WAVE_PADDING + it) }, time),
+        bars,
+    )
+
+    @Test fun alternatingPairsScrollInsteadOfFlashingAllBarsEveryOtherTick() {
+        for (tick in 200L..235L) {
+            val plot = at(tick * step, 60) { if (it % 4 < 2) 1f else 0f }
+            for (i in 4 until plot.played - 1) {
+                assertEquals(if (i % 2 == 0) 1f else 0f, plot.levels[i], .00001f)
+            }
+        }
+    }
+
+    @Test fun pulseMovesContinuouslyAtMediaSpeedEvenAcrossTickBoundariesAndLongOffsets() {
+        val pulse = 30_000_000L
+        for (bars in listOf(28, 45, 59, 60, 99, 100)) {
+            fun x(time: Long): Float {
+                val plot = at(time, bars) { if (it == pulse) .76f else 0f }
+                val i = plot.levels.indices.single { plot.levels[it] > 0f }
+                return plot.offset + i + .5f
+            }
+            val start = (pulse + 6) * step - 1L
+            val origin = x(start)
+            for (speed in listOf(.5, 1.0, 2.0)) {
+                for (n in 0..110) {
+                    val elapsed = (n * 16_667 * speed).toLong()
+                    assertEquals(origin - elapsed.toFloat() * bars / (size * step), x(start + elapsed), .00002f)
+                }
+            }
+            assertEquals(origin, x(start), 0f)
+        }
+    }
+
+    @Test fun completedBarsKeepExactHeightWhenNewLoudAudioArrives() {
+        for (bars in listOf(28, 45, 59, 60, 99, 100)) {
+            fun plot(tick: Long) = at(tick * step + 17000L, bars) {
+                if (it >= 210L) 1f else .25f + (it % 7) * .02f
+            }
+            val a = plot(209L)
+            for (ticks in 1L..70L) {
+                val b = plot(209L + ticks)
+                val shift = (b.offset - a.offset + ticks * bars.toFloat() / size).roundToInt()
+                for (i in shift + 4 until a.played - 2) {
+                    assertEquals(a.levels[i], b.levels[i - shift], 0f)
+                }
+            }
+        }
+    }
+
+    @Test fun noFuturePeaksLeakOrDisappearAtFractionalPlayheadOffsets() {
+        for (bars in 28..100) for (phase in listOf(0L, 1000L, 19000L, 35000L, step - 1)) {
+            for (pulse in 202L..212L) {
+                val plot = at(207 * step + phase, bars) { if (it == pulse) .81f else 0f }
+                val index = plot.levels.indices.single { plot.levels[it] > 0f }
+                assertEquals(pulse <= 207L, index < plot.played)
+            }
+        }
+    }
 
     @Test fun silenceIsFlatAndSustainedLevelsDoNotPump() {
         for (level in listOf(0f, .025f, .35f, .62f, 1f)) {

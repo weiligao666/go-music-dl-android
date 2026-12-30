@@ -33,6 +33,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import java.text.Normalizer
 import java.util.Locale
+import java.util.concurrent.RejectedExecutionException
 import kotlin.time.TimeSource
 
 sealed class ParsedLinkResult {
@@ -83,6 +84,9 @@ class MusicAggregator internal constructor(
         ttlMs = STREAM_CACHE_TTL_MS,
     )
 
+    private data class TimingKey(val account: Long, val song: Song, val original: ParsedLyrics)
+    private val wordMatches = TimedLruCache<TimingKey, ParsedLyrics>(12, 10 * 60_000L)
+
     fun providerFor(source: MusicSource): MusicProvider? = providers[source]
 
     fun providerFor(sourceId: String): MusicProvider? = MusicSource.fromId(sourceId)?.let { providers[it] }
@@ -98,6 +102,7 @@ class MusicAggregator internal constructor(
         circuitBreaker.resetAll()
         searchSongsCache.clear()
         streamResolveCache.clear()
+        wordMatches.clear()
     }
 
     @Synchronized
@@ -111,19 +116,20 @@ class MusicAggregator internal constructor(
             circuitBreaker.reset(src)
             searchSongsCache.clear()
             streamResolveCache.clear()
+            wordMatches.clear()
         }
     }
 
     /**
      * Executes a blocking provider operation under per-source timeout & Circuit Breaker protection.
-     * Interrupts hung OkHttp socket reads cleanly on timeout without penalizing user-initiated cancellations.
+     * Playback lanes also detach blocking reads that outlive the caller's deadline.
      */
     private suspend fun <T> callGuarded(
         source: MusicSource,
         opName: String,
         timeoutMs: Long = SEARCH_PROVIDER_TIMEOUT_MS,
         isExplicitSingleSource: Boolean = false,
-        recovery: Boolean = false,
+        lane: PlaybackLane? = null,
         fallback: T,
         block: (MusicProvider) -> T,
     ): T {
@@ -134,7 +140,7 @@ class MusicAggregator internal constructor(
         val startMs = System.currentTimeMillis()
         return try {
             val result = withTimeout(timeoutMs) {
-                if (recovery) runRecoveryCall { block(provider) }
+                if (lane != null) lane.call { block(provider) }
                 else runInterruptible(Dispatchers.IO) { block(provider) }
             }
             val elapsed = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
@@ -150,6 +156,10 @@ class MusicAggregator internal constructor(
         } catch (cancelled: CancellationException) {
             circuitBreaker.onRequestCancelled(source)
             throw cancelled
+        } catch (_: RejectedExecutionException) {
+            // Local capacity is not evidence of a platform outage.
+            circuitBreaker.onRequestCancelled(source)
+            fallback
         } catch (err: Throwable) {
             circuitBreaker.recordFailure(source, "$opName ${err.javaClass.simpleName}: ${err.message.orEmpty()}")
             fallback
@@ -340,7 +350,8 @@ class MusicAggregator internal constructor(
         forceRefresh: Boolean,
     ): Pair<Song, ResolvedStream>? {
         val actual = if (providerFor(song.source) is SeparateDownloadProvider) song else {
-            val resolved = resolveStream(song, quality, allowCrossSourceFallback, forceRefresh) ?: return null
+            val resolved = resolveStreamInternal(song, quality, allowCrossSourceFallback, forceRefresh, forDownload = true)
+                ?: return null
             if (providerFor(resolved.first.source) !is SeparateDownloadProvider) return resolved
             resolved.first
         }
@@ -356,6 +367,15 @@ class MusicAggregator internal constructor(
         quality: AudioQuality = AudioQuality.AUTO,
         allowCrossSourceFallback: Boolean = true,
         forceRefresh: Boolean = false,
+    ): Pair<Song, ResolvedStream>? =
+        resolveStreamInternal(song, quality, allowCrossSourceFallback, forceRefresh, forDownload = false)
+
+    private suspend fun resolveStreamInternal(
+        song: Song,
+        quality: AudioQuality,
+        allowCrossSourceFallback: Boolean,
+        forceRefresh: Boolean,
+        forDownload: Boolean,
     ): Pair<Song, ResolvedStream>? = withContext(Dispatchers.IO) {
         if (song.isLocal && song.localUri.isNotBlank()) {
             return@withContext song to ResolvedStream(
@@ -365,28 +385,57 @@ class MusicAggregator internal constructor(
         }
         val primarySrc = MusicSource.fromId(song.source)
         val effectiveFallback = allowCrossSourceFallback && primarySrc != MusicSource.PODCAST
-        val cacheKey = streamKey(song, quality, effectiveFallback)
+        val version = accountVersion
+        val cacheKey = streamKey(song, quality, effectiveFallback) + if (forDownload) "|download" else ""
         if (forceRefresh) {
             streamResolveCache.invalidate(cacheKey)
         } else {
             streamResolveCache.get(cacheKey)?.let { return@withContext it }
         }
-        val primaryStream = if (primarySrc != null) {
-            callGuarded(
+        val realtime = !forDownload && primarySrc != MusicSource.PODCAST
+        suspend fun resolveOriginal(): ResolvedStream? {
+            if (primarySrc == null) return null
+            return callGuarded(
                 source = primarySrc,
                 opName = "resolveStream",
                 timeoutMs = if (primarySrc == MusicSource.PODCAST) PODCAST_RESOLVE_TIMEOUT_MS else RESOLVE_PROVIDER_TIMEOUT_MS,
                 isExplicitSingleSource = true,
+                lane = if (realtime) PlaybackLane.PRIMARY else null,
                 fallback = null,
             ) { prov ->
-                prov.resolveStream(song, quality, forceRefresh)
+                prov.resolveStream(song, quality, forceRefresh)?.takeIf { it.url.isNotBlank() }
             }
-        } else {
-            null
         }
+        val preferOriginal = song.isVip && primarySrc in accountSources
+        if (realtime) {
+            val queries = if (effectiveFallback && recording(song) != null) buildFallbackQueries(song) else emptyList()
+            val sources = if (queries.isEmpty()) emptyList() else circuitBreaker.rankSources(
+                CROSS_SOURCE_FALLBACK_POOL.filter { it != primarySrc && it in providers },
+            )
+            val best = racePlaybackStart(
+                sources, quality,
+                hedgeSlowPrimary = !preferOriginal && primarySrc !in ORIGINAL_RECORDING_SOURCES,
+                retryQuality = forceRefresh,
+                primary = { resolveOriginal()?.let { song to it } },
+                keepOriginal = { preferOriginal || !shouldSeekHigherQualityCrossSource(primarySrc, it, quality) },
+                lookup = { source, report ->
+                    resolveFallbackCandidate(source, song, queries, quality, forceRefresh = forceRefresh, report = report)
+                        ?.let(report)
+                },
+            ) ?: return@withContext null
+            currentCoroutineContext().ensureActive()
+            if (version != accountVersion) return@withContext null
+            // A temporary 128k response should not pin the next AUTO attempt for two minutes.
+            if (streamQualityScore(best.second) >= minOf(300, minimumDesiredBitrateKbps(quality))) {
+                cacheResolvedStreamIfEligible(cacheKey, best)
+            }
+            return@withContext best
+        }
+        // Downloads can spend more time comparing providers and must never reuse a
+        // lower-quality result selected under the interactive playback deadline.
+        val primaryStream = resolveOriginal()
         if (primaryStream != null && !primaryStream.isPreview) {
             val primaryPair = song to primaryStream
-            val preferOriginal = song.isVip && primarySrc in accountSources
             if (!effectiveFallback || preferOriginal || !shouldSeekHigherQualityCrossSource(primarySrc, primaryStream, quality)) {
                 cacheResolvedStreamIfEligible(cacheKey, primaryPair)
                 return@withContext primaryPair
@@ -437,7 +486,7 @@ class MusicAggregator internal constructor(
         val queries = buildFallbackQueries(target)
         val replacement = raceRecoverySources(sources, quality) { src ->
             val match = if (src.id == owner.source) {
-                callGuarded(src, "recoverOriginal", recovery = true, fallback = null) {
+                callGuarded(src, "recoverOriginal", lane = PlaybackLane.RECOVERY, fallback = null) {
                     it.resolveStream(owner, quality, forceRefresh = true)
                 }?.let { owner to it }
             } else {
@@ -547,42 +596,54 @@ class MusicAggregator internal constructor(
         queries: List<String>,
         quality: AudioQuality,
         recovery: Boolean = false,
+        forceRefresh: Boolean = false,
+        report: ((Pair<Song, ResolvedStream>) -> Unit)? = null,
     ): Pair<Song, ResolvedStream>? {
-        var best: Song? = null
+        val lane = when {
+            recovery -> PlaybackLane.RECOVERY
+            report != null -> PlaybackLane.CANDIDATE
+            else -> null
+        }
+        val tried = mutableSetOf<String>()
         for (query in queries) {
-            val candidates = callGuarded(
+            val rows = callGuarded(
                 source = src,
                 opName = "fallbackSearch",
                 timeoutMs = FALLBACK_SEARCH_TIMEOUT_MS,
                 isExplicitSingleSource = false,
-                recovery = recovery,
+                lane = lane,
                 fallback = emptyList(),
             ) { prov ->
                 prov.searchSongs(query, limit = 8)
             }
-            if (candidates.isNotEmpty()) {
-                best = if (recovery) {
-                    selectRecording(target, candidates.filter {
-                        it.source == src.id && !it.isLocal && (target.duration <= 0 || it.duration > 0)
+            val candidates = rows.filter { it.source == src.id && !it.isLocal && it.id.isNotBlank() }
+            while (tried.size < 2) {
+                val remaining = candidates.filter { it.id !in tried }
+                val picked = when {
+                    recovery -> selectRecording(target, remaining.filter {
+                        target.duration <= 0 || it.duration > 0
                     }, strictTiming = true)
-                } else selectFallbackCandidate(target, candidates)
-                if (best != null) break
+                    report != null && minimumDesiredBitrateKbps(quality) > 0 ->
+                        selectFallbackCandidate(target, remaining.sortedByDescending { it.bitrate })
+                    else -> selectFallbackCandidate(target, remaining)
+                } ?: break
+                tried += picked.id
+                val stream = callGuarded(
+                    source = src, opName = "fallbackResolve", timeoutMs = RESOLVE_PROVIDER_TIMEOUT_MS,
+                    lane = lane, fallback = null,
+                ) { prov ->
+                    prov.resolveStream(picked, quality, forceRefresh = recovery || forceRefresh)
+                }?.takeUnless { it.isPreview || it.url.isBlank() }
+                if (report == null) return stream?.let { picked to it }
+                if (stream != null) {
+                    val match = picked to stream
+                    if (streamQualityScore(stream) >= minimumDesiredBitrateKbps(quality)) return match
+                    report(match) // Keep the first complete result even if the next ID stalls.
+                }
+                if (tried.size >= 2) return null
             }
         }
-        val picked = best ?: return null
-
-        val stream = callGuarded(
-            source = src,
-            opName = "fallbackResolve",
-            timeoutMs = RESOLVE_PROVIDER_TIMEOUT_MS,
-            isExplicitSingleSource = false,
-            recovery = recovery,
-            fallback = null,
-        ) { prov ->
-            if (recovery) prov.resolveStream(picked, quality, forceRefresh = true)
-            else prov.resolveStream(picked, quality)
-        }
-        return if (stream != null && !stream.isPreview) picked to stream else null
+        return null
     }
 
     suspend fun findAlternativeSources(target: Song): List<Song> = withContext(Dispatchers.IO) {
@@ -634,14 +695,64 @@ class MusicAggregator internal constructor(
         val query = "${target.name} ${target.artist}".trim()
         val sources = circuitBreaker.rankSources(LYRIC_PROVIDERS.filter { it != source && it in providers })
         findLyricFallback(sources, primary) { src, report ->
-            lookupMatchingLyrics(src, target, query, report)
+            lookupMatchingLyrics(src, target, query) { lyrics ->
+                report(lyrics)
+                lyrics.isTimed || lyrics.isInstrumentalNotice()
+            }
         }
     }
 
+    /** Playback enrichment only. Never replace the text, exported LRC, or recording identity. */
+    internal suspend fun matchWordTimings(song: Song, primary: ParsedLyrics): ParsedLyrics = withContext(Dispatchers.IO) {
+        val target = lyricSearchTarget(song)
+        if (song.source == MusicSource.PODCAST.id || !primary.needsWordTimings() || recording(target) == null) {
+            return@withContext primary
+        }
+        val missing = primary.lines.indices.filterTo(mutableSetOf()) { i ->
+            val line = primary.lines[i]
+            line.words.isEmpty() && LyricParser.isMusicText(line.text) && !LYRIC_CREDIT.containsMatchIn(line.text) &&
+                line.text.any { it.isLetterOrDigit() || it.isHighSurrogate() }
+        }
+        if (missing.isEmpty()) return@withContext primary
+        val key = TimingKey(accountVersion, target, primary)
+        wordMatches.get(key)?.let { return@withContext it }
+        val sources = circuitBreaker.rankSources(LYRIC_PROVIDERS.filter { it.id != target.source && it in providers })
+        val query = "${target.name} ${target.artist}".trim()
+        // Keep at most two speculative lookups running. A plain LRC or a different edit
+        // must not win the race or prevent checking another ID on the same platform.
+        // A donor can be incomplete. Keep its verified rows while the other worker fills
+        // gaps. Always align against the same original, never against another donor.
+        val combined = primary.lines.toMutableList()
+        findLyricFallback(sources, primary) { src, report ->
+            lookupMatchingLyrics(src, target, query, PlaybackLane.LYRIC_TIMING) { donor ->
+                if (!donor.isTimed || donor.lines.none { it.words.isNotEmpty() }) return@lookupMatchingLyrics false
+                val lines = LyricAlignment.borrowWordTimings(primary.lines, donor.pairTranslationsForDisplay().lines, src.id)
+                if (lines == primary.lines) return@lookupMatchingLyrics false
+                synchronized(combined) {
+                    val pending = missing.iterator()
+                    while (pending.hasNext()) {
+                        val i = pending.next()
+                        if (lines[i].words.isEmpty()) continue
+                        combined[i] = lines[i]
+                        pending.remove()
+                    }
+                    if (missing.isEmpty()) report(primary.copy(lines = combined.toList()))
+                    missing.isEmpty()
+                }
+            }
+        }
+        currentCoroutineContext().ensureActive()
+        if (accountVersion != key.account || combined == primary.lines) return@withContext primary
+        val result = primary.copy(lines = combined)
+        wordMatches.put(key, result)
+        result
+    }
+
     private suspend fun lookupMatchingLyrics(
-        src: MusicSource, song: Song, query: String, report: (ParsedLyrics) -> Unit,
+        src: MusicSource, song: Song, query: String, lane: PlaybackLane? = null,
+        report: (ParsedLyrics) -> Boolean,
     ) {
-        var rows = callGuarded(src, "lyricFallbackSearch", timeoutMs = 2_800L, fallback = emptyList()) { provider ->
+        var rows = callGuarded(src, "lyricFallbackSearch", timeoutMs = 2_800L, lane = lane, fallback = emptyList()) { provider ->
             provider.searchSongs(query, 6).filter { it.source == src.id && it.id.isNotBlank() }
         }
         // Try at most two IDs for the same recording within the original fetch budget.
@@ -651,13 +762,10 @@ class MusicAggregator internal constructor(
             val hit = selectLyricFallbackCandidate(song, rows) ?: return
             val remainingMs = 3_000L - start.elapsedNow().inWholeMilliseconds
             if (remainingMs <= 0) return
-            val lyrics = callGuarded(src, "lyricFallbackFetch", timeoutMs = remainingMs, fallback = null) {
+            val lyrics = callGuarded(src, "lyricFallbackFetch", timeoutMs = remainingMs, lane = lane, fallback = null) {
                 it.getLyrics(hit).withContent()
             }
-            if (lyrics != null) {
-                report(lyrics)
-                if (lyrics.isTimed || lyrics.isInstrumentalNotice()) return
-            }
+            if (lyrics != null && report(lyrics)) return
             rows = rows.filterNot { it.id == hit.id }
         }
     }
@@ -1175,6 +1283,7 @@ class MusicAggregator internal constructor(
         private val INSTRUMENTAL_NOTICE = Regex(
             """(?:(?:此|本)?(?:歌曲|乐曲|樂曲|曲)[为為是]?(?:[没沒]有填[词詞]的)?)?(?:纯音乐|純音樂)(?:[请請]您?欣[赏賞])?|instrumental(?:version)?"""
         )
+        private val LYRIC_CREDIT = Regex("""^\s*(?:作词|作曲|编曲|制作人|作詞|編曲|词|曲|詞|混音|录音|监制|出品|lyrics by|composed by)\s*[:：]""", RegexOption.IGNORE_CASE)
 
         private fun String.hasVisibleText() = any { !it.isWhitespace() && it != '\uFEFF' && it != '\u200B' }
 
@@ -1201,6 +1310,9 @@ class MusicAggregator internal constructor(
             val notice = lines.singleOrNull { it.text.hasVisibleText() } ?: return false
             return INSTRUMENTAL_NOTICE.matches(textKey(metadata(notice.text)))
         }
+
+        internal fun ParsedLyrics.needsWordTimings(): Boolean = isTimed && !isInstrumentalNotice() &&
+            lines.any { it.words.isEmpty() && LyricParser.isMusicText(it.text) }
 
         internal suspend fun findLyricFallback(
             sources: List<MusicSource>,
@@ -1274,18 +1386,16 @@ class MusicAggregator internal constructor(
             return if (ext in LOSSLESS_EXTS) maxOf(br, 900) + 100 else br
         }
 
+        private val ORIGINAL_RECORDING_SOURCES = setOf(
+            MusicSource.PODCAST, MusicSource.BILIBILI, MusicSource.FIVESING, MusicSource.JAMENDO,
+        )
+
         internal fun shouldSeekHigherQualityCrossSource(
             primarySource: MusicSource?,
             primaryStream: ResolvedStream,
             quality: AudioQuality,
         ): Boolean {
-            if (primarySource == MusicSource.PODCAST ||
-                primarySource == MusicSource.BILIBILI ||
-                primarySource == MusicSource.FIVESING ||
-                primarySource == MusicSource.JAMENDO
-            ) {
-                return false
-            }
+            if (primarySource in ORIGINAL_RECORDING_SOURCES) return false
             if (primaryStream.isPreview) return true
             val desired = minimumDesiredBitrateKbps(quality)
             return desired > 0 && streamQualityScore(primaryStream) < desired

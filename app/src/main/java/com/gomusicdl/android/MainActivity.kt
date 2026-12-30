@@ -86,6 +86,7 @@ import com.gomusicdl.android.ui.components.LaunchSplash
 import com.gomusicdl.android.ui.components.MiniPlayerBar
 import com.gomusicdl.android.ui.components.OverlayPermissionBottomCard
 import com.gomusicdl.android.ui.components.PaceMark
+import com.gomusicdl.android.ui.components.DownloadQualityDialog
 import com.gomusicdl.android.ui.components.QrLoginDialog
 import com.gomusicdl.android.ui.components.StartupPermissionPlanner
 import com.gomusicdl.android.ui.components.StartupPermissionStatus
@@ -813,6 +814,7 @@ private fun GoMusicRoot(
         }
 
         ui.songDetails?.let { SongDetailsSheet(it, playback, vm) }
+        ui.pendingDownload?.let { DownloadQualityDialog(it, vm) }
         ui.songToShare?.let { SongShareSheet(it, vm::closeSongShare) }
         ui.songForSwitchSource?.let { song ->
             SwitchSourceBottomSheet(

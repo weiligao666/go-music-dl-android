@@ -181,6 +181,7 @@ import com.gomusicdl.android.ui.theme.CoverColors
 import com.gomusicdl.android.ui.theme.CoverPaletteExtractor
 import com.gomusicdl.android.ui.theme.Pace
 import com.gomusicdl.android.ui.theme.positive
+import java.text.BreakIterator
 import java.util.Locale
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -434,6 +435,18 @@ fun NowPlayingFullScreen(
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
+                            if (selectedTarget == AudioQuality.AUTO && !state.isResolving &&
+                                inferredActual in setOf(AudioQuality.LOW, AudioQuality.STANDARD, AudioQuality.HIGHER) &&
+                                state.currentSong?.isLocal == false && state.currentSong?.source != MusicSource.PODCAST.id
+                            ) {
+                                val hint = when {
+                                    state.isPlayingOfflineLocal -> "正在播放已下载的文件。再点「自动最高音质」可尝试在线音源。"
+                                    state.selectedSourceSong != null -> "当前已手选音源。可在换源菜单中尝试其他平台。"
+                                    !settings.autoSwitchSource -> "自动跨平台换源已关闭，当前只在原平台选音质。"
+                                    else -> "本次未选到更高音质。再点「自动最高音质」可重新查找。"
+                                }
+                                Text(hint, style = MaterialTheme.typography.bodySmall)
+                            }
                         }
                     }
                     AudioQuality.userSelectable.forEach { q ->
@@ -1441,11 +1454,28 @@ private fun KaraokeLyricLine(
         return
     }
 
+    // A visible character can span multiple UTF-16 units. Cache the boundaries per active line.
+    val clusters = remember(line.words) {
+        val iterator = BreakIterator.getCharacterInstance(Locale.ROOT)
+        line.words.map { word ->
+            if (word.text.length <= 1) return@map listOf(word.text)
+            iterator.setText(word.text)
+            buildList {
+                var start = iterator.first()
+                while (start < word.text.length) {
+                    val end = iterator.next()
+                    add(word.text.substring(start, end))
+                    start = end
+                }
+            }
+        }
+    }
     val annotated = buildAnnotatedString {
-        for (word in line.words) {
+        for ((index, word) in line.words.withIndex()) {
             val dur = (word.endMs - word.startMs).coerceAtLeast(1L)
             val progress = ((positionMs - word.startMs).toFloat() / dur.toFloat()).coerceIn(0f, 1f)
-            if (word.text.length <= 1 || progress <= 0f || progress >= 1f) {
+            val chars = clusters[index]
+            if (chars.size <= 1 || progress <= 0f || progress >= 1f) {
                 val c = lerp(inactiveColor, activeColor, progress)
                 withStyle(
                     SpanStyle(
@@ -1457,8 +1487,7 @@ private fun KaraokeLyricLine(
                 }
             } else {
                 // Smoothly light up multi-character words character by character
-                val chars = word.text
-                val totalChars = chars.length.toFloat()
+                val totalChars = chars.size.toFloat()
                 for (i in chars.indices) {
                     val charStart = i / totalChars
                     val charEnd = (i + 1) / totalChars

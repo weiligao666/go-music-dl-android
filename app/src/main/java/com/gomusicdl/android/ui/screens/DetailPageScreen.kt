@@ -453,11 +453,7 @@ fun DetailPageOverlay(
                             isSubscribedPodcast = isSubscribedPodcast,
                             onToggleSubscribe = { vm.togglePodcastSubscription(detail) },
                             onPlay = { vm.playerController.playSong(detail.songs.first(), detail.songs) },
-                            onDownload = {
-                                val online = detail.songs.filterNot { it.isLocal }
-                                if (online.isEmpty()) vm.showToast("当前歌单全是本地歌曲")
-                                else vm.enqueueBatchWithNetworkNotice(online)
-                            },
+                            onDownload = { vm.downloadAllSongs(detail.songs) },
                         )
                     }
                 }
